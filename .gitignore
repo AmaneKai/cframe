@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Build / test binaries & debug symbols
+build_*
+test_main
+*.dSYM/
+*.o
+*.a
+*.so
+*.dylib
+*.out
+
+# Editors
+.vscode/
+.idea/
+*.swp
