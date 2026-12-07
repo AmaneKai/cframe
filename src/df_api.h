@@ -24,6 +24,7 @@ typedef struct {
     size_t   null_count;
     bool     own_ptrs;
     bool     is_flt;
+    bool     is_uns;
     alignas(max_align_t) char data[];
 } df_col_hdr;
 
@@ -39,16 +40,19 @@ DF_API size_t df_nrows(const df_t *df);
 DF_API void  *df_col(const df_t *df, const char *name);
 DF_API void  *df_col_at(const df_t *df, size_t idx);
 DF_API void   df_print(const df_t *df, size_t max_rows);
+DF_API bool   df_set_null(void *col, size_t row);
+DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
 DF_API void  *df__col_push_null(void *col, size_t elem_size);
 DF_API char **df__col_push_str(char **col, const char *s);
-DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, bool is_flt);
-DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, bool is_flt);
-DF_API bool   df__col_push_str_ptr(char ***col_ptr, const char *s);
+DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, bool is_flt, bool is_uns);
+DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, bool is_flt, bool is_uns);
+DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
 DF_API void   df__col_free(void *col);
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size);
-DF_API void  *df__make_series(const char *name, const void *vals, size_t n, size_t esz, bool is_str, bool is_flt);
+DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
+                              size_t n, size_t esz, bool is_str, bool is_flt, bool is_uns);
 DF_API df_t  *df__from_cols(void *const *cols, size_t ncols);
 DF_API void   df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
 
@@ -63,17 +67,19 @@ static inline bool df__ok(bool ok) { return ok; }
 
 #define df__is_flt(x)     _Generic((x), float: true, double: true, default: false)
 #define df__is_str(x)     _Generic((x), char *: true, const char *: true, default: false)
+#define df__is_uns(x)     _Generic((x), bool: true, unsigned char: true, unsigned short: true, \
+                                  unsigned int: true, unsigned long: true, \
+                                  unsigned long long: true, default: false)
+
+#define DF_NULL 0
 
 #define df_push(a, val) \
-    df__ok(df__col_prepare(&(a), sizeof(*(a)), df__is_flt(*(a))) \
-        ? ((a)[df__hdr(a)->len++] = (val), true) \
+    df__ok(df__col_prepare(&(a), sizeof(*(a)), df__is_flt(*(a)), df__is_uns(*(a))) \
+        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), #val)) \
         : false)
 
 #define df_push_null(a) \
-    df__col_push_null_ptr(&(a), sizeof(*(a)), df__is_flt(*(a)))
-
-#define df_push_str(a, s) \
-    df__col_push_str_ptr(&(a), (s))
+    df__col_push_null_ptr(&(a), sizeof(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
 
 #define df_col_free(a) \
     do { \
@@ -83,13 +89,17 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_add(df, name, col) \
     df__add_col((df), (name), (col), sizeof(*(col)))
 
-/* INT32_MIN (-2^31) converts losslessly into int32_t, int64_t, float, and double */
-#define DF_NULL INT32_MIN
+#define df__series(name, text, T, ...) \
+    df__make_series((name), (text), (const T[]){ __VA_ARGS__ }, \
+                    sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T), \
+                    df__is_str(*(const T *)0), df__is_flt(*(const T *)0), \
+                    df__is_uns(*(const T *)0))
 
 #define df_series(name, T, ...) \
-    df__make_series((name), (const T[]){ __VA_ARGS__ }, \
-                    sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), \
-                    sizeof(T), df__is_str(*(const T *)0), df__is_flt(*(const T *)0))
+    df__series((name), #__VA_ARGS__, T, __VA_ARGS__)
+
+#define df_add_series(df, name, T, ...) \
+    df__add_series((df), (name), df__series((name), #__VA_ARGS__, T, __VA_ARGS__))
 
 #define df_from(...) \
     df__from_cols((void *const[]){ __VA_ARGS__ }, \
@@ -98,10 +108,11 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_filter(df, i, expr) \
     do { \
         size_t *_df_keep = NULL; \
-        for (size_t i = 0, _df_n = df_nrows(df); i < _df_n; i++) { \
-            if (expr) df_push(_df_keep, i); \
+        bool _df_ok = true; \
+        for (size_t i = 0, _df_n = df_nrows(df); _df_ok && i < _df_n; i++) { \
+            if (expr) _df_ok = df_push(_df_keep, i); \
         } \
-        df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
         df_col_free(_df_keep); \
     } while (0)
 

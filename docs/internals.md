@@ -10,6 +10,9 @@ To use the library, read the [API reference](api.md).
 - [Column memory layout](#column-memory-layout)
 - [Column growth](#column-growth)
 - [Null flags](#null-flags)
+- [How DF_NULL works](#how-df_null-works)
+- [Type flags](#type-flags)
+- [How df_push works](#how-df_push-works)
 - [String ownership](#string-ownership)
 - [Row filters](#row-filters)
 - [The printer](#the-printer)
@@ -66,6 +69,8 @@ The header has these fields:
 | `valid_cap` | The number of bytes in `valid`. |
 | `null_count` | The number of rows with a `0` flag. |
 | `own_ptrs` | `true` if the elements are strings that the column must free. |
+| `is_flt` | `true` if the elements are `float` or `double`. `df_print` reads this flag. |
+| `is_uns` | `true` if the elements are an unsigned integer type or `bool`. `df_print` reads this flag. |
 | `data` | A flexible array member. The elements start here. |
 
 `data` uses `alignas(max_align_t)`.
@@ -93,24 +98,101 @@ A column with no nulls has `valid == NULL`.
 
 `df__col_push_null` does these steps:
 
-1. It grows the column by one element.
-2. It allocates `valid` if the column has none. It sets the old rows to `1`.
-3. It writes zero bytes to the new element.
-4. It sets the new flag to `0` and adds one to `null_count`.
+1. If the column exists and has no `valid` array, it allocates one. It sets all flags to `1`.
+2. It grows the column by one element.
+3. If the column is new, it allocates `valid` now.
+4. It writes zero bytes to the new element.
+5. It sets the new flag to `0` and adds one to `null_count`.
 
-`df__make_series` finds nulls in a literal list with `df__is_null_lit`:
+Step 1 comes before step 2 for a reason.
+Step 2 can move the block. If an allocation failed after the move, the caller would hold a freed pointer.
+In this order, every failure leaves the caller's pointer valid.
 
-- For a `char *` series, a `NULL` pointer is a null.
-- For an 8-byte type, the bytes of `(int64_t)DF_NULL` or `(double)DF_NULL` mark a null.
-- For other sizes, no value is a null.
+`df_set_null(col, row)` marks a row that already exists:
 
-`df__make_series` reads the type name as text from the `#T` argument.
-A type name with `*` makes a string series.
+1. It allocates `valid` if the column has none. This allocation does not move the column.
+2. In a string column, it frees the string.
+3. It writes zero bytes to the element.
+4. It sets the flag to `0` and adds one to `null_count`.
+
+If any allocation fails, `df__make_series` frees the partial column and returns `NULL`.
+
+## How DF_NULL works
+
+`DF_NULL` is `0`. The value is only a placeholder that fits every element type.
+CFrames finds nulls by text, not by value.
+
+The C operator `#` turns a macro argument into a string literal.
+It works before any macro inside the argument is expanded.
+So `#__VA_ARGS__` still holds the word `DF_NULL`, and the value array holds `0`.
+
+`df_series(name, T, ...)` passes two forms of the same list to `df__make_series`:
+
+- `(const T[]){ __VA_ARGS__ }`: the values.
+- `#__VA_ARGS__`: the text, for example `"25, DF_NULL, 19"`.
+
+`df__make_series` reads the text one item at a time, beside the values:
+
+1. `df__text_count` counts the items. If the count is not the same as the value count, the function returns `NULL`.
+2. `df__text_item_end` finds the comma at the end of each item.
+   It skips commas inside quotes and inside `(...)`, `{...}` and `[...]`.
+   It also skips escaped quotes, such as `\"`.
+3. `df__text_is_null` checks if the item is `DF_NULL` or `{DF_NULL}`.
+4. If it is, the function adds a null. Otherwise it copies the value.
+
+`df_push(a, val)` passes `#val` to `df__col_commit`, which uses the same check.
+
+The text must come from the public macro itself.
+If a macro passes `__VA_ARGS__` on to another macro, the preprocessor expands the arguments first.
+Then `DF_NULL` becomes `0` before the inner macro can turn it into text.
+For this reason, `df_series` and `df_add_series` both call the internal `df__series` macro with their own `#__VA_ARGS__`.
+`df_add_series` does not call `df_series`.
+
+The count check in step 1 catches a macro that expands to several values.
+For example, with `#define PAIR 1, 2`, the text has one item and the array has two values.
+Without the check, the nulls would land on the wrong rows.
+
+## Type flags
+
+CFrames does not store a full type for each column.
+It stores three flags in the header: `own_ptrs`, `is_flt` and `is_uns`.
+
+The macros find the flags at compile time with `_Generic`:
+
+- `df__is_flt(x)` is `true` for `float` and `double`.
+- `df__is_uns(x)` is `true` for `bool` and the unsigned integer types.
+- `df__is_str(x)` is `true` for `char *` and `const char *`.
+
+`df_series` passes all three flags to `df__make_series`.
+`df_push` and `df_push_null` set `is_flt` and `is_uns` on every push.
+`df__col_commit` and `df__col_push_str` set `own_ptrs`.
+
+## How df_push works
+
+`df_push(a, val)` has three steps:
+
+1. `df__col_prepare(&(a), ...)` makes room for one more element.
+   It writes the new column pointer back through `&(a)`, because the block can move.
+2. The macro writes `val` into the free slot after the last row. `len` does not change yet.
+3. `df__col_commit(a, is_str)` counts the slot as a row.
+
+For a string column, `df__col_commit` does more work before it counts the row:
+
+- A `NULL` value becomes a null. The function makes the null flags if needed.
+- Any other value is copied with `df__strdup`. The copy replaces the pointer in the slot.
+
+If the copy fails, `len` does not change. The slot is outside the column, so the old pointer in it does no harm.
+
+The macro writes the value itself, with `=`, so C converts `val` to the element type.
+A function could not do this, because it does not know the element type.
+
+`df__ensure_valid` makes the null flags for `df__col_commit`, `df_set_null` and `df__col_push_null`.
+It allocates only the flags array, so it never moves the column.
 
 ## String ownership
 
-`df__col_push_str` copies the string with `df__strdup`.
-Then it sets `own_ptrs` to `true`.
+`df__col_commit` (used by `df_push`) and `df__col_push_str` (used by `df_series`) copy each string with `df__strdup`.
+Then they set `own_ptrs` to `true`.
 
 `df__col_free` and `df__keep_rows` read `own_ptrs`.
 If it is `true`, they free each string in a non-null row.
@@ -147,11 +229,14 @@ The printer measures width in terminal columns, not in bytes.
 It uses two small tables: one for zero-width marks and one for wide characters.
 The tables cover the common ranges only. They are not a full Unicode width table.
 
-`df__col_is_float` guesses if a column holds floating-point numbers.
-It reads the exponent bits of each non-null value.
-A moderate exponent means "float". A very small exponent means "small integer".
+`df__cell_str` returns the text of one cell.
+For a string cell, it returns the stored string directly, so long strings print in full.
+For a number cell, it formats the value into a 64-byte buffer.
 
-Each cell uses a 128-byte buffer.
+- It reads integers as signed or unsigned values of the element size. `is_uns` decides.
+- It prints floats with `%.2f` if the size is below 10^15.
+- It prints larger floats with `%.6g`. A huge value in `%.2f` needs up to 312 characters, and the buffer cuts it.
+It returns the text `"NULL"` for a null row and for a row past the end of the column.
 
 ## How to add a source file
 
@@ -181,25 +266,15 @@ Python joins two strings with no comma between them into one name.
 
 ## Known issues
 
-These issues are in the code now (commit `e6de84e`).
+No bugs are known now.
+These limits are part of the design:
 
-1. **`df_push_str(col, NULL)` reads bad memory.**
-   `df__col_push_str` passes `*col` to `df__col_push_null`. It must pass `col`.
-   AddressSanitizer reports a heap-buffer-overflow.
-   `df_series` with a `NULL` string avoids this path, so it works.
-2. **`df_print` shows negative 32-bit integers as large positive numbers.**
-   `df__fmt_cell` copies 4 bytes into an `int64_t` and does not extend the sign.
-   For example, `-5` in an `int32_t` column prints as `4294967291`.
-3. **The float guess can be wrong.**
-   An `int64_t` column with very large values can print as a float.
-   A `double` column with only very small values can print as an integer.
-4. **`df_print` cuts long cells.**
-   A cell longer than 127 bytes is cut short.
-5. **`df_from` does not check column lengths.**
-   `df_nrows` uses the first column. A shorter column causes reads past its end.
-6. **`df_filter` is defined twice in `src/df_api.h`.**
-   The two definitions are the same, so the compiler accepts them. Remove one.
-7. **`df_push` hides allocation failure.**
-   The value is lost and the caller gets no error.
-8. **`DF_NULL` works only for 8-byte types.**
-   An `int32_t` or `float` series cannot hold a null.
+1. **`df_filter` does not report an allocation failure.**
+   The macro is a statement, so it cannot return a value.
+   On failure, it leaves the dataframe as it was.
+2. **`df__keep_rows` does not shrink memory.**
+   A column keeps its capacity after a filter.
+3. **`DF_NULL` works only when written directly.**
+   CFrames finds it by text, so these forms store a real `0`:
+   a macro alias such as `#define MISSING DF_NULL`, the form `(DF_NULL)`,
+   and a user macro that passes values on to `df_series` or `df_push`.

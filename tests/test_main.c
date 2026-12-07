@@ -1,10 +1,60 @@
-#define DF_IMPLEMENTATION
-#include "df.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-int main(void)
+static long fail_after = -1;
+
+static long live_blocks = 0;
+
+static int test_may_alloc(void)
+{
+    if (fail_after < 0) return 1;
+    if (fail_after == 0) return 0;
+    fail_after--;
+    return 1;
+}
+
+static void *test_count(void *p) { if (p) live_blocks++; return p; }
+
+static void *test_malloc(size_t n)            { return test_may_alloc() ? test_count(malloc(n)) : NULL; }
+static void *test_calloc(size_t n, size_t sz) { return test_may_alloc() ? test_count(calloc(n, sz)) : NULL; }
+static void *test_realloc(void *p, size_t n)
+{
+    if (!test_may_alloc()) return NULL;
+    void *q = realloc(p, n);
+    if (q && !p) live_blocks++;
+    return q;
+}
+static void test_free(void *p) { if (p) live_blocks--; free(p); }
+
+#define DF_MALLOC(sz)      test_malloc(sz)
+#define DF_REALLOC(p, sz)  test_realloc((p), (sz))
+#define DF_CALLOC(n, sz)   test_calloc((n), (sz))
+#define DF_FREE(p)         test_free(p)
+#define DF_IMPLEMENTATION
+#include "df.h"
+
+/* Capture df_print output into a buffer. */
+static char *print_to_string(const df_t *df)
+{
+    static char buf[8192];
+    fflush(stdout);
+    FILE *old = stdout;
+    FILE *tmp = tmpfile();
+    assert(tmp);
+    stdout = tmp;
+    df_print(df, 0);
+    fflush(tmp);
+    stdout = old;
+    rewind(tmp);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, tmp);
+    buf[n] = '\0';
+    fclose(tmp);
+    return buf;
+}
+
+static void test_basic(void)
 {
     df_t *df = df_from(
         df_series("name",  char *,  "alice", "bob",   "charlie 東京", "diana"),
@@ -27,6 +77,245 @@ int main(void)
     df_print(df, 10);
 
     df_free(df);
-    printf("\nAll df_from + df_series + df_filter tests passed!\n");
+}
+
+/* Bug: df_series turned the real value -2147483648 into a null.
+ * Now no value is special: only df_set_null makes a null. */
+static void test_set_null(void)
+{
+    int64_t *a = df_series("a", int64_t, -2147483648LL, INT64_MIN, 7);
+    int32_t *b = df_series("b", int32_t, INT32_MIN, 3);
+    assert(df_null_count(a) == 0 && df_null_count(b) == 0);
+    assert(a[0] == -2147483648LL && a[1] == INT64_MIN && b[0] == INT32_MIN);
+
+    assert(df_set_null(a, 1));
+    assert(df_set_null(a, 1));             /* Twice is fine: still one null. */
+    assert(df_is_null(a, 1) && df_null_count(a) == 1 && a[1] == 0);
+    assert(!df_is_null(a, 0) && !df_is_null(a, 2));
+    assert(!df_set_null(a, 3));            /* Past the end. */
+    assert(!df_set_null(NULL, 0));
+
+    /* A string column frees the string when the row becomes null. */
+    char **f = df_series("f", char *, "x", "y", NULL);
+    assert(df_null_count(f) == 1 && df_is_null(f, 2));
+    assert(df_set_null(f, 1));
+    assert(f[1] == NULL && df_null_count(f) == 2 && strcmp(f[0], "x") == 0);
+
+    /* The flags allocation fails: the column does not change. */
+    fail_after = 0;
+    assert(!df_set_null(b, 0));
+    fail_after = -1;
+    assert(!df_is_null(b, 0) && b[0] == INT32_MIN);
+
+    df_col_free(a); df_col_free(b); df_col_free(f);
+}
+
+/* Bug: df_print showed large unsigned values as negative numbers. */
+static void test_print_unsigned(void)
+{
+    uint32_t *u32 = NULL;
+    uint64_t *u64 = NULL;
+    assert(df_push(u32, 4000000000u));
+    assert(df_push(u64, 18446744073709551615ull));
+
+    df_t *df = df_new();
+    assert(df_add(df, "u32", u32));
+    assert(df_add(df, "u64", u64));
+    char *out = print_to_string(df);
+    assert(strstr(out, "4000000000"));
+    assert(strstr(out, "18446744073709551615"));
+    assert(!strstr(out, "-294967296") && !strstr(out, "| -1 "));
+    df_free(df);
+
+    df_t *s = df_from(df_series("u", uint16_t, 65535));
+    assert(strstr(print_to_string(s), "65535"));
+    df_free(s);
+}
+
+/* Bug: df_print cut very large floating-point values. */
+static void test_print_large_float(void)
+{
+    df_t *df = df_from(df_series("x", double, 1e100, -1.5e300, 12.345));
+    char *out = print_to_string(df);
+    assert(strstr(out, "1e+100"));
+    assert(strstr(out, "-1.5e+300"));
+    assert(strstr(out, "12.35") || strstr(out, "12.34"));
+    df_free(df);
+}
+
+/* Bug: df_filter removed rows without an error when memory ran out. */
+static void test_filter_out_of_memory(void)
+{
+    df_t *df = df_from(df_series("n", int64_t, 1, 2, 3, 4, 5));
+    assert(df);
+
+    fail_after = 0;
+    df_filter(df, i, i % 2 == 0);
+    fail_after = -1;
+
+    /* The filter could not build its keep list, so the dataframe must not change. */
+    assert(df_nrows(df) == 5);
+
+    df_filter(df, i, i % 2 == 0);
+    assert(df_nrows(df) == 3);
+    df_free(df);
+}
+
+/* Bug: df__make_series built a wrong column when memory ran out. */
+static void test_series_out_of_memory(void)
+{
+    /* Fail at each allocation in turn. Each run must return NULL or a full column. */
+    for (long k = 0; k < 12; k++) {
+        fail_after = k;
+        char **s = df_series("s", char *, "a", NULL, "b", "c");
+        fail_after = -1;
+
+        if (s) {
+            assert(df_len(s) == 4 && df_null_count(s) == 1);
+            assert(strcmp(s[0], "a") == 0 && strcmp(s[3], "c") == 0);
+            df_col_free(s);
+        }
+    }
+}
+
+/* Bug: df_push_null kept a freed pointer when the null flags could not be allocated. */
+static void test_push_null_out_of_memory(void)
+{
+    int64_t *col = NULL;
+    for (int64_t v = 0; v < 16; v++)
+        assert(df_push(col, v));
+    assert(df_len(col) == df_cap(col));   /* The next push must move the block. */
+
+    fail_after = 0;
+    assert(!df_push_null(col));
+    fail_after = -1;
+
+    /* col must still be the old, valid column. */
+    assert(df_len(col) == 16 && col[15] == 15);
+    assert(df_push_null(col));
+    assert(df_len(col) == 17 && df_is_null(col, 16) && df_null_count(col) == 1);
+    df_col_free(col);
+}
+
+/* Bug: the old DF_NULL was the number INT32_MIN, so real data matched it.
+ * Now CFrames finds the word DF_NULL in the macro argument text. */
+typedef struct { float x, y, z; } Vec3;
+#define TWO_VALUES 1, 2
+
+static void test_df_null_text(void)
+{
+    int32_t *a = df_series("a", int32_t, 0, INT32_MIN, DF_NULL);
+    assert(df_null_count(a) == 1 && df_is_null(a, 2));
+    assert(a[0] == 0 && a[1] == INT32_MIN);
+
+    uint8_t *u = df_series("u", uint8_t, 255, DF_NULL);
+    int16_t *h = df_series("h", int16_t, DF_NULL, -5);
+    assert(df_is_null(u, 1) && u[0] == 255);
+    assert(df_is_null(h, 0) && h[1] == -5);
+
+    /* Commas and quotes inside a string or char literal are not separators. */
+    char **s = df_series("s", char *, "a, \"DF_NULL\", b", DF_NULL, "x,y", NULL);
+    assert(df_len(s) == 4 && df_null_count(s) == 2);
+    assert(strcmp(s[0], "a, \"DF_NULL\", b") == 0 && strcmp(s[2], "x,y") == 0);
+    char *c = df_series("c", char, ',', DF_NULL, '"');
+    assert(df_len(c) == 3 && df_is_null(c, 1) && c[2] == '"');
+
+    /* A struct series writes {DF_NULL}. */
+    Vec3 *v = df_series("v", Vec3, {1, 2, 3}, {DF_NULL}, {4, 5, 6});
+    assert(df_len(v) == 3 && df_is_null(v, 1) && v[2].x == 4);
+
+    /* A trailing comma adds no value. */
+    int *t = df_series("t", int, 1, DF_NULL,);
+    assert(t && df_len(t) == 2 && df_is_null(t, 1));
+
+    /* A macro that hides two values: the text and the array disagree, so it fails. */
+    assert(df_series("m", int, TWO_VALUES, DF_NULL) == NULL);
+
+    /* df_push and df_add_series also see the word DF_NULL. */
+    int64_t *p = NULL;
+    assert(df_push(p, 0) && df_push(p, DF_NULL) && df_push(p, 7));
+    assert(!df_is_null(p, 0) && df_is_null(p, 1) && p[2] == 7);
+
+    df_t *df = df_new();
+    assert(df_add_series(df, "x", int64_t, DF_NULL, 0));
+    assert(df_is_null(df_col(df, "x"), 0) && !df_is_null(df_col(df, "x"), 1));
+    df_free(df);
+
+    df_col_free(a); df_col_free(u); df_col_free(h); df_col_free(s);
+    df_col_free(c); df_col_free(v); df_col_free(t); df_col_free(p);
+    assert(live_blocks == 0);
+}
+
+/* One df_push for every type: strings are copied, and NULL makes a null. */
+static void test_push_strings(void)
+{
+    char buf[8] = "temp";
+    char **s = NULL;
+    assert(df_push(s, "Kanto"));
+    assert(df_push(s, buf));
+    assert(df_push(s, NULL));
+    strcpy(buf, "XXXX");                   /* The column holds its own copy. */
+
+    assert(df_len(s) == 3 && df_null_count(s) == 1);
+    assert(strcmp(s[0], "Kanto") == 0 && strcmp(s[1], "temp") == 0);
+    assert(df_is_null(s, 2) && s[2] == NULL);
+    assert(df_push_null(s) && df_null_count(s) == 2);
+
+    /* The string copy fails: the column does not change. */
+    fail_after = 0;
+    assert(!df_push(s, "lost"));
+    fail_after = -1;
+    assert(df_len(s) == 4);
+
+    df_col_free(s);
+    assert(live_blocks == 0);
+
+    /* Numbers are not changed by the string logic. */
+    int64_t *n = NULL;
+    assert(df_push(n, 0) && df_push(n, -1));
+    assert(df_len(n) == 2 && df_null_count(n) == 0 && n[1] == -1);
+    df_col_free(n);
+    assert(live_blocks == 0);
+}
+
+/* df_add_series adds a column in one line and frees it on failure. */
+static void test_add_series(void)
+{
+    df_t *df = df_new();
+    assert(df_add_series(df, "region", char *, "Kanto", NULL, "Kyushu"));
+    assert(df_add_series(df, "n", int64_t, 1, 2, 3));
+    assert(df_nrows(df) == 3 && df->ncols == 2);
+    assert(df_is_null(df_col(df, "region"), 1));
+
+    /* Wrong length: the new column is freed, and the dataframe does not change. */
+    long before = live_blocks;
+    assert(!df_add_series(df, "short", int64_t, 1, 2));
+    assert(live_blocks == before && df->ncols == 2);
+
+    /* df_series runs out of memory: nothing is added. */
+    fail_after = 0;
+    assert(!df_add_series(df, "x", int64_t, 7, 8, 9));
+    fail_after = -1;
+    assert(df->ncols == 2 && live_blocks == before);
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+int main(void)
+{
+    test_basic();
+    test_set_null();
+    test_df_null_text();
+    test_print_unsigned();
+    test_print_large_float();
+    test_filter_out_of_memory();
+    test_series_out_of_memory();
+    test_push_null_out_of_memory();
+    test_push_strings();
+    test_add_series();
+    assert(live_blocks == 0);
+
+    printf("\nAll tests passed!\n");
     return 0;
 }

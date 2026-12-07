@@ -81,7 +81,19 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
 
     if (h->is_flt) {
         double v = (h->elem_size == 8) ? *(const double *)p : (double)*(const float *)p;
-        snprintf(num_buf, cap, "%.2f", v);
+        double mag = v < 0 ? -v : v;
+        /* %.2f of a huge value needs up to 312 characters: use %g instead. */
+        snprintf(num_buf, cap, mag < 1e15 ? "%.2f" : "%.6g", v);
+        return num_buf;
+    }
+
+    if (h->is_uns && (h->elem_size == 8 || h->elem_size == 4 ||
+                      h->elem_size == 2 || h->elem_size == 1)) {
+        uint64_t v = (h->elem_size == 8) ? *(const uint64_t *)p :
+                     (h->elem_size == 4) ? *(const uint32_t *)p :
+                     (h->elem_size == 2) ? *(const uint16_t *)p :
+                                           *(const uint8_t  *)p;
+        snprintf(num_buf, cap, "%llu", (unsigned long long)v);
         return num_buf;
     }
 

@@ -25,7 +25,7 @@ Do not call private names. They can change without notice.
 - A **dataframe** (`df_t`) is a list of columns.
 - A **null** is a missing value.
   Each column can mark any row as null.
-- A **string column** is a `char **` column.
+- A **string column** is a `char **` or `const char **` column.
   CFrames copies each string into the column, and the column frees the copies.
 
 Start an empty column as a `NULL` pointer.
@@ -74,23 +74,26 @@ df_t *df = df_new();
 ### `df_series(name, T, ...)`
 
 Makes one named column of type `T` from a list of values.
-Returns the column as `void *`, or `NULL` if memory allocation fails.
+Returns the column as `void *`.
+Returns `NULL` if memory allocation fails, or if the value list is not valid. See [Nulls](#nulls).
 
 ```c
 void *ages  = df_series("age",  int64_t, 25, DF_NULL, 19);
-void *names = df_series("name", char *,  "alice", NULL, "carol");
+void *names = df_series("name", char *,  "alice", DF_NULL, "carol");
 ```
 
-- For a `char *` series, CFrames copies each string. A `NULL` string becomes a null.
-- For an `int64_t` or `double` series, the value `DF_NULL` becomes a null.
-- For other types, CFrames does not detect nulls. See [Nulls](#nulls).
+- Write `DF_NULL` for a missing value. It works for every type.
+- For a `char *` series, CFrames copies each string. A `NULL` string also becomes a null.
+- A series can have any number of values.
+
+CFrames records if `T` is a float type or an unsigned type.
+`df_print` uses this record to format the column.
 
 ### `df_from(...)`
 
 Makes a dataframe from a list of columns.
 Use it with `df_series`.
 The dataframe takes ownership of each column.
-CFrames skips `NULL` columns.
 
 ```c
 df_t *df = df_from(
@@ -99,16 +102,24 @@ df_t *df = df_from(
 );
 ```
 
-Warning: give every column the same length.
-CFrames does not check the lengths.
+`df_from` returns `NULL` in these cases:
+
+- A column is `NULL`, for example because `df_series` could not allocate memory.
+- The columns do not all have the same length.
+- Memory allocation fails.
+
+When `df_from` returns `NULL`, it frees all the columns that you gave it.
 
 ### `bool df_add(df, name, col)`
 
 Adds a column to the end of a dataframe, with a new name.
-Returns `true` on success, or `false` if memory allocation fails.
+Returns `true` on success.
+Returns `false` if memory allocation fails.
+It also returns `false` if the column length is not the same as `df_nrows(df)`.
 
 - `df_add` copies `name`. It replaces any name the column had before.
-- The dataframe takes ownership of `col`. Do not free `col` after this call.
+- On success, the dataframe takes ownership of `col`. Do not free `col` after this call.
+- On failure, you still own `col`. Free it with `df_col_free`.
 - If `col` is a typed pointer variable that holds `NULL`, CFrames adds an empty column.
   The element size comes from the pointer type.
 
@@ -121,6 +132,24 @@ df_add(df, "score", score);
 
 Warning: `df_add` does not check for a duplicate name.
 `df_col` returns the first column with a matching name.
+
+### `bool df_add_series(df, name, T, ...)`
+
+Makes a series and adds it to `df` in one step.
+The arguments after `df` are the same as for `df_series`.
+Returns `true` on success.
+
+```c
+df_add_series(df, "region", char *, "Kanto", "Kansai", NULL, "Kyushu");
+```
+
+`df_add_series` returns `false` in these cases:
+
+- `df_series` cannot allocate memory.
+- The series length is not the same as `df_nrows(df)`.
+- `df_add` cannot allocate memory.
+
+On failure, `df_add_series` frees the new column. The dataframe does not change.
 
 ## Read a dataframe
 
@@ -161,6 +190,7 @@ df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
 ```
 
 - CFrames evaluates `expr` once per row, in row order.
+- If memory allocation fails, the filter removes no rows. The dataframe does not change.
 - CFrames frees the strings in the removed rows of string columns.
 - Column pointers stay valid after the filter. The filter does not move the columns.
 
@@ -173,27 +203,49 @@ Frees the dataframe, all its columns and all copied strings.
 
 All macros in this section take the column variable itself, not its address.
 They can move the column in memory, so they update the variable.
+Each push macro returns `true` on success and `false` if memory allocation fails.
+On failure, the column does not change.
 
 ### `df_push(col, val)`
 
 Adds `val` to the end of `col`.
-If memory allocation fails, the macro does nothing and `col` does not change.
+`df_push` works for every element type, including strings.
+The push records if the element type is a float type or an unsigned type.
+
+```c
+if (!df_push(prices, 9.99)) {
+    /* Out of memory. prices still holds the old values. */
+}
+```
+
+If `val` is the word `DF_NULL`, `df_push` adds a null.
+
+```c
+int64_t *age = NULL;
+df_push(age, 25);
+df_push(age, DF_NULL);   /* Row 1 is a null. */
+df_push(age, 0);         /* Row 2 is a real 0. */
+```
+
+In a string column, `df_push` has two extra rules:
+
+- It copies the string. The column owns the copy and frees it later.
+- If `val` is `NULL`, it adds a null.
+
+```c
+char **region = NULL;
+df_push(region, "Kanto");   /* The column stores a copy of "Kanto". */
+df_push(region, NULL);      /* Row 1 is a null. */
+```
+
+Warning: to push a `const char *` value, declare the column as `const char **`.
+A `char **` column causes a compiler warning for a `const char *` value.
 
 ### `df_push_null(col)`
 
 Adds a null to the end of `col`.
 The stored value is all zero bytes.
-
-### `df_push_str(col, s)`
-
-Adds a copy of string `s` to the end of the `char **` column `col`.
-The column now owns the copy and frees it later.
-
-Warning: use `df_push_str` for strings, not `df_push`.
-`df_push` does not copy the string. Then `df_print` shows the pointer as a number.
-
-Warning: do not pass `NULL` as `s`. Use `df_push_null(col)` for a null string.
-See [Known issues](internals.md#known-issues).
+Use it for a null in a column of any type. For a string column, `df_push(col, NULL)` does the same.
 
 ### `df_col_free(col)`
 
@@ -222,17 +274,64 @@ A column has a null flag for each row.
 CFrames makes the flags only when the first null arrives.
 A column with no nulls uses no extra memory.
 
-`DF_NULL` is a value that marks a null in a `df_series` list.
-Its value is `INT64_MIN`.
+### `DF_NULL`
 
-| Series type | How to write a null |
+Write `DF_NULL` in a `df_series` list, a `df_add_series` list or a `df_push` call.
+Each one makes a null.
+
+```c
+df_t *df = df_from(
+    df_series("name", char *,  "alice", "bob",   "charlie"),
+    df_series("age",  int64_t, 25,      DF_NULL, 19)
+);
+```
+
+`DF_NULL` is never confused with real data.
+Its value is `0`, but CFrames does not look at the value.
+The macros turn their arguments into text, and CFrames looks for the word `DF_NULL`.
+So `0`, `INT32_MIN` and every other number stay real data.
+
+Follow these rules when you use `DF_NULL`:
+
+- Write the word `DF_NULL` directly in the call.
+  Warning: a macro of your own that means `DF_NULL` stores a real `0`.
+  For example, after `#define MISSING DF_NULL`, the value `MISSING` is a `0`, not a null.
+- Do not wrap `df_series` or `df_push` in a macro of your own that passes the values on.
+  Before the values reach `df_series`, the preprocessor turns `DF_NULL` into `0`.
+  `df_add_series` is safe, because CFrames handles this case.
+- In a struct series, write `{DF_NULL}` with braces:
+
+  ```c
+  Vec3 *v = df_series("v", Vec3, {1, 2, 3}, {DF_NULL}, {4, 5, 6});
+  ```
+
+  A bare `DF_NULL` fills only the first field of a struct. Then the later values shift.
+- Do not put a macro in the list that expands to more than one value.
+  Then the text and the values disagree, and `df_series` returns `NULL`.
+
+### Other ways to make a null
+
+| Where | How |
 |---|---|
-| `char *` | `NULL` |
-| `int64_t` | `DF_NULL` |
-| `double` | `DF_NULL` |
-| Other types | Not supported. Use `df_push_null` on a column that you build by hand. |
+| A `char *` series or a string push | Write `NULL`. |
+| A new row in a column that you build by hand | Call `df_push_null(col)`. |
+| A row that already exists | Call `df_set_null(col, row)`. |
 
-Warning: in an `int64_t` series, the real value `INT64_MIN` becomes a null.
+### `bool df_set_null(void *col, size_t row)`
+
+Marks row `row` of `col` as null.
+Returns `true` on success.
+Returns `false` if `col` is `NULL`, `row` is past the end, or memory allocation fails.
+
+```c
+int64_t *age = df_series("age", int64_t, 25, 0, 19);
+df_set_null(age, 1);   /* Row 1 is now null. */
+```
+
+- The function sets the stored value to zero bytes.
+- In a string column, the function frees the string first.
+- A row that is already null stays null. The function returns `true`.
+- The column does not move, so `col` stays valid. You can call it on a column in a dataframe.
 
 Always check `df_is_null(col, i)` before you use a value.
 A null row holds zero bytes, so `col[i]` reads as `0` or `NULL`.
@@ -250,13 +349,16 @@ The last line shows the full row count and the column count.
 - Floating-point values print with two decimal places.
 - Column widths count wide characters, such as Chinese and Japanese characters, as two columns.
 
-CFrames does not store column types, so `df_print` guesses them:
+`df_print` chooses the format from the column header:
 
-- A column with copied strings is a string column.
-- A 4-byte or 8-byte column with values that look like floating-point numbers is a float column.
-- Any other column is an integer column.
+- A column with copied strings prints as text.
+- A column from a `float` or `double` push or series prints with two decimal places.
+- A column of an unsigned type prints as an unsigned integer. Examples are `uint32_t` and `size_t`.
+- Another column with 1, 2, 4 or 8-byte elements prints as a signed integer.
+- A column with any other element size prints as `<Nb>`, where N is the size in bytes.
 
-See [Known issues](internals.md#known-issues) for the limits of these guesses.
+Very large floating-point values print in short exponent form.
+A value of 10^15 or more, or of -10^15 or less, prints like `1e+100`.
 
 ## Memory and ownership
 
@@ -265,9 +367,9 @@ See [Known issues](internals.md#known-issues) for the limits of these guesses.
 | A dataframe | You. Call `df_free`. |
 | A column in a dataframe | The dataframe. `df_free` frees it. |
 | A column not in a dataframe | You. Call `df_col_free`. |
-| A string added with `df_push_str` or `df_series` | The column. |
-| A string added with `df_push` | You. The column does not free it. |
-| A name passed to `df_add` or `df_series` | You. CFrames keeps its own copy. |
+| A string added with `df_push`, `df_series` or `df_add_series` | The column. CFrames copies it. |
+| The string that you passed in | You. CFrames keeps its own copy. |
+| A name passed to `df_add`, `df_series` or `df_add_series` | You. CFrames keeps its own copy. |
 
 CFrames is not thread-safe.
 Do not change one dataframe from two threads at the same time.
