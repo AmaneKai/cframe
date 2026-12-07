@@ -48,6 +48,9 @@ DF_API void  *df__col_push_null(void *col, size_t elem_size);
 DF_API char **df__col_push_str(char **col, const char *s);
 DF_API void   df__col_free(void *col);
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size);
+DF_API void *df__make_series(const char *name, const char *tname, const void *vals, size_t n, size_t esz);
+DF_API df_t *df__from_cols(void *const *cols, size_t ncols);
+DF_API void  df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
 #define df_len(a)         ((a) ? df__hdr(a)->len : 0)
@@ -84,6 +87,26 @@ DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_siz
 
 #define df_add(df, name, col) \
     df__add_col((df), (name), (col), sizeof(*(col)))
+
+#define df_filter(df, i, expr) \
+    do { \
+        size_t *_df_keep = NULL; \
+        for (size_t i = 0, _df_n = df_nrows(df); i < _df_n; i++) { \
+            if (expr) df_push(_df_keep, i); \
+        } \
+        df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        df_col_free(_df_keep); \
+    } while (0)
+
+#define DF_NULL INT64_MIN
+
+#define df_series(name, T, ...) \
+    df__make_series((name), #T, (const T[]){ __VA_ARGS__ }, \
+                    sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T))
+
+#define df_from(...) \
+    df__from_cols((void *const[]){ __VA_ARGS__ }, \
+                  sizeof((void *const[]){ __VA_ARGS__ }) / sizeof(void *))
 
 #define df_filter(df, i, expr) \
     do { \
@@ -376,6 +399,60 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
 
         hdr->len = n_keep;
     }
+}
+
+static bool df__is_null_lit(const void *elem, size_t esz, bool is_str)
+{
+    if (is_str) 
+        return *(const char *const *)elem == NULL;
+    if (esz != 8) 
+        return false;
+
+    int64_t i_null = DF_NULL;
+    double  f_null = (double)DF_NULL;
+
+    return memcmp(elem, &i_null, 8) == 0 || memcmp(elem, &f_null, 8) == 0;
+}
+
+DF_API void *df__make_series(const char *name, const char *tname, const void *vals, size_t n, size_t esz)
+{
+    bool is_str = strchr(tname, '*') != NULL;
+    void *col   = df__col_grow(NULL, n, esz);
+    if (!col) 
+        return NULL;
+
+    for (size_t i = 0; i < n; i++) {
+        const char *src = (const char *)vals + i * esz;
+
+        if (df__is_null_lit(src, esz, is_str)) {
+            col = df__col_push_null(col, esz);
+        } else if (is_str) {
+            col = df__col_push_str((char **)col, *(const char *const *)src);
+        } else {
+            col = df__col_grow(col, df_len(col) + 1, esz);
+            memcpy((char *)col + df__hdr(col)->len * esz, src, esz);
+            df__hdr(col)->len++;
+        }
+    }
+
+    if (col) 
+        df__hdr(col)->name = df__strdup(name);
+
+    return col;
+}
+
+DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
+{
+    df_t *df = df_new();
+    if (!df) 
+        return NULL;
+
+    for (size_t i = 0; i < ncols; i++) {
+        if (cols[i])
+            df__add_col(df, df__hdr(cols[i])->name, cols[i], df__hdr(cols[i])->elem_size);
+    }
+
+    return df;
 }
 
 /* ==================== df_print.c ==================== */

@@ -244,5 +244,56 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
     }
 }
 
+static bool df__is_null_lit(const void *elem, size_t esz, bool is_str)
+{
+    if (is_str) 
+        return *(const char *const *)elem == NULL;
+    if (esz != 8) 
+        return false;
 
+    int64_t i_null = DF_NULL;
+    double  f_null = (double)DF_NULL;
 
+    return memcmp(elem, &i_null, 8) == 0 || memcmp(elem, &f_null, 8) == 0;
+}
+
+DF_API void *df__make_series(const char *name, const char *tname, const void *vals, size_t n, size_t esz)
+{
+    bool is_str = strchr(tname, '*') != NULL;
+    void *col   = df__col_grow(NULL, n, esz);
+    if (!col) 
+        return NULL;
+
+    for (size_t i = 0; i < n; i++) {
+        const char *src = (const char *)vals + i * esz;
+
+        if (df__is_null_lit(src, esz, is_str)) {
+            col = df__col_push_null(col, esz);
+        } else if (is_str) {
+            col = df__col_push_str((char **)col, *(const char *const *)src);
+        } else {
+            col = df__col_grow(col, df_len(col) + 1, esz);
+            memcpy((char *)col + df__hdr(col)->len * esz, src, esz);
+            df__hdr(col)->len++;
+        }
+    }
+
+    if (col) 
+        df__hdr(col)->name = df__strdup(name);
+
+    return col;
+}
+
+DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
+{
+    df_t *df = df_new();
+    if (!df) 
+        return NULL;
+
+    for (size_t i = 0; i < ncols; i++) {
+        if (cols[i])
+            df__add_col(df, df__hdr(cols[i])->name, cols[i], df__hdr(cols[i])->elem_size);
+    }
+
+    return df;
+}
