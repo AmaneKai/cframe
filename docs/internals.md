@@ -33,11 +33,15 @@ The script builds `df.h` in this order:
 1. It adds `src/df_api.h`. This part is always visible.
 2. It adds a `#ifdef DF_IMPLEMENTATION` guard.
 3. It defines `DF__PRIV` as `static`.
-4. It adds each file in `IMPL_FILES`, in list order.
+4. It adds each file in `IMPL_FILES`, in order.
 5. It closes the guard.
 
 The script removes each `#include "df_..."` line.
+It also removes the blank lines before that line and all whitespace after it.
 It keeps the standard includes, such as `<stdlib.h>`.
+
+The script reads every source file before it writes `df.h`.
+If a file is missing, it stops with an error, and `df.h` does not change.
 
 Warning: the files in `src/` do not compile on their own.
 `df_col.c` uses `DF__PRIV`, and only the build script defines it.
@@ -284,8 +288,6 @@ Use this procedure to add a new part of the library, for example CSV input.
 5. Add the file name to `IMPL_FILES` in `tools/amalgamate.py`.
 6. Add tests to `tests/test_main.c`.
 7. Run `make test`.
-
-The `IMPL_FILES` list already has commented-out entries for `df_csv.c`, `df_ops.c` and `df_agg.c`.
 
 Warning: each entry in `IMPL_FILES` needs a comma after it.
 Python joins two strings with no comma between them into one name.
