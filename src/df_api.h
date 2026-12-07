@@ -32,6 +32,7 @@ typedef struct {
     void **cols;
     size_t ncols;
     size_t cols_cap;
+    bool failed;
 } df_t;
 
 DF_API df_t  *df_new(void);
@@ -41,6 +42,9 @@ DF_API void  *df_col(const df_t *df, const char *name);
 DF_API void  *df_col_at(const df_t *df, size_t idx);
 DF_API void   df_print(const df_t *df, size_t max_rows);
 DF_API bool   df_set_null(void *col, size_t row);
+DF_API bool   df_ok(const df_t *df);
+DF_API bool   df_shrink(df_t *df);
+DF_API void   df__fail(df_t *df);
 DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
@@ -71,11 +75,14 @@ static inline bool df__ok(bool ok) { return ok; }
                                   unsigned int: true, unsigned long: true, \
                                   unsigned long long: true, default: false)
 
-#define DF_NULL 0
+#define DF_NULL 00000000
+
+#define DF__STR_I(...) #__VA_ARGS__
+#define DF__STR(...)   DF__STR_I(__VA_ARGS__)
 
 #define df_push(a, val) \
     df__ok(df__col_prepare(&(a), sizeof(*(a)), df__is_flt(*(a)), df__is_uns(*(a))) \
-        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), #val)) \
+        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), DF__STR(val))) \
         : false)
 
 #define df_push_null(a) \
@@ -89,17 +96,14 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_add(df, name, col) \
     df__add_col((df), (name), (col), sizeof(*(col)))
 
-#define df__series(name, text, T, ...) \
-    df__make_series((name), (text), (const T[]){ __VA_ARGS__ }, \
+#define df_series(name, T, ...) \
+    df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \
                     sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T), \
                     df__is_str(*(const T *)0), df__is_flt(*(const T *)0), \
                     df__is_uns(*(const T *)0))
 
-#define df_series(name, T, ...) \
-    df__series((name), #__VA_ARGS__, T, __VA_ARGS__)
-
 #define df_add_series(df, name, T, ...) \
-    df__add_series((df), (name), df__series((name), #__VA_ARGS__, T, __VA_ARGS__))
+    df__add_series((df), (name), df_series((name), T, __VA_ARGS__))
 
 #define df_from(...) \
     df__from_cols((void *const[]){ __VA_ARGS__ }, \
@@ -113,6 +117,7 @@ static inline bool df__ok(bool ok) { return ok; }
             if (expr) _df_ok = df_push(_df_keep, i); \
         } \
         if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        else df__fail(df); \
         df_col_free(_df_keep); \
     } while (0)
 

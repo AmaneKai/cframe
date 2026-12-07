@@ -47,11 +47,13 @@ typedef struct {
     void **cols;
     size_t ncols;
     size_t cols_cap;
+    bool   failed;
 } df_t;
 ```
 
 `df_t` holds the columns of one dataframe.
 `ncols` is the number of columns.
+`failed` is `true` after an operation on the dataframe fails. Read it with `df_ok`.
 Read the fields if you need them. Do not change them.
 
 ### `df_col_hdr`
@@ -75,7 +77,7 @@ df_t *df = df_new();
 
 Makes one named column of type `T` from a list of values.
 Returns the column as `void *`.
-Returns `NULL` if memory allocation fails, or if the value list is not valid. See [Nulls](#nulls).
+Returns `NULL` if memory allocation fails.
 
 ```c
 void *ages  = df_series("age",  int64_t, 25, DF_NULL, 19);
@@ -190,9 +192,52 @@ df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
 ```
 
 - CFrames evaluates `expr` once per row, in row order.
-- If memory allocation fails, the filter removes no rows. The dataframe does not change.
+- If memory allocation fails, the filter removes no rows, and `df_ok(df)` becomes `false`.
 - CFrames frees the strings in the removed rows of string columns.
 - Column pointers stay valid after the filter. The filter does not move the columns.
+- The filter does not free memory. Call `df_shrink` to free it.
+
+### `bool df_ok(const df_t *df)`
+
+Returns `true` if every operation on `df` worked.
+Returns `false` if any operation failed, or if `df` is `NULL`.
+
+These operations make `df_ok` return `false` when they fail:
+`df_add`, `df_add_series` and `df_filter`.
+The flag stays set. Later successful operations do not clear it.
+
+Check `df_ok` once, at the end of a sequence of operations:
+
+```c
+df_t *df = df_from(df_series("age", int64_t, 25, 31, 19));
+df_add_series(df, "city", char *, "Tokyo", "Osaka", DF_NULL);
+df_filter(df, i, i > 0);
+if (!df_ok(df)) {
+    /* An operation failed. Some steps did not happen. */
+}
+```
+
+`df_ok(NULL)` returns `false`, so the check also catches a failed `df_from`.
+
+### `bool df_shrink(df_t *df)`
+
+Frees the unused memory of every column.
+Each column keeps exactly its rows, and no spare capacity.
+Returns `true` if every column shrank.
+Returns `false` if a reallocation failed. That column keeps its old memory, and no data is lost.
+
+Warning: `df_shrink` moves the columns in memory.
+Every column pointer from `df_col` or `df_col_at` is invalid after the call.
+Call `df_col` again before you use a column.
+
+```c
+df_filter(df, i, score[i] > 90.0);   /* Removes most rows. */
+df_shrink(df);
+score = df_col(df, "score");         /* Get the column again. */
+```
+
+Call `df_shrink` after a filter that removes most rows of a large table.
+For small tables, you do not need it.
 
 ### `void df_free(df_t *df)`
 
@@ -287,27 +332,32 @@ df_t *df = df_from(
 ```
 
 `DF_NULL` is never confused with real data.
-Its value is `0`, but CFrames does not look at the value.
-The macros turn their arguments into text, and CFrames looks for the word `DF_NULL`.
+Its value is `0`, written with 8 digits: `00000000`.
+CFrames does not look at the value. The macros turn their arguments into text,
+and CFrames looks for the text `00000000`. A normal `0` is the text `0`.
 So `0`, `INT32_MIN` and every other number stay real data.
 
-Follow these rules when you use `DF_NULL`:
+These forms all work:
 
-- Write the word `DF_NULL` directly in the call.
-  Warning: a macro of your own that means `DF_NULL` stores a real `0`.
-  For example, after `#define MISSING DF_NULL`, the value `MISSING` is a `0`, not a null.
-- Do not wrap `df_series` or `df_push` in a macro of your own that passes the values on.
-  Before the values reach `df_series`, the preprocessor turns `DF_NULL` into `0`.
-  `df_add_series` is safe, because CFrames handles this case.
-- In a struct series, write `{DF_NULL}` with braces:
+```c
+#define MISSING DF_NULL
+#define AGES(...) df_series("age", int64_t, __VA_ARGS__)
 
-  ```c
-  Vec3 *v = df_series("v", Vec3, {1, 2, 3}, {DF_NULL}, {4, 5, 6});
-  ```
+df_series("a", int64_t, 1, MISSING, (DF_NULL));   /* An alias and parentheses */
+AGES(25, DF_NULL, 19);                            /* Your own wrapper macro */
+df_push(age, MISSING);                            /* An alias in df_push */
+```
 
-  A bare `DF_NULL` fills only the first field of a struct. Then the later values shift.
-- Do not put a macro in the list that expands to more than one value.
-  Then the text and the values disagree, and `df_series` returns `NULL`.
+In a struct series, write `{DF_NULL}` with braces:
+
+```c
+Vec3 *v = df_series("v", Vec3, {1, 2, 3}, {DF_NULL}, {4, 5, 6});
+```
+
+A bare `DF_NULL` fills only the first field of a struct. Then the later values shift.
+
+Warning: do not write the number `00000000` (eight zeros) as real data.
+CFrames reads it as `DF_NULL`. Write `0` instead.
 
 ### Other ways to make a null
 

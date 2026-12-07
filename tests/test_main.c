@@ -201,6 +201,8 @@ static void test_push_null_out_of_memory(void)
  * Now CFrames finds the word DF_NULL in the macro argument text. */
 typedef struct { float x, y, z; } Vec3;
 #define TWO_VALUES 1, 2
+#define MISSING DF_NULL
+#define MY_SERIES(name, ...) df_series((name), int64_t, __VA_ARGS__)
 
 static void test_df_null_text(void)
 {
@@ -228,8 +230,22 @@ static void test_df_null_text(void)
     int *t = df_series("t", int, 1, DF_NULL,);
     assert(t && df_len(t) == 2 && df_is_null(t, 1));
 
-    /* A macro that hides two values: the text and the array disagree, so it fails. */
-    assert(df_series("m", int, TWO_VALUES, DF_NULL) == NULL);
+    /* A macro that expands to two values: the text is expanded too, so it works. */
+    int *m = df_series("m", int, TWO_VALUES, DF_NULL);
+    assert(m && df_len(m) == 3 && m[1] == 2 && df_is_null(m, 2));
+    df_col_free(m);
+
+    /* An alias, parentheses and a wrapper macro all still mean DF_NULL. */
+    int64_t *w = MY_SERIES("w", 5, MISSING, (DF_NULL), 0, 00);
+    assert(w && df_len(w) == 5 && df_null_count(w) == 2);
+    assert(df_is_null(w, 1) && df_is_null(w, 2));
+    assert(!df_is_null(w, 3) && !df_is_null(w, 4));     /* 0 and 00 are real zeros */
+    df_col_free(w);
+
+    int64_t *q = NULL;
+    assert(df_push(q, MISSING) && df_push(q, (DF_NULL)) && df_push(q, 0));
+    assert(df_null_count(q) == 2 && !df_is_null(q, 2));
+    df_col_free(q);
 
     /* df_push and df_add_series also see the word DF_NULL. */
     int64_t *p = NULL;
@@ -302,6 +318,75 @@ static void test_add_series(void)
     assert(live_blocks == 0);
 }
 
+/* df_ok reports a failed operation, and the flag stays set. */
+static void test_df_ok(void)
+{
+    assert(!df_ok(NULL));
+
+    df_t *df = df_from(df_series("n", int64_t, 1, 2, 3));
+    assert(df_ok(df));
+
+    df_filter(df, i, i > 0);
+    assert(df_ok(df) && df_nrows(df) == 2);
+
+    /* A wrong length fails. */
+    assert(!df_add_series(df, "bad", int64_t, 1, 2, 3));
+    assert(!df_ok(df));
+    df_free(df);
+
+    /* A filter that runs out of memory fails, and the rows stay. */
+    df = df_from(df_series("n", int64_t, 1, 2, 3));
+    fail_after = 0;
+    df_filter(df, i, i > 0);
+    fail_after = -1;
+    assert(!df_ok(df) && df_nrows(df) == 3);
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+/* df_shrink frees unused capacity and keeps the data. */
+static void test_df_shrink(void)
+{
+    int64_t *n = NULL;
+    char **s = NULL;
+    for (int64_t v = 0; v < 100; v++) {
+        assert(df_push(n, v));
+        assert(df_push(s, v % 2 ? "odd" : "even"));
+    }
+    assert(df_push_null(n));
+    assert(df_push(s, DF_NULL));
+
+    df_t *df = df_new();
+    assert(df_add(df, "n", n) && df_add(df, "s", s));
+    df_filter(df, i, i % 10 == 0 || i == 100);
+    assert(df_nrows(df) == 11);
+    assert(df_cap(df_col(df, "n")) > 11);
+
+    assert(df_shrink(df));
+    n = df_col(df, "n");                   /* The columns moved: get them again. */
+    s = df_col(df, "s");
+    assert(df_cap(n) == 11 && df_cap(s) == 11);
+    assert(n[5] == 50 && strcmp(s[5], "even") == 0);
+    assert(df_is_null(n, 10) && df_is_null(s, 10) && df_null_count(n) == 1);
+
+    /* The columns still grow after a shrink. */
+    assert(df_push(n, 7) && df_len(n) == 12 && n[11] == 7 && !df_is_null(n, 11));
+    df->cols[0] = n;
+    assert(df_push(s, "x"));
+    df->cols[1] = s;
+
+    /* A failed shrink keeps every column valid. */
+    assert(df_push(n, 8));
+    df->cols[0] = n;
+    fail_after = 0;
+    assert(!df_shrink(df));
+    fail_after = -1;
+    assert(df_len(df_col(df, "n")) == 13);
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -314,6 +399,8 @@ int main(void)
     test_push_null_out_of_memory();
     test_push_strings();
     test_add_series();
+    test_df_ok();
+    test_df_shrink();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

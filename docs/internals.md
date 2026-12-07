@@ -11,6 +11,8 @@ To use the library, read the [API reference](api.md).
 - [Column growth](#column-growth)
 - [Null flags](#null-flags)
 - [How DF_NULL works](#how-df_null-works)
+- [The failed flag](#the-failed-flag)
+- [Shrinking](#shrinking)
 - [Type flags](#type-flags)
 - [How df_push works](#how-df_push-works)
 - [String ownership](#string-ownership)
@@ -119,38 +121,71 @@ If any allocation fails, `df__make_series` frees the partial column and returns 
 
 ## How DF_NULL works
 
-`DF_NULL` is `0`. The value is only a placeholder that fits every element type.
+`DF_NULL` is `00000000`: a zero written with 8 digits.
+As a value, it is a plain `0`, so it fits every element type.
 CFrames finds nulls by text, not by value.
 
-The C operator `#` turns a macro argument into a string literal.
-It works before any macro inside the argument is expanded.
-So `#__VA_ARGS__` still holds the word `DF_NULL`, and the value array holds `0`.
+`DF__STR(...)` turns its arguments into a string literal in two steps:
+
+```c
+#define DF__STR_I(...) #__VA_ARGS__
+#define DF__STR(...)   DF__STR_I(__VA_ARGS__)
+```
+
+The `#` operator alone does not expand macros.
+The extra step expands every macro first, and then `#` turns the result into text.
+So `DF_NULL`, an alias of it, and `(DF_NULL)` all give the text `00000000`.
+A normal `0` gives the text `0`.
+
+Expansion first also makes wrapper macros safe.
+A wrapper expands `DF_NULL` to `00000000` before it passes the values on.
+`00000000` is not a macro, so it stays the same until `DF__STR` turns it into text.
 
 `df_series(name, T, ...)` passes two forms of the same list to `df__make_series`:
 
 - `(const T[]){ __VA_ARGS__ }`: the values.
-- `#__VA_ARGS__`: the text, for example `"25, DF_NULL, 19"`.
+- `DF__STR(__VA_ARGS__)`: the text, for example `"25, 00000000, 19"`.
 
 `df__make_series` reads the text one item at a time, beside the values:
 
 1. `df__text_count` counts the items. If the count is not the same as the value count, the function returns `NULL`.
+   This check is a safety net. The expanded text always has the same items as the array.
 2. `df__text_item_end` finds the comma at the end of each item.
    It skips commas inside quotes and inside `(...)`, `{...}` and `[...]`.
    It also skips escaped quotes, such as `\"`.
-3. `df__text_is_null` checks if the item is `DF_NULL` or `{DF_NULL}`.
-4. If it is, the function adds a null. Otherwise it copies the value.
+3. `df__text_is_null` removes outer `(...)` and `{...}` pairs, then checks for `00000000`.
+4. If the item is `00000000`, the function adds a null. Otherwise it copies the value.
 
-`df_push(a, val)` passes `#val` to `df__col_commit`, which uses the same check.
+`df_push(a, val)` passes `DF__STR(val)` to `df__col_commit`, which uses the same check.
 
-The text must come from the public macro itself.
-If a macro passes `__VA_ARGS__` on to another macro, the preprocessor expands the arguments first.
-Then `DF_NULL` becomes `0` before the inner macro can turn it into text.
-For this reason, `df_series` and `df_add_series` both call the internal `df__series` macro with their own `#__VA_ARGS__`.
-`df_add_series` does not call `df_series`.
+`df_add_series` calls `df_series` directly. The two-step expansion keeps the text correct.
 
-The count check in step 1 catches a macro that expands to several values.
-For example, with `#define PAIR 1, 2`, the text has one item and the array has two values.
-Without the check, the nulls would land on the wrong rows.
+Clang treats `00000000` as a literal zero.
+So `DF_NULL` in a pointer series and `{DF_NULL}` in a struct series cause no warnings.
+
+## The failed flag
+
+`df_t` has a `bool failed` field. `df_ok(df)` returns `df && !df->failed`.
+
+`df__fail(df)` sets the flag. These functions call it on failure:
+
+- `df__add_col`, which `df_add` uses. A private function, `df__add_col_impl`, does the work.
+- `df__add_series`, when `df_series` returned `NULL`.
+- The `df_filter` macro, when a push to its keep list fails.
+
+The flag never clears. One check at the end covers every earlier step.
+
+## Shrinking
+
+`df_shrink` calls `DF_REALLOC` on each column that has spare capacity.
+The new capacity is the length, or 1 for an empty column.
+
+It shrinks the column block first, and the null flags second.
+The flags must always cover the capacity, because a push writes `valid[len]` without a check.
+If the column shrink fails, the flags keep their old, larger size, which is safe.
+
+The column blocks move, so `df_shrink` writes the new pointers into `df->cols`.
+Pointers that the user holds become invalid. `df_filter` never shrinks, so its pointers stay valid.
 
 ## Type flags
 
@@ -269,12 +304,10 @@ Python joins two strings with no comma between them into one name.
 No bugs are known now.
 These limits are part of the design:
 
-1. **`df_filter` does not report an allocation failure.**
-   The macro is a statement, so it cannot return a value.
-   On failure, it leaves the dataframe as it was.
-2. **`df__keep_rows` does not shrink memory.**
-   A column keeps its capacity after a filter.
-3. **`DF_NULL` works only when written directly.**
-   CFrames finds it by text, so these forms store a real `0`:
-   a macro alias such as `#define MISSING DF_NULL`, the form `(DF_NULL)`,
-   and a user macro that passes values on to `df_series` or `df_push`.
+1. **The text `00000000` always means `DF_NULL`.**
+   A real zero written with eight digits becomes a null. Write `0` instead.
+2. **`df_ok` does not say which operation failed.**
+   It reports only that at least one operation failed. The flag never clears.
+3. **`df__keep_rows` does not shrink memory by itself.**
+   Shrinking moves the columns, and `df_filter` promises that column pointers stay valid.
+   Call `df_shrink` when you want the memory back.

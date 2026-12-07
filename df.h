@@ -36,6 +36,7 @@ typedef struct {
     void **cols;
     size_t ncols;
     size_t cols_cap;
+    bool failed;
 } df_t;
 
 DF_API df_t  *df_new(void);
@@ -45,6 +46,9 @@ DF_API void  *df_col(const df_t *df, const char *name);
 DF_API void  *df_col_at(const df_t *df, size_t idx);
 DF_API void   df_print(const df_t *df, size_t max_rows);
 DF_API bool   df_set_null(void *col, size_t row);
+DF_API bool   df_ok(const df_t *df);
+DF_API bool   df_shrink(df_t *df);
+DF_API void   df__fail(df_t *df);
 DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
@@ -75,11 +79,14 @@ static inline bool df__ok(bool ok) { return ok; }
                                   unsigned int: true, unsigned long: true, \
                                   unsigned long long: true, default: false)
 
-#define DF_NULL 0
+#define DF_NULL 00000000
+
+#define DF__STR_I(...) #__VA_ARGS__
+#define DF__STR(...)   DF__STR_I(__VA_ARGS__)
 
 #define df_push(a, val) \
     df__ok(df__col_prepare(&(a), sizeof(*(a)), df__is_flt(*(a)), df__is_uns(*(a))) \
-        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), #val)) \
+        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), DF__STR(val))) \
         : false)
 
 #define df_push_null(a) \
@@ -93,17 +100,14 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_add(df, name, col) \
     df__add_col((df), (name), (col), sizeof(*(col)))
 
-#define df__series(name, text, T, ...) \
-    df__make_series((name), (text), (const T[]){ __VA_ARGS__ }, \
+#define df_series(name, T, ...) \
+    df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \
                     sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T), \
                     df__is_str(*(const T *)0), df__is_flt(*(const T *)0), \
                     df__is_uns(*(const T *)0))
 
-#define df_series(name, T, ...) \
-    df__series((name), #__VA_ARGS__, T, __VA_ARGS__)
-
 #define df_add_series(df, name, T, ...) \
-    df__add_series((df), (name), df__series((name), #__VA_ARGS__, T, __VA_ARGS__))
+    df__add_series((df), (name), df_series((name), T, __VA_ARGS__))
 
 #define df_from(...) \
     df__from_cols((void *const[]){ __VA_ARGS__ }, \
@@ -117,6 +121,7 @@ static inline bool df__ok(bool ok) { return ok; }
             if (expr) _df_ok = df_push(_df_keep, i); \
         } \
         if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        else df__fail(df); \
         df_col_free(_df_keep); \
     } while (0)
 
@@ -358,22 +363,23 @@ static const char *df__text_item_end(const char *p)
 
 static bool df__text_is_null(const char *start, const char *end)
 {
-    while (start < end && *start == ' ') 
-        start++;
-    while (end > start && end[-1] == ' ') 
-        end--;
-
-    if (end - start >= 2 && *start == '{' && end[-1] == '}') {
-        start++;
-        end--;
-
-        while (start < end && *start == ' ') 
+    for (;;) {
+        while (start < end && *start == ' ')
             start++;
-        while (end > start && end[-1] == ' ') 
+        while (end > start && end[-1] == ' ')
             end--;
+
+        bool wrapped = end - start >= 2 &&
+                       ((*start == '(' && end[-1] == ')') ||
+                        (*start == '{' && end[-1] == '}'));
+        if (!wrapped)
+            break;
+
+        start++;
+        end--;
     }
 
-    return end - start == 7 && memcmp(start, "DF_NULL", 7) == 0;
+    return end - start == 8 && memcmp(start, "00000000", 8) == 0;
 }
 
 static size_t df__text_count(const char *text)
@@ -475,7 +481,18 @@ DF_API df_t *df_new(void)
     return (df_t *)DF_CALLOC(1, sizeof(df_t));
 }
 
-DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size)
+DF_API bool df_ok(const df_t *df)
+{
+    return df && !df->failed;
+}
+
+DF_API void df__fail(df_t *df)
+{
+    if (df)
+        df->failed = true;
+}
+
+static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size)
 {
     if (!df || !name) 
         return false;
@@ -516,6 +533,15 @@ DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size)
     df->cols[df->ncols++] = col;
 
     return true;
+}
+
+DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size)
+{
+    if (df__add_col_impl(df, name, col, elem_size))
+        return true;
+
+    df__fail(df);
+    return false;
 }
 
 DF_API void *df_col(const df_t *df, const char *name)
@@ -613,8 +639,10 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
 
 DF_API bool df__add_series(df_t *df, const char *name, void *col)
 {
-    if (!col) 
+    if (!col) {
+        df__fail(df);
         return false;
+    }
 
     if (!df__add_col(df, name, col, df__hdr(col)->elem_size)) {
         df__col_free(col);
@@ -675,6 +703,40 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
 
         hdr->len = n_keep;
     }
+}
+
+DF_API bool df_shrink(df_t *df)
+{
+    if (!df)
+        return false;
+
+    bool ok = true;
+
+    for (size_t c = 0; c < df->ncols; c++) {
+        df_col_hdr *hdr = df__hdr(df->cols[c]);
+        size_t cap = hdr->len ? hdr->len : 1;
+        if (hdr->cap <= cap)
+            continue;
+
+        df_col_hdr *small = (df_col_hdr *)DF_REALLOC(hdr, df__col_bytes(cap, hdr->elem_size));
+        if (!small) {
+            ok = false;
+            continue;
+        }
+
+        small->cap = cap;
+        df->cols[c] = small->data;
+
+        if (small->valid) {
+            uint8_t *v = (uint8_t *)DF_REALLOC(small->valid, cap);
+            if (v) {
+                small->valid = v;
+                small->valid_cap = cap;
+            }
+        }
+    }
+
+    return ok;
 }
 
 /* ==================== df_print.c ==================== */
