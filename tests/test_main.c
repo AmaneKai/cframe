@@ -32,6 +32,8 @@ static void test_free(void *p) { if (p) live_blocks--; free(p); }
 #define DF_REALLOC(p, sz)  test_realloc((p), (sz))
 #define DF_CALLOC(n, sz)   test_calloc((n), (sz))
 #define DF_FREE(p)         test_free(p)
+static int refused = 0;
+#define DF_ASSERT(x)       ((x) ? (void)0 : (void)refused++)
 #define DF_IMPLEMENTATION
 #include "df.h"
 
@@ -66,8 +68,8 @@ static void test_basic(void)
     printf("--- Full DataFrame ---\n");
     df_print(df, 10);
 
-    int64_t *age   = df_col(df, "age");
-    double  *score = df_col(df, "score");
+    int64_t *age   = df_col(df, "age", int64_t);
+    double  *score = df_col(df, "score", double);
     assert(df_is_null(age, 1));
 
     df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
@@ -254,7 +256,7 @@ static void test_df_null_text(void)
 
     df_t *df = df_new();
     assert(df_add_series(df, "x", int64_t, DF_NULL, 0));
-    assert(df_is_null(df_col(df, "x"), 0) && !df_is_null(df_col(df, "x"), 1));
+    assert(df_is_null(df_col(df, "x", int64_t), 0) && !df_is_null(df_col(df, "x", int64_t), 1));
     df_free(df);
 
     df_col_free(a); df_col_free(u); df_col_free(h); df_col_free(s);
@@ -301,7 +303,7 @@ static void test_add_series(void)
     assert(df_add_series(df, "region", char *, "Kanto", NULL, "Kyushu"));
     assert(df_add_series(df, "n", int64_t, 1, 2, 3));
     assert(df_nrows(df) == 3 && df->ncols == 2);
-    assert(df_is_null(df_col(df, "region"), 1));
+    assert(df_is_null(df_col(df, "region", char *), 1));
 
     /* Wrong length: the new column is freed, and the dataframe does not change. */
     long before = live_blocks;
@@ -360,30 +362,76 @@ static void test_df_shrink(void)
     assert(df_add(df, "n", n) && df_add(df, "s", s));
     df_filter(df, i, i % 10 == 0 || i == 100);
     assert(df_nrows(df) == 11);
-    assert(df_cap(df_col(df, "n")) > 11);
+    assert(df_cap(df_col(df, "n", int64_t)) > 11);
 
     assert(df_shrink(df));
-    n = df_col(df, "n");                   /* The columns moved: get them again. */
-    s = df_col(df, "s");
+    n = df_col(df, "n", int64_t);          /* The columns moved: get them again. */
+    s = df_col(df, "s", char *);
     assert(df_cap(n) == 11 && df_cap(s) == 11);
     assert(n[5] == 50 && strcmp(s[5], "even") == 0);
     assert(df_is_null(n, 10) && df_is_null(s, 10) && df_null_count(n) == 1);
 
-    /* The columns still grow after a shrink. */
-    assert(df_push(n, 7) && df_len(n) == 12 && n[11] == 7 && !df_is_null(n, 11));
-    df->cols[0] = n;
-    assert(df_push(s, "x"));
-    df->cols[1] = s;
-
     /* A failed shrink keeps every column valid. */
-    assert(df_push(n, 8));
-    df->cols[0] = n;
+    df_filter(df, i, i < 5);
     fail_after = 0;
     assert(!df_shrink(df));
     fail_after = -1;
-    assert(df_len(df_col(df, "n")) == 13);
+    assert(df_len(df_col(df, "n", int64_t)) == 5);
 
     df_free(df);
+    assert(live_blocks == 0);
+}
+
+/* A lookup with the wrong type returns NULL. */
+static void test_col_types(void)
+{
+    df_t *df = df_new();
+    double *none = NULL;
+    assert(df_add(df, "empty", none));
+    assert(df_col(df, "empty", double) && !df_col(df, "empty", int64_t));
+    df_free(df);
+
+    df = df_from(df_series("t", double, 1.5), df_series("s", char *, "a"));
+    assert(df_col(df, "t", double) && df_col(df, "s", char *) && df_col(df, "s", const char *));
+    assert(!df_col(df, "t", int64_t));     /* Same size, different type. */
+    assert(!df_col(df, "t", float));
+    assert(!df_col(df, "s", int64_t));
+    assert(!df_col(df, "missing", double));
+    assert(df_col_at(df, 0, double) && !df_col_at(df, 0, char *) && !df_col_at(df, 2, double));
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+/* Bug: a push with the wrong pointer type, or to a column in a dataframe,
+ * corrupted memory. Now the push is refused. */
+static void test_push_refused(void)
+{
+    double *d = NULL;
+    for (int i = 0; i < 16; i++)
+        assert(df_push(d, i));
+
+    refused = 0;
+    char *wrong = (char *)d;
+    assert(!df_push(wrong, 1) && !df_push_null(wrong));
+    assert(refused == 2 && wrong == (char *)d && df_len(d) == 16);
+
+    df_t *df = df_new();
+    assert(df_add(df, "d", d));
+    double *view = df_col(df, "d", double);
+
+    refused = 0;
+    assert(!df_push(view, 1.0) && !df_push_null(view));
+    assert(refused == 2 && view == d && df_nrows(df) == 16);
+
+    /* A column has one owner. */
+    df_t *other = df_new();
+    assert(!df_add(other, "d", view) && !df_ok(other));
+    df_free(other);
+    df_free(df);
+
+    /* df_from frees a column that appears twice only once. */
+    int *c = df_series("c", int, 1, 2);
+    assert(!df_from(c, c));
     assert(live_blocks == 0);
 }
 
@@ -401,6 +449,8 @@ int main(void)
     test_add_series();
     test_df_ok();
     test_df_shrink();
+    test_col_types();
+    test_push_refused();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

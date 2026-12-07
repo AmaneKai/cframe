@@ -22,7 +22,7 @@ int main(void)
     df_add_series(df, "region", char *, "Kanto", "Kansai", "Kansai", DF_NULL, "Kyushu");
 
     /* 3. Build a column in a loop. df_push copies strings for you. */
-    double *temp = df_col(df, "temp");
+    double *temp = df_col(df, "temp", double);
     char  **feel = NULL;
     for (size_t i = 0; i < df_nrows(df); i++)
         df_push(feel, temp[i] > 16.0 ? "warm" : "cool");
@@ -32,11 +32,12 @@ int main(void)
     df_print(df, 0);
 
     /* 4. Read columns as plain C arrays. */
-    char   **city  = df_col(df, "city");
-    int64_t *pop   = df_col(df, "pop_k");
+    char   **city  = df_col(df, "city", char *);
+    int64_t *pop   = df_col(df, "pop_k", int64_t);
+    char   **area  = df_col(df, "region", char *);
 
     printf("\nNulls: city=%zu pop_k=%zu region=%zu\n",
-           df_null_count(city), df_null_count(pop), df_null_count(df_col(df, "region")));
+           df_null_count(city), df_null_count(pop), df_null_count(area));
 
     /* 5. Keep complete rows where the temperature is above 16 degrees. */
     df_filter(df, i,

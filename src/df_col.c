@@ -140,14 +140,35 @@ DF_API char **df__col_push_str(char **col, const char *s)
     return grown;
 }
 
-DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, bool is_flt, bool is_uns)
+/* A push can move a column, so it needs the only pointer to the column,
+ * and the pointer type must match the stored type. */
+static bool df__can_push(void *col, size_t elem_size, df_type type)
+{
+    if (!col)
+        return true;
+
+    df_col_hdr *hdr = df__hdr(col);
+    bool owned = hdr->in_frame;
+    bool matches = hdr->type == type && hdr->elem_size == elem_size;
+
+    DF_ASSERT(!owned && "push to a column that a dataframe owns");
+    DF_ASSERT(matches && "push with the wrong column type");
+
+    return !owned && matches;
+}
+
+DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool is_flt, bool is_uns)
 {
     void *col = NULL;
     memcpy(&col, col_ptr, sizeof(void *));
+    if (!df__can_push(col, elem_size, type))
+        return false;
+
     void *grown = df__col_grow(col, df_len(col) + 1, elem_size);
     if (!grown) 
         return false;
 
+    df__hdr(grown)->type = type;
     df__hdr(grown)->is_flt = is_flt;
     df__hdr(grown)->is_uns = is_uns;
     memcpy(col_ptr, &grown, sizeof(void *));
@@ -155,14 +176,19 @@ DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, bool is_flt, bool i
     return true;
 }
 
-DF_API bool df__col_push_null_ptr(void *col_ptr, size_t elem_size, bool is_flt, bool is_uns)
+DF_API bool df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
+                                  bool is_flt, bool is_uns)
 {
     void *col = NULL;
     memcpy(&col, col_ptr, sizeof(void *));
+    if (!df__can_push(col, elem_size, type))
+        return false;
+
     void *grown = df__col_push_null(col, elem_size);
     if (!grown) 
         return false;
 
+    df__hdr(grown)->type = type;
     df__hdr(grown)->is_flt = is_flt;
     df__hdr(grown)->is_uns = is_uns;
     memcpy(col_ptr, &grown, sizeof(void *));
@@ -328,7 +354,8 @@ DF_API void df__fail(df_t *df)
         df->failed = true;
 }
 
-static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size)
+static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size,
+                             df_type type)
 {
     if (!df || !name) 
         return false;
@@ -337,7 +364,13 @@ static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_
         col = df__col_grow(NULL, 0, elem_size);
         if (!col) 
             return false;
+
+        df__hdr(col)->type = type;
     }
+
+    /* A column has one owner, and its type must match the pointer type. */
+    if (df__hdr(col)->in_frame || df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size)
+        return false;
 
     if (df->ncols > 0 && df_len(col) != df_nrows(df))
         return false;
@@ -366,21 +399,22 @@ static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_
         DF_FREE(hdr->name);
 
     hdr->name = name_copy;
+    hdr->in_frame = true;
     df->cols[df->ncols++] = col;
 
     return true;
 }
 
-DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size)
+DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type)
 {
-    if (df__add_col_impl(df, name, col, elem_size))
+    if (df__add_col_impl(df, name, col, elem_size, type))
         return true;
 
     df__fail(df);
     return false;
 }
 
-DF_API void *df_col(const df_t *df, const char *name)
+static void *df__col_lookup(const df_t *df, const char *name)
 {
     if (!df || !name) 
         return NULL;
@@ -394,12 +428,25 @@ DF_API void *df_col(const df_t *df, const char *name)
     return NULL;
 }
 
-DF_API void *df_col_at(const df_t *df, size_t idx)
+static void *df__col_checked(void *col, df_type type, size_t elem_size)
+{
+    if (!col || df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size)
+        return NULL;
+
+    return col;
+}
+
+DF_API void *df__col_find(const df_t *df, const char *name, df_type type, size_t elem_size)
+{
+    return df__col_checked(df__col_lookup(df, name), type, elem_size);
+}
+
+DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_size)
 {
     if (!df || idx >= df->ncols) 
         return NULL;
 
-    return df->cols[idx];
+    return df__col_checked(df->cols[idx], type, elem_size);
 }
 
 DF_API size_t df_nrows(const df_t *df)
@@ -420,7 +467,8 @@ DF_API void df_free(df_t *df)
 }
 
 DF_API void *df__make_series(const char *name, const char *vals_text, const void *vals,
-                             size_t n, size_t esz, bool is_str, bool is_flt, bool is_uns)
+                             size_t n, size_t esz, df_type type, bool is_str,
+                             bool is_flt, bool is_uns)
 {
     if (df__text_count(vals_text) != n) 
         return NULL;
@@ -464,6 +512,7 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
     }
 
     hdr = df__hdr(col);
+    hdr->type = type;
     hdr->name = df__strdup(name);
     if (!hdr->name) {
         df__col_free(col);
@@ -480,7 +529,7 @@ DF_API bool df__add_series(df_t *df, const char *name, void *col)
         return false;
     }
 
-    if (!df__add_col(df, name, col, df__hdr(col)->elem_size)) {
+    if (!df__add_col(df, name, col, df__hdr(col)->elem_size, df__hdr(col)->type)) {
         df__col_free(col);
         return false;
     }
@@ -495,10 +544,17 @@ DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
         return NULL;
 
     for (size_t i = 0; i < ncols; i++) {
-        if (!cols[i] || !df__add_col(df, df__hdr(cols[i])->name, cols[i], df__hdr(cols[i])->elem_size)) {
-            for (size_t j = i; j < ncols; j++)
-                if (cols[j]) 
+        if (!cols[i] || !df__add_col(df, df__hdr(cols[i])->name, cols[i],
+                                     df__hdr(cols[i])->elem_size, df__hdr(cols[i])->type)) {
+            /* Free each remaining column once. A frame frees the columns it owns. */
+            for (size_t j = i; j < ncols; j++) {
+                bool seen = false;
+                for (size_t k = i; k < j; k++)
+                    seen = seen || cols[k] == cols[j];
+
+                if (cols[j] && !seen && !df__hdr(cols[j])->in_frame)
                     df__col_free(cols[j]);
+            }
 
             df_free(df);
             return NULL;

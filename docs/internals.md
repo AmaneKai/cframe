@@ -77,6 +77,8 @@ The header has these fields:
 | `own_ptrs` | `true` if the elements are strings that the column must free. |
 | `is_flt` | `true` if the elements are `float` or `double`. `df_print` reads this flag. |
 | `is_uns` | `true` if the elements are an unsigned integer type or `bool`. `df_print` reads this flag. |
+| `in_frame` | `true` if a dataframe owns the column. A push is then refused. |
+| `type` | The element type, a `df_type` value. `df_col` and the push macros check it. |
 | `data` | A flexible array member. The elements start here. |
 
 `data` uses `alignas(max_align_t)`.
@@ -193,8 +195,9 @@ Pointers that the user holds become invalid. `df_filter` never shrinks, so its p
 
 ## Type flags
 
-CFrames does not store a full type for each column.
-It stores three flags in the header: `own_ptrs`, `is_flt` and `is_uns`.
+CFrames stores the element type in `type`. The macro `df__type(x)` finds it with `_Generic`.
+Every type that `df_type` does not name is `DF_T_OTHER`, so the checks also compare `elem_size`.
+The header also holds three flags: `own_ptrs`, `is_flt` and `is_uns`.
 
 The macros find the flags at compile time with `_Generic`:
 

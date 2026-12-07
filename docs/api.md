@@ -76,20 +76,19 @@ df_t *df = df_new();
 ### `df_series(name, T, ...)`
 
 Makes one named column of type `T` from a list of values.
-Returns the column as `void *`.
+Returns the column as `T *`.
 Returns `NULL` if memory allocation fails.
 
 ```c
-void *ages  = df_series("age",  int64_t, 25, DF_NULL, 19);
-void *names = df_series("name", char *,  "alice", DF_NULL, "carol");
+int64_t *ages  = df_series("age",  int64_t, 25, DF_NULL, 19);
+char   **names = df_series("name", char *,  "alice", DF_NULL, "carol");
 ```
 
 - Write `DF_NULL` for a missing value. It works for every type.
 - For a `char *` series, CFrames copies each string. A `NULL` string also becomes a null.
 - A series can have any number of values.
 
-CFrames records if `T` is a float type or an unsigned type.
-`df_print` uses this record to format the column.
+CFrames records the type `T`. `df_col` checks it, and `df_print` uses it to format the column.
 
 ### `df_from(...)`
 
@@ -118,9 +117,13 @@ Adds a column to the end of a dataframe, with a new name.
 Returns `true` on success.
 Returns `false` if memory allocation fails.
 It also returns `false` if the column length is not the same as `df_nrows(df)`.
+It returns `false` if a dataframe already owns the column,
+or if the pointer type does not match the column type.
 
 - `df_add` copies `name`. It replaces any name the column had before.
-- On success, the dataframe takes ownership of `col`. Do not free `col` after this call.
+- On success, the dataframe takes ownership of `col`. Do not free or push to `col` after this call.
+- `col` must be `NULL` or a column that CFrames made. Do not pass a normal C array.
+  CFrames cannot detect this mistake, and the program can crash or corrupt memory.
 - On failure, you still own `col`. Free it with `df_col_free`.
 - If `col` is a typed pointer variable that holds `NULL`, CFrames adds an empty column.
   The element size comes from the pointer type.
@@ -161,22 +164,39 @@ Returns the number of rows.
 CFrames reads the length of the first column.
 Returns 0 for a `NULL` dataframe or a dataframe with no columns.
 
-### `void *df_col(const df_t *df, const char *name)`
+### `df_col(df, name, T)`
 
-Returns the column with the given name, or `NULL` if no column has that name.
-Assign the result to a pointer of the correct type.
+Returns the column with the given name as `T *`.
+`T` is the element type.
+
+Returns `NULL` in these cases:
+
+- No column has that name.
+- The column type is not `T`.
 
 ```c
-double *score = df_col(df, "score");
+double *score = df_col(df, "score", double);
+if (!score) {
+    /* No column "score", or it does not hold doubles. */
+}
 ```
 
-Warning: CFrames does not store the element type.
-If you use the wrong pointer type, the program reads wrong values.
+Always check the result. CFrames cannot check the type when the program compiles,
+because it finds the column by name when the program runs.
 
-### `void *df_col_at(const df_t *df, size_t idx)`
+The type must be the same, not only the same size.
+For example, an `int64_t` column is not a `double` column.
+`char *` and `const char *` count as the same type.
+Some names are different types on one system and the same type on another,
+for example `size_t` and `uint64_t`. Use the type that you made the column with.
 
-Returns the column at position `idx`, from 0.
-Returns `NULL` if `idx` is out of range.
+Warning: CFrames cannot tell apart two types that are not numbers, `bool`, `char` or strings,
+if they have the same size. Two structs of the same size are an example.
+
+### `df_col_at(df, idx, T)`
+
+Returns the column at position `idx`, from 0, as `T *`.
+Returns `NULL` if `idx` is out of range, or if the column type is not `T`.
 
 ## Change a dataframe
 
@@ -186,8 +206,8 @@ Keeps the rows where `expr` is true. CFrames removes all other rows.
 `i` is the name of the row-index variable. `expr` can use it.
 
 ```c
-int64_t *age   = df_col(df, "age");
-double  *score = df_col(df, "score");
+int64_t *age   = df_col(df, "age", int64_t);
+double  *score = df_col(df, "score", double);
 df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
 ```
 
@@ -233,7 +253,7 @@ Call `df_col` again before you use a column.
 ```c
 df_filter(df, i, score[i] > 90.0);   /* Removes most rows. */
 df_shrink(df);
-score = df_col(df, "score");         /* Get the column again. */
+score = df_col(df, "score", double); /* Get the column again. */
 ```
 
 Call `df_shrink` after a filter that removes most rows of a large table.
@@ -251,11 +271,20 @@ They can move the column in memory, so they update the variable.
 Each push macro returns `true` on success and `false` if memory allocation fails.
 On failure, the column does not change.
 
+You can push only to a column that no dataframe owns.
+A push can move a column, and the dataframe would keep the old address.
+Add all the values first, then call `df_add`.
+
+A push is also refused if the pointer type does not match the column type.
+A refused push is a programming mistake: CFrames calls `DF_ASSERT`, which stops the program.
+If `DF_ASSERT` does not stop the program, for example with `NDEBUG`, the push returns `false`.
+
 ### `df_push(col, val)`
 
 Adds `val` to the end of `col`.
 `df_push` works for every element type, including strings.
-The push records if the element type is a float type or an unsigned type.
+The first push records the element type.
+C converts `val` to the element type, so a push of `3.9` to an `int` column stores `3`.
 
 ```c
 if (!df_push(prices, 9.99)) {

@@ -36,8 +36,8 @@ int main(void)
 
     df_print(df, 10);
 
-    int64_t *age   = df_col(df, "age");
-    double  *score = df_col(df, "score");
+    int64_t *age   = df_col(df, "age", int64_t);
+    double  *score = df_col(df, "score", double);
 
     /* Keep the rows that have an age and a score above 90. */
     df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
@@ -94,6 +94,7 @@ Define these macros before you include `df.h`.
 |---|---|
 | `DF_IMPLEMENTATION` | Adds the function bodies to this file. |
 | `DF_STATIC` | Makes every public function `static`. Use it when only one file uses CFrames. |
+| `DF_ASSERT` | Replaces `assert` for a refused push. See [`df_push`](api.md#df_pushcol-val). |
 | `DF_MALLOC`, `DF_REALLOC`, `DF_CALLOC`, `DF_FREE` | Replace the memory allocator. Define all four together. |
 
 Example of a custom allocator:
@@ -126,7 +127,7 @@ cc -std=c11 -I. examples/basic.c -o build_basic && ./build_basic
 
 The test build uses AddressSanitizer and UndefinedBehaviorSanitizer.
 These tools stop the program when it reads bad memory or does undefined arithmetic.
-The test passes when the last line is `All df_from + df_series + df_filter tests passed!`.
+The test passes when the last line is `All tests passed!`.
 
 ## Project layout
 
