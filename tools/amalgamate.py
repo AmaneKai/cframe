@@ -12,7 +12,7 @@ API_FILE = "df_api.h"
 IMPL_FILES = [
         "df_internal.h",
         "df_col.c",
-        # "df_print.c"
+        "df_print.c"
         # "df_csv.c"
         # "df_ops.c"
         # "df_agg.c"
