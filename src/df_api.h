@@ -15,23 +15,14 @@
 #endif
 
 typedef struct {
-    const char *name;                                         
-    int       (*fmt)(const void *elem, char *buf, size_t cap);
-    int       (*cmp)(const void *a, const void *b);           
-    uint64_t  (*hash)(const void *elem);                      
-    void      (*copy_elem)(void *dst, const void *src);       
-    void      (*free_elem)(void *elem);                       
-} df_type;
-
-typedef struct {
-    char          *name;
-    size_t         len;
-    size_t         cap;
-    size_t         elem_size;
-    uint8_t       *valid;
-    size_t         valid_cap;
-    size_t         null_count;
-    const df_type *type;
+    char    *name;
+    size_t   len;
+    size_t   cap;
+    size_t   elem_size;
+    uint8_t *valid;
+    size_t   valid_cap;
+    size_t   null_count;
+    bool     own_ptrs;
     alignas(max_align_t) char data[];
 } df_col_hdr;
 
@@ -40,16 +31,6 @@ typedef struct {
     size_t ncols;
     size_t cols_cap;
 } df_t;
-
-DF_API const df_type *df_type_i64(void);
-DF_API const df_type *df_type_f64(void);
-DF_API const df_type *df_type_bool(void);
-DF_API const df_type *df_type_str(void);
-
-#define DF_I64   df_type_i64()
-#define DF_F64   df_type_f64()
-#define DF_BOOL  df_type_bool()
-#define DF_STR   df_type_str()
 
 DF_API df_t  *df_new(void);
 DF_API void   df_free(df_t *df);
@@ -62,7 +43,7 @@ DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
 DF_API void  *df__col_push_null(void *col, size_t elem_size);
 DF_API char **df__col_push_str(char **col, const char *s);
 DF_API void   df__col_free(void *col);
-DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, const df_type *type);
+DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size);
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
 #define df_len(a)         ((a) ? df__hdr(a)->len : 0)
@@ -97,7 +78,17 @@ DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_siz
         if (a) { df__col_free(a); (a) = NULL; } \
     } while (0)
 
-#define df_add(df, name, col, type_ptr) \
-    df__add_col((df), (name), (col), sizeof(*(col)), (type_ptr))
+#define df_add(df, name, col) \
+    df__add_col((df), (name), (col), sizeof(*(col)))
+
+#define df_filter(df, i, expr) \
+    do { \
+        size_t *_df_keep = NULL; \
+        for (size_t i = 0, _df_n = df_nrows(df); i < _df_n; i++) { \
+            if (expr) df_push(_df_keep, i); \
+        } \
+        df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        df_col_free(_df_keep); \
+    } while (0)
 
 #endif /* DF_API_H */

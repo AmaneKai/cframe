@@ -1,0 +1,49 @@
+[
+  {
+    "directory": "/Users/callo/Github/cframe",
+    "file": "src/df_col.c",
+    "arguments": [
+      "cc",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Wpedantic",
+      "-Wshadow",
+      "-g",
+      "-I.",
+      "-Isrc",
+      "-c",
+      "src/df_col.c"
+    ]
+  },
+  {
+    "directory": "/Users/callo/Github/cframe",
+    "file": "tests/test_main.c",
+    "arguments": [
+      "cc",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Wpedantic",
+      "-Wshadow",
+      "-g",
+      "-I.",
+      "-Isrc",
+      "-c",
+      "tests/test_main.c"
+    ]
+  },
+  {
+    "directory": "/Users/callo/Github/cframe",
+    "file": "examples/basic.c",
+    "arguments": [
+      "cc",
+      "-std=c11",
+      "-g",
+      "-I.",
+      "-Isrc",
+      "-c",
+      "examples/basic.c"
+    ]
+  }
+]
