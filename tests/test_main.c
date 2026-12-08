@@ -662,6 +662,66 @@ static void test_sort(void)
     assert(live_blocks == 0);
 }
 
+static void test_csv(void)
+{
+    /* Messy CSV: UTF-8 BOM, CRLF, quoted commas & escaped quotes, type promotion,
+     * NULL/NA/empty cells, quoted "NULL" as a real string, and an all-null column. */
+    const char *raw =
+        "\xEF\xBB\xBF"
+        "city,pop,score,note\r\n"
+        "\"Tokyo, JP\",14000,95,NA\r\n"
+        "\"He said \"\"hi\"\"\",NULL,88.5,\r\n"
+        "\"NULL\",1600,N/A,\r\n"
+        "Sapporo,1900,\r\n";   /* short row -> trailing nulls */
+
+    df_t *df = df_read_csv_mem(raw, strlen(raw));
+    assert(df && df->ncols == 4 && df_nrows(df) == 4);
+
+    char   **city  = df_col(df, "city",  char *);
+    int64_t *pop   = df_col(df, "pop",   int64_t);
+    double  *score = df_col(df, "score", double);   /* 95 + 88.5 -> promoted to double! */
+    char   **note  = df_col(df, "note",  char *);   /* all-null -> defaults to str */
+    assert(city && pop && score && note);
+
+    assert(strcmp(city[0], "Tokyo, JP") == 0);
+    assert(strcmp(city[1], "He said \"hi\"") == 0);
+    assert(!df_is_null(city, 2) && strcmp(city[2], "NULL") == 0); /* quoted "NULL" stays text */
+
+    assert(pop[0] == 14000 && df_is_null(pop, 1) && pop[2] == 1600 && pop[3] == 1900);
+    assert(score[0] == 95.0 && score[1] == 88.5 && df_is_null(score, 2) && df_is_null(score, 3));
+    assert(df_null_count(note) == 4);
+
+    /* Round-trip: df_write_csv -> df_read_csv */
+    const char *path = "build_test_roundtrip.csv";
+    assert(df_write_csv(df, path));
+
+    df_t *rt = df_read_csv(path);
+    remove(path);
+    assert(rt && rt->ncols == 4 && df_nrows(rt) == 4);
+
+    char   **rcity  = df_col(rt, "city",  char *);
+    int64_t *rpop   = df_col(rt, "pop",   int64_t);
+    double  *rscore = df_col(rt, "score", double);
+    assert(rcity && rpop && rscore);
+    assert(strcmp(rcity[0], "Tokyo, JP") == 0);
+    assert(strcmp(rcity[1], "He said \"hi\"") == 0);
+    assert(rpop[0] == 14000 && df_is_null(rpop, 1));
+    assert(rscore[1] == 88.5 && df_is_null(rscore, 2));
+
+    df_free(rt);
+    df_free(df);
+
+    /* OOM stress test across every allocation in df_read_csv_mem */
+    for (long k = 0; k < 25; k++) {
+        fail_after = k;
+        df_t *oom = df_read_csv_mem(raw, strlen(raw));
+        fail_after = -1;
+        if (oom) df_free(oom);
+    }
+
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -686,6 +746,7 @@ int main(void)
     test_null_ops();
     test_select_drop_clone();
     test_sort();
+    test_csv();
 
     assert(live_blocks == 0);
 

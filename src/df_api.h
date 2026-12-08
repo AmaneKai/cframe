@@ -99,6 +99,10 @@ DF_API df_t *df_clone(const df_t *df);
 
 DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
 
+DF_API bool   df_write_csv(const df_t *df, const char *path);
+DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
+DF_API df_t  *df_read_csv(const char *path);
+
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
