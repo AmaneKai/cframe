@@ -9,7 +9,11 @@
 #include <string.h>
 #include <stdio.h>
 
+#if defined(_MSC_VER)
+static __declspec(thread) char df__errbuf[256];
+#else
 static _Thread_local char df__errbuf[256];
+#endif
 
 DF_API const char *df_error(void)
 {
@@ -70,15 +74,21 @@ DF_API void *df__col_grow(void *col, size_t needed, size_t elem_size)
             new_cap = needed;
 
         size_t total = df__col_bytes(new_cap, elem_size);
-        if (!total)
+        if (!total) {
+            df__set_error("the column is too large");
             return NULL;
+        }
 
-        if (!df__grow_valid(hdr, new_cap))
+        if (!df__grow_valid(hdr, new_cap)) {
+            df__set_error("out of memory");
             return NULL;
+        }
 
         df_col_hdr *new_hdr = (df_col_hdr *)DF_REALLOC(hdr, total);
-        if (!new_hdr)
+        if (!new_hdr) {
+            df__set_error("out of memory");
             return NULL;
+        }
 
         if (!hdr) {
             memset(new_hdr, 0, offsetof(df_col_hdr, data));
@@ -101,8 +111,10 @@ static bool df__ensure_valid(df_col_hdr *hdr)
         return true;
 
     uint8_t *v = (uint8_t *)DF_MALLOC(hdr->cap);
-    if (!v) 
+    if (!v) {
+        df__set_error("out of memory");
         return false;
+    }
 
     memset(v, 1, hdr->cap);
     hdr->valid = v;
@@ -237,8 +249,10 @@ DF_API char **df__col_push_str(char **col, const char *s)
     }
 
     char *copy = df__str_new(s);
-    if (!copy) 
+    if (!copy) {
+        df__set_error("out of memory");
         return NULL;
+    }
 
     return df__col_push_owned(col, copy);
 }
@@ -253,6 +267,11 @@ static bool df__can_push(void *col, size_t elem_size, df_type type)
     df_col_hdr *hdr = df__hdr(col);
     bool owned = hdr->in_frame;
     bool matches = hdr->type == type && hdr->elem_size == elem_size;
+
+    if (owned)
+        df__set_error("push: a dataframe owns column '%s'", hdr->name ? hdr->name : "");
+    else if (!matches)
+        df__set_error("push: the pointer type does not match the column type");
 
     DF_ASSERT(!owned && "push to a column that a dataframe owns");
     DF_ASSERT(matches && "push with the wrong column type");
@@ -522,8 +541,10 @@ DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
         hdr->null_count++;
     } else if (is_str) {
         char *copy = df__str_new(*(const char *const *)slot);
-        if (!copy) 
+        if (!copy) {
+            df__set_error("out of memory");
             return false;
+        }
 
         *(char **)slot = copy;
     }
@@ -535,12 +556,16 @@ DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
 
 DF_API bool df_set_null(void *col, size_t row)
 {
-    if (!col) 
+    if (!col) {
+        df__set_error("df_set_null: the column is NULL");
         return false;
+    }
 
     df_col_hdr *hdr = df__hdr(col);
-    if (row >= hdr->len) 
+    if (row >= hdr->len) {
+        df__set_error("df_set_null: row %zu is past the end (%zu rows)", row, hdr->len);
         return false;
+    }
     if (hdr->valid && !hdr->valid[row]) 
         return true;
     if (!df__ensure_valid(hdr)) 
@@ -619,7 +644,11 @@ DF_API void *df__col_reserve(size_t n, size_t elem_size, df_type type)
 
 DF_API df_t *df_new(void)
 {
-    return (df_t *)DF_CALLOC(1, sizeof(df_t));
+    df_t *df = (df_t *)DF_CALLOC(1, sizeof(df_t));
+    if (!df)
+        df__set_error("out of memory");
+
+    return df;
 }
 
 DF_API bool df_ok(const df_t *df)
@@ -692,13 +721,17 @@ static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_si
 static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size,
                              df_type type)
 {
-    if (!df || !name) 
+    if (!df || !name) {
+        df__set_error("df_add: no %s", df ? "column name" : "dataframe");
         return false;
+    }
 
     /* Size 0 means a void * column: the header knows the size and type. */
     if (!elem_size) {
-        if (!col)
+        if (!col) {
+            df__set_error("df_add: a NULL void * column has no type");
             return false;
+        }
 
         elem_size = df__hdr(col)->elem_size;
         type = df__hdr(col)->type;
@@ -799,8 +832,10 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
                              size_t n, size_t esz, df_type type, bool is_str,
                              bool is_flt, bool is_uns)
 {
-    if (df__text_count(vals_text) != n) 
+    if (df__text_count(vals_text) != n) {
+        df__set_error("df_series: cannot read the value list");
         return NULL;
+    }
 
     void *col = df__col_grow(NULL, n, esz);
     if (!col) 
@@ -893,6 +928,9 @@ DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
     }
 
     for (size_t i = 0; i < ncols; i++) {
+        if (!cols[i] || !df__hdr(cols[i])->name)
+            df__set_error(cols[i] ? "df_from: column %zu has no name" : "df_from: column %zu is NULL", i);
+
         if (!cols[i] || !df__add_col(df, df__hdr(cols[i])->name, cols[i],
                                      df__hdr(cols[i])->elem_size, df__hdr(cols[i])->type)) {
             df__free_unowned(cols, ncols);
@@ -939,8 +977,10 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
 
 DF_API bool df_shrink(df_t *df)
 {
-    if (!df)
+    if (!df) {
+        df__set_error("df_shrink: no dataframe");
         return false;
+    }
 
     bool ok = true;
 
@@ -953,6 +993,7 @@ DF_API bool df_shrink(df_t *df)
         df_col_hdr *small = (df_col_hdr *)DF_REALLOC(hdr, df__col_bytes(cap, hdr->elem_size));
         if (!small) {
             ok = false;
+            df__set_error("out of memory");
             continue;
         }
 

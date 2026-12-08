@@ -9,6 +9,17 @@
  * A reader can also ask for bytes at an offset, as Parquet does. */
 #define DF__CHUNK 65536
 
+/* long is 32 bits on Windows, so use the 64-bit calls there. */
+#if defined(_MSC_VER)
+#  define DF__FSEEK(fp, off, whence) _fseeki64((fp), (__int64)(off), (whence))
+#  define DF__FTELL(fp)              ((long long)_ftelli64(fp))
+#  define DF__OFF_MAX                LLONG_MAX
+#else
+#  define DF__FSEEK(fp, off, whence) fseek((fp), (long)(off), (whence))
+#  define DF__FTELL(fp)              ((long long)ftell(fp))
+#  define DF__OFF_MAX                LONG_MAX
+#endif
+
 typedef struct {
     FILE       *fp;
     char       *chunk;
@@ -106,10 +117,10 @@ DF__PRIV bool df__src_size(df__src *s, uint64_t *out)
         *out = s->mem_len;
         return true;
     }
-    if (fseek(s->fp, 0, SEEK_END) != 0)
+    if (DF__FSEEK(s->fp, 0, SEEK_END) != 0)
         return false;
 
-    long n = ftell(s->fp);
+    long long n = DF__FTELL(s->fp);
     if (n < 0)
         return false;
 
@@ -129,7 +140,7 @@ DF__PRIV bool df__src_read_at(df__src *s, uint64_t off, size_t n, void *out)
     }
 
     s->p = s->end = s->chunk;
-    return off <= (uint64_t)LONG_MAX && fseek(s->fp, (long)off, SEEK_SET) == 0
+    return off <= (uint64_t)DF__OFF_MAX && DF__FSEEK(s->fp, off, SEEK_SET) == 0
         && fread(out, 1, n, s->fp) == n;
 }
 

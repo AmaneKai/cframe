@@ -33,8 +33,30 @@ jobs:
       - name: Test
         run: make test CC=${{ matrix.cc }}
 
+      - name: Fuzz the file readers
+        run: make fuzz CC=${{ matrix.cc }} FUZZ_ROUNDS=200000
+
       - name: Build and run the example
         run: |
           ${{ matrix.cc }} -std=c11 -Wall -Wextra -Wpedantic -Werror \
               -I. examples/basic.c -o build_basic
           ./build_basic
+
+  windows:
+    name: windows-latest / msvc
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test, fuzz and run the example
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          set FLAGS=/nologo /std:c11 /Zc:preprocessor /utf-8 /W3 /I.
+          cl %FLAGS% tests\test_main.c /Fe:build_test.exe || exit /b 1
+          build_test.exe || exit /b 1
+          cl %FLAGS% /O2 tests\fuzz.c /Fe:build_fuzz.exe || exit /b 1
+          build_fuzz.exe 200000 || exit /b 1
+          cl %FLAGS% examples\basic.c /Fe:build_basic.exe || exit /b 1
+          build_basic.exe || exit /b 1

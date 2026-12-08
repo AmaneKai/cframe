@@ -132,7 +132,8 @@ The [API reference](api.md) describes each function.
 
 ## How to add CFrames to a project
 
-You need a C11 compiler, for example `gcc` or `clang`.
+You need a C11 compiler: `gcc`, `clang`, or MSVC with `/std:c11 /Zc:preprocessor`.
+The top of `df.h` holds a short guide, so the file is enough to start.
 
 1. Copy `df.h` into your project.
 2. Choose one `.c` file to hold the library code.
@@ -168,6 +169,8 @@ Example of a custom allocator:
 ## Build and test
 
 You need `make`, `python3` and a C compiler.
+
+Run `make fuzz` to feed damaged and random input to the CSV and Parquet readers.
 
 Warning: do not edit `df.h` by hand.
 The build script makes `df.h` from the files in `src/`, and it overwrites your changes.

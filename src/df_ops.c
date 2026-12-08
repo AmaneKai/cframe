@@ -21,7 +21,10 @@ static void df__col_drop_range(void *col, size_t from, size_t to)
 
 DF_API bool df_slice(df_t *df, size_t offset, size_t count)
 {
-    if (!df) return false;
+    if (!df) {
+        df__set_error("df_slice: no dataframe");
+        return false;
+    }
 
     size_t nrows = df_nrows(df);
     if (offset > nrows) {
@@ -59,7 +62,10 @@ DF_API bool df_head(df_t *df, size_t n)
 
 DF_API bool df_tail(df_t *df, size_t n)
 {
-    if (!df) return false;
+    if (!df) {
+        df__set_error("df_tail: no dataframe");
+        return false;
+    }
 
     size_t nrows = df_nrows(df);
     size_t start = nrows > n ? nrows - n : 0;
@@ -144,8 +150,10 @@ static bool df__drop_nulls_cols(df_t *df, void *const *targets, size_t ntargets)
 
 DF_API bool df_drop_any_null(df_t *df)
 {
-    if (!df)
+    if (!df) {
+        df__set_error("df_drop_any_null: no dataframe");
         return false;
+    }
     return df__drop_nulls_cols(df, df->cols, df->ncols);
 }
 
@@ -198,7 +206,10 @@ DF_API bool df__fill_ready(void *col, size_t elem_size, df_type type)
 
 DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text)
 {
-    if (!col) return false;
+    if (!col) {
+        df__set_error("df_fill_null: the column is NULL");
+        return false;
+    }
 
     const char *text_end = val_text + strlen(val_text);
     if (df__text_is_null(val_text, text_end)) {
@@ -211,6 +222,8 @@ DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const c
 
     df_col_hdr *hdr = df__hdr(col);
     bool matches = hdr->type == type && hdr->elem_size == elem_size;
+    if (!matches)
+        df__set_error("df_fill_null: the value type does not match the column type");
     DF_ASSERT(matches && "df_fill_null with the wrong column type");
 
     return matches;
@@ -434,9 +447,12 @@ static void *df__col_clone(const void *src)
 
 DF_API df_t *df_clone(const df_t *df)
 {
-    if (!df) return NULL;
+    if (!df) {
+        df__set_error("df_clone: no dataframe");
+        return NULL;
+    }
     df_t *copy = df_new();
-    if (!copy) return NULL;
+    if (!copy) return NULL;   /* df_new set the error */
 
     for (size_t c = 0; c < df->ncols; ++c) {
         void *col = df__col_clone(df->cols[c]);

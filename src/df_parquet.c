@@ -338,6 +338,7 @@ static bool df__pq_element(df__tr *t, df__pq_el *e)
                     t->bad = true;
                     break;
                 }
+                DF_FREE(e->name);   /* a damaged file can name a column twice */
                 e->name = (char *)DF_MALLOC(n + 1);
                 if (!e->name)
                     return false;
@@ -1153,156 +1154,195 @@ static bool df__pq_data_page(df__pq_dec *d, int enc, size_t n, const uint32_t *d
     return true;
 }
 
+/* The fields of a page header that the reader uses. */
+typedef struct {
+    int     type;            /* 0 data, 2 dictionary, 3 data version 2 */
+    int64_t full, comp;      /* the size, uncompressed and as stored */
+    int64_t nvals;
+    int     enc, def_enc;
+    int64_t def_len, rep_len;
+    bool    compressed;
+} df__pq_page;
+
+/* DataPageHeader (id 5), DictionaryPageHeader (7) or DataPageHeaderV2 (8). */
+static void df__pq_page_detail(df__tr *t, int id, df__pq_page *h)
+{
+    int last = 0, type, field;
+    while (df__tr_field(t, &last, &type, &field)) {
+        if (field == 1)                  h->nvals = df__tr_int(t, type);
+        else if (id != 8 && field == 2)  h->enc = (int)df__tr_int(t, type);
+        else if (id == 5 && field == 3)  h->def_enc = (int)df__tr_int(t, type);
+        else if (id == 8 && field == 4)  h->enc = (int)df__tr_int(t, type);
+        else if (id == 8 && field == 5)  h->def_len = df__tr_int(t, type);
+        else if (id == 8 && field == 6)  h->rep_len = df__tr_int(t, type);
+        else if (id == 8 && field == 7)  h->compressed = df__tr_bool(t, type);
+        else df__tr_skip(t, type);
+    }
+}
+
+/* Parse a page header and check that its sizes fit in the bytes that are left. */
+static bool df__pq_page_header(df__tr *t, df__pq_page *h)
+{
+    *h = (df__pq_page){ .type = -1, .def_enc = 3, .compressed = true };
+    int last = 0, type, id;
+
+    while (df__tr_field(t, &last, &type, &id)) {
+        bool detail = id == 5 || id == 7 || id == 8;
+        if (detail && type != DF__TR_STRUCT) {
+            t->bad = true;
+            break;
+        }
+        if (detail)      df__pq_page_detail(t, id, h);
+        else if (id == 1) h->type = (int)df__tr_int(t, type);
+        else if (id == 2) h->full = df__tr_int(t, type);
+        else if (id == 3) h->comp = df__tr_int(t, type);
+        else df__tr_skip(t, type);
+    }
+
+    return !t->bad && h->comp >= 0 && h->full >= 0 && h->nvals >= 0 && h->def_len >= 0
+        && h->rep_len >= 0 && (uint64_t)h->comp <= (uint64_t)(t->end - t->p);
+}
+
+static bool df__pq_dict_page(df__pq_dec *d, const uint8_t *page, const df__pq_page *h)
+{
+    const uint8_t *raw;
+    if (!df__pq_inflate(d, page, (size_t)h->comp, (size_t)h->full, true, &raw))
+        return false;
+
+    df__pq_drop_dict(d);
+    size_t n = (size_t)h->nvals;
+    if (n > (size_t)h->full + 1) {
+        d->why = "a dictionary page is damaged";
+        return false;
+    }
+
+    d->dict = (df__pq_val *)DF_MALLOC((n ? n : 1) * sizeof(df__pq_val));
+    if (!d->dict)
+        return false;
+
+    size_t raw_n = raw == page ? (size_t)h->comp : (size_t)h->full;
+    if (!df__pq_plain(d, raw, raw + raw_n, n, d->dict)) {
+        DF_FREE(d->dict);
+        d->dict = NULL;
+        return false;
+    }
+    d->dict_n = n;
+    return true;
+}
+
+/* Where the values of a data page are, once the null levels are decoded. */
+typedef struct {
+    const uint32_t *defs;      /* NULL if the column has no nulls */
+    const uint8_t  *vals;
+    const uint8_t  *end;
+} df__pq_body;
+
+/* Version 1: the whole page is compressed; the levels come first, with a length. */
+static bool df__pq_body_v1(df__pq_dec *d, const uint8_t *page, const df__pq_page *h, df__pq_body *b)
+{
+    if (!df__pq_inflate(d, page, (size_t)h->comp, (size_t)h->full, true, &b->vals))
+        return false;
+    b->end = b->vals + (b->vals == page ? (size_t)h->comp : (size_t)h->full);
+
+    if (d->pc->max_def == 0)
+        return true;
+    if (h->def_enc != 3 || b->end - b->vals < 4) {
+        d->why = "the null flags use an old encoding";
+        return false;
+    }
+
+    size_t len = df__le32(b->vals);
+    if (len > (size_t)(b->end - b->vals - 4)
+        || !df__pq_hybrid(b->vals + 4, b->vals + 4 + len, 1, (size_t)h->nvals,
+                          (uint32_t *)d->levels.data)) {
+        d->why = "bad null flags";
+        return false;
+    }
+    b->defs = (const uint32_t *)d->levels.data;
+    b->vals += 4 + len;
+    return true;
+}
+
+/* Version 2: the levels are never compressed and their lengths are in the header. */
+static bool df__pq_body_v2(df__pq_dec *d, const uint8_t *page, const df__pq_page *h, df__pq_body *b)
+{
+    uint64_t levels = (uint64_t)h->def_len + (uint64_t)h->rep_len;
+    if (levels > (uint64_t)h->comp || levels > (uint64_t)h->full) {
+        d->why = "a page header is damaged";
+        return false;
+    }
+
+    const uint8_t *def = page + h->rep_len;
+    if (d->pc->max_def > 0) {
+        if (!df__pq_hybrid(def, def + h->def_len, 1, (size_t)h->nvals, (uint32_t *)d->levels.data)) {
+            d->why = "bad null flags";
+            return false;
+        }
+        b->defs = (const uint32_t *)d->levels.data;
+    }
+
+    const uint8_t *body = def + h->def_len;
+    size_t stored = (size_t)(h->comp - h->def_len - h->rep_len);
+    size_t full = (size_t)(h->full - h->def_len - h->rep_len);
+    if (!df__pq_inflate(d, body, stored, full, h->compressed, &b->vals))
+        return false;
+
+    b->end = b->vals + (b->vals == body ? stored : full);
+    return true;
+}
+
+static bool df__pq_values_page(df__pq_dec *d, const uint8_t *page, const df__pq_page *h)
+{
+    size_t n = (size_t)h->nvals;
+    if (d->pc->max_def > 0 && !df__pq_reserve(&d->levels, (n ? n : 1) * sizeof(uint32_t)))
+        return false;
+
+    df__pq_body b = {0};
+    if (!(h->type == 0 ? df__pq_body_v1(d, page, h, &b) : df__pq_body_v2(d, page, h, &b)))
+        return false;
+
+    /* Dictionary indices and RLE booleans reuse the levels buffer: copy the levels out. */
+    uint32_t *own = NULL;
+    if (b.defs && (h->enc == 2 || h->enc == 8 || h->enc == 3)) {
+        own = (uint32_t *)DF_MALLOC((n ? n : 1) * sizeof(uint32_t));
+        if (!own)
+            return false;
+        memcpy(own, b.defs, n * sizeof(uint32_t));
+        b.defs = own;
+    }
+
+    bool ok = df__pq_data_page(d, h->enc, n, b.defs, b.vals, b.end);
+    DF_FREE(own);
+    return ok;
+}
+
 /* Read one column chunk: its dictionary page and its data pages. */
 static bool df__pq_chunk_read(df__pq_dec *d, const uint8_t *buf, size_t size, int64_t num_values)
 {
-    df__pq_col *pc = d->pc;
     size_t pos = 0;
     int64_t seen = 0;
 
     while (seen < num_values && pos < size) {
         df__tr t = { buf + pos, buf + size, false, 0 };
-        int last = 0, type, id;
-        int ptype = -1;
-        int64_t full = 0, comp = 0, nvals = 0, def_len = 0, rep_len = 0;
-        int enc = 0, def_enc = 3;
-        bool compressed = true;
-
-        while (df__tr_field(&t, &last, &type, &id)) {
-            int l2 = 0, t2, id2;
-            if ((id == 5 || id == 7 || id == 8) && type != DF__TR_STRUCT) {
-                t.bad = true;
-                break;
-            }
-            switch (id) {
-            case 1: ptype = (int)df__tr_int(&t, type); break;
-            case 2: full = df__tr_int(&t, type); break;
-            case 3: comp = df__tr_int(&t, type); break;
-            case 5:             /* DataPageHeader */
-            case 7:             /* DictionaryPageHeader */
-                while (df__tr_field(&t, &l2, &t2, &id2)) {
-                    if (id2 == 1)      nvals = df__tr_int(&t, t2);
-                    else if (id2 == 2) enc = (int)df__tr_int(&t, t2);
-                    else if (id2 == 3 && id == 5) def_enc = (int)df__tr_int(&t, t2);
-                    else df__tr_skip(&t, t2);
-                }
-                break;
-            case 8:             /* DataPageHeaderV2 */
-                while (df__tr_field(&t, &l2, &t2, &id2)) {
-                    switch (id2) {
-                    case 1: nvals = df__tr_int(&t, t2); break;
-                    case 4: enc = (int)df__tr_int(&t, t2); break;
-                    case 5: def_len = df__tr_int(&t, t2); break;
-                    case 6: rep_len = df__tr_int(&t, t2); break;
-                    case 7: compressed = df__tr_bool(&t, t2); break;
-                    default: df__tr_skip(&t, t2);
-                    }
-                }
-                break;
-            default:
-                df__tr_skip(&t, type);
-            }
-        }
-
-        if (t.bad || comp < 0 || full < 0 || nvals < 0 || def_len < 0 || rep_len < 0
-            || (uint64_t)comp > (uint64_t)(t.end - t.p)) {
+        df__pq_page h;
+        if (!df__pq_page_header(&t, &h)) {
             d->why = "a page header is damaged";
             return false;
         }
+        pos = (size_t)(t.p - buf) + (size_t)h.comp;
 
-        const uint8_t *page = t.p;
-        pos = (size_t)(t.p - buf) + (size_t)comp;
-        size_t n = (size_t)nvals;
-
-        if (ptype == 2) {                                   /* dictionary page */
-            const uint8_t *raw;
-            if (!df__pq_inflate(d, page, (size_t)comp, (size_t)full, true, &raw))
+        if (h.type == 2) {
+            if (!df__pq_dict_page(d, t.p, &h))
                 return false;
-            df__pq_drop_dict(d);
-            if (n > (size_t)full + 1) {
-                d->why = "a dictionary page is damaged";
+        } else if (h.type == 0 || h.type == 3) {       /* other types are indexes */
+            if (h.nvals > num_values - seen) {
+                d->why = "a page has more values than its column";
                 return false;
             }
-            d->dict = (df__pq_val *)DF_MALLOC((n ? n : 1) * sizeof(df__pq_val));
-            if (!d->dict)
+            if (!df__pq_values_page(d, t.p, &h))
                 return false;
-            if (!df__pq_plain(d, raw, raw + (raw == page ? (size_t)comp : (size_t)full), n, d->dict)) {
-                DF_FREE(d->dict);
-                d->dict = NULL;
-                return false;
-            }
-            d->dict_n = n;
-            continue;
+            seen += h.nvals;
         }
-        if (ptype != 0 && ptype != 3)                       /* an index page */
-            continue;
-
-        const uint32_t *defs = NULL;
-        const uint8_t *vals, *vend;
-
-        if (n > (size_t)num_values - (size_t)seen) {
-            d->why = "a page has more values than its column";
-            return false;
-        }
-        if (pc->max_def > 0 && !df__pq_reserve(&d->levels, (n ? n : 1) * sizeof(uint32_t)))
-            return false;
-
-        if (ptype == 0) {                                   /* data page v1 */
-            if (!df__pq_inflate(d, page, (size_t)comp, (size_t)full, true, &vals))
-                return false;
-            vend = vals + (vals == page ? (size_t)comp : (size_t)full);
-            if (pc->max_def > 0) {
-                if (def_enc != 3 || vend - vals < 4) {
-                    d->why = "the null flags use an old encoding";
-                    return false;
-                }
-                size_t len = df__le32(vals);
-                if (len > (size_t)(vend - vals - 4)
-                    || !df__pq_hybrid(vals + 4, vals + 4 + len, 1, n, (uint32_t *)d->levels.data)) {
-                    d->why = "bad null flags";
-                    return false;
-                }
-                defs = (const uint32_t *)d->levels.data;
-                vals += 4 + len;
-            }
-        } else {                                            /* data page v2 */
-            if ((uint64_t)def_len + (uint64_t)rep_len > (uint64_t)comp
-                || (uint64_t)def_len + (uint64_t)rep_len > (uint64_t)full) {
-                d->why = "a page header is damaged";
-                return false;
-            }
-            const uint8_t *lv = page + rep_len;
-            if (pc->max_def > 0) {
-                if (!df__pq_hybrid(lv, lv + def_len, 1, n, (uint32_t *)d->levels.data)) {
-                    d->why = "bad null flags";
-                    return false;
-                }
-                defs = (const uint32_t *)d->levels.data;
-            }
-            const uint8_t *body = lv + def_len;
-            size_t body_n = (size_t)(comp - def_len - rep_len);
-            size_t body_full = (size_t)(full - def_len - rep_len);
-            if (!df__pq_inflate(d, body, body_n, body_full, compressed, &vals))
-                return false;
-            vend = vals + (vals == body ? body_n : body_full);
-        }
-
-        /* Levels were decoded into d->levels; dictionary indices reuse that buffer,
-         * so copy the levels out first when both are needed. */
-        uint32_t *own_defs = NULL;
-        if (defs && (enc == 2 || enc == 8 || enc == 3)) {
-            own_defs = (uint32_t *)DF_MALLOC((n ? n : 1) * sizeof(uint32_t));
-            if (!own_defs)
-                return false;
-            memcpy(own_defs, defs, n * sizeof(uint32_t));
-            defs = own_defs;
-        }
-        bool ok = df__pq_data_page(d, enc, n, defs, vals, vend);
-        DF_FREE(own_defs);
-        if (!ok)
-            return false;
-
-        seen += nvals;
     }
 
     if (seen != num_values) {
@@ -1314,208 +1354,260 @@ static bool df__pq_chunk_read(df__pq_dec *d, const uint8_t *buf, size_t size, in
 
 /* ==================== The reader ==================== */
 
-static df_t *df__pq_read(df__src *s, df_parquet_opts o)
-{
-    df__pq_meta m = {0};
-    df__pq_col *cols = NULL;
-    uint8_t *footer = NULL;
-    df__pq_buf chunk = {0};
-    df__pq_dec d = {0};
-    void **out = NULL;
-    df_t *df = NULL;
-    size_t nfields = 0, nleaves = 0, nout = 0;
-    uint64_t size = 0;
-    uint8_t tail[8], head[4];
+/* The state of one file read. */
+typedef struct {
+    df__src        *s;
+    df_parquet_opts o;
+    uint64_t        size;
+    uint8_t        *footer;
+    df__pq_meta     m;
+    df__pq_col     *cols;
+    size_t          nfields, nleaves;
+    size_t          ngroups;          /* the row groups to read */
+    uint64_t        nrows;
+    df__pq_buf      chunk;
+    df__pq_dec      d;
+} df__pq_file;
 
-    if (!df__src_size(s, &size) || size < 12 || !df__src_read_at(s, 0, 4, head)
-        || !df__src_read_at(s, size - 8, 8, tail)
+static bool df__pq_open_footer(df__pq_file *f)
+{
+    uint8_t tail[8], head[4];
+    if (!df__src_size(f->s, &f->size) || f->size < 12 || !df__src_read_at(f->s, 0, 4, head)
+        || !df__src_read_at(f->s, f->size - 8, 8, tail)
         || memcmp(head, "PAR1", 4) != 0 || memcmp(tail + 4, "PAR1", 4) != 0) {
         df__set_error("Parquet: not a Parquet file");
-        return NULL;
+        return false;
     }
 
-    uint32_t flen = df__le32(tail);
-    if (flen > size - 12) {
+    uint32_t len = df__le32(tail);
+    if (len > f->size - 12) {
         df__set_error("Parquet: the footer is damaged");
-        return NULL;
+        return false;
     }
-    footer = (uint8_t *)DF_MALLOC(flen ? flen : 1);
-    if (!footer || !df__src_read_at(s, size - 8 - flen, flen, footer)) {
-        df__set_error(footer ? "Parquet: cannot read the footer" : "out of memory");
-        goto done;
-    }
-
-    df__tr t = { footer, footer + flen, false, 0 };
-    if (!df__pq_meta_parse(&t, &m)) {
+    f->footer = (uint8_t *)DF_MALLOC(len ? len : 1);
+    if (!f->footer) {
         df__set_error("out of memory");
-        goto done;
+        return false;
     }
-    if (t.bad || m.nrows < 0) {
-        df__set_error("Parquet: the footer is damaged");
-        goto done;
+    if (!df__src_read_at(f->s, f->size - 8 - len, len, f->footer)) {
+        df__set_error("Parquet: cannot read the footer");
+        return false;
     }
 
-    /* The top-level fields, and the leaf columns under each. */
-    nfields = m.els[0].nchildren > 0 ? (size_t)m.els[0].nchildren : 0;
-    if (nfields > m.nels) {
+    df__tr t = { f->footer, f->footer + len, false, 0 };
+    if (!df__pq_meta_parse(&t, &f->m)) {
+        df__set_error("out of memory");
+        return false;
+    }
+    if (t.bad || f->m.nrows < 0) {
+        df__set_error("Parquet: the footer is damaged");
+        return false;
+    }
+    return true;
+}
+
+/* The top-level fields, and the leaf columns under each. */
+static bool df__pq_schema(df__pq_file *f)
+{
+    const df__pq_meta *m = &f->m;
+    f->nfields = m->els[0].nchildren > 0 ? (size_t)m->els[0].nchildren : 0;
+    if (f->nfields > m->nels) {
+        f->nfields = 0;
         df__set_error("Parquet: the schema is damaged");
-        goto done;
-    }
-    cols = (df__pq_col *)DF_CALLOC(nfields ? nfields : 1, sizeof(df__pq_col));
-    if (!cols) {
-        df__set_error("out of memory");
-        goto done;
-    }
-    size_t idx = 1;
-    for (size_t f = 0; f < nfields; f++) {
-        size_t first = nleaves, top = idx;
-        if (!df__pq_subtree(&m, &idx, &nleaves, 0) || !m.els[top].name) {
-            df__set_error("Parquet: the schema is damaged");
-            goto done;
-        }
-        cols[f].name = m.els[top].name;
-        cols[f].el = &m.els[top];
-        cols[f].leaf = first;
-        cols[f].flat = m.els[top].nchildren <= 0 && m.els[top].repetition != 2;
-        cols[f].max_def = m.els[top].repetition == 1;
-        cols[f].use = !o.usecols;
+        return false;
     }
 
-    for (const char *const *u = o.usecols; u && *u; u++) {
+    f->cols = (df__pq_col *)DF_CALLOC(f->nfields ? f->nfields : 1, sizeof(df__pq_col));
+    if (!f->cols) {
+        df__set_error("out of memory");
+        return false;
+    }
+
+    size_t idx = 1;
+    for (size_t i = 0; i < f->nfields; i++) {
+        size_t first = f->nleaves, top = idx;
+        if (!df__pq_subtree(m, &idx, &f->nleaves, 0) || !m->els[top].name) {
+            df__set_error("Parquet: the schema is damaged");
+            return false;
+        }
+        df__pq_col *pc = &f->cols[i];
+        pc->name = m->els[top].name;
+        pc->el = &m->els[top];
+        pc->leaf = first;
+        pc->flat = m->els[top].nchildren <= 0 && m->els[top].repetition != 2;
+        pc->max_def = m->els[top].repetition == 1;
+        pc->use = !f->o.usecols;
+    }
+    return true;
+}
+
+static bool df__pq_select(df__pq_file *f)
+{
+    for (const char *const *u = f->o.usecols; u && *u; u++) {
         size_t found = 0;
-        for (size_t f = 0; f < nfields; f++) {
-            if (strcmp(cols[f].name, *u) == 0) {
-                cols[f].use = true;
+        for (size_t i = 0; i < f->nfields; i++) {
+            if (strcmp(f->cols[i].name, *u) == 0) {
+                f->cols[i].use = true;
                 found++;
             }
         }
         if (found != 1) {
             df__set_error(found ? "Parquet: usecols: the file has '%s' more than once"
                                 : "Parquet: usecols: no column '%s'", *u);
-            goto done;
+            return false;
         }
     }
+    return true;
+}
 
-    /* The row groups to read, and the rows they hold. */
-    size_t ngroups = 0;
-    uint64_t nrows = 0;
-    for (; ngroups < m.ngroups && (!o.max_rows || nrows < o.max_rows); ngroups++) {
-        df__pq_group *g = &m.groups[ngroups];
-        if (g->nrows < 0 || g->nchunks != nleaves) {
-            df__set_error("Parquet: row group %zu does not match the schema", ngroups);
-            goto done;
+/* Count the rows of the row groups to read, and give each column its room. */
+static bool df__pq_prepare(df__pq_file *f)
+{
+    for (; f->ngroups < f->m.ngroups && (!f->o.max_rows || f->nrows < f->o.max_rows); f->ngroups++) {
+        const df__pq_group *g = &f->m.groups[f->ngroups];
+        if (g->nrows < 0 || g->nchunks != f->nleaves) {
+            df__set_error("Parquet: row group %zu does not match the schema", f->ngroups);
+            return false;
         }
-        nrows += (uint64_t)g->nrows;
+        f->nrows += (uint64_t)g->nrows;
     }
-    if (nrows > SIZE_MAX / 16) {
+    if (f->nrows > SIZE_MAX / 16) {
         df__set_error("Parquet: too many rows");
-        goto done;
+        return false;
     }
 
-    for (size_t f = 0; f < nfields; f++) {
-        if (!cols[f].use)
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (!f->cols[i].use)
             continue;
-        const char *why = df__pq_target(&cols[f]);
+        const char *why = df__pq_target(&f->cols[i]);
         if (why) {
             df__set_error("Parquet: column '%s' cannot be read: %s; leave it out with usecols",
-                          cols[f].name, why);
-            goto done;
+                          f->cols[i].name, why);
+            return false;
         }
-        if (!df__pq_alloc(&cols[f], (size_t)nrows)) {
+        if (!df__pq_alloc(&f->cols[i], (size_t)f->nrows)) {
             df__set_error("out of memory");
-            goto done;
+            return false;
         }
     }
+    return true;
+}
 
-    for (size_t g = 0; g < ngroups; g++) {
-        for (size_t f = 0; f < nfields; f++) {
-            df__pq_col *pc = &cols[f];
-            if (!pc->use)
-                continue;
-
-            const df__pq_chunk *c = &m.groups[g].chunks[pc->leaf];
-            if (c->external || !c->has_meta || c->type != pc->el->type) {
-                df__set_error("Parquet: column '%s': %s", pc->name,
-                              c->external ? "its data is in another file" : "its metadata is damaged");
-                goto done;
-            }
-            if (c->codec != 0 && c->codec != 1) {
-                df__set_error("Parquet: column '%s' uses %s compression; CFrames reads "
-                              "uncompressed and Snappy files (polars: write_parquet(..., "
-                              "compression=\"snappy\"))", pc->name, df__pq_codec_name(c->codec));
-                goto done;
-            }
-
-            int64_t start = c->has_dict && c->dict_off > 0 && c->dict_off < c->data_off
-                          ? c->dict_off : c->data_off;
-            if (start < 0 || c->comp_size < 0 || (uint64_t)start > size
-                || (uint64_t)c->comp_size > size - (uint64_t)start) {
-                df__set_error("Parquet: column '%s': its offsets are damaged", pc->name);
-                goto done;
-            }
-            if (!df__pq_reserve(&chunk, (size_t)c->comp_size + 1)) {
-                df__set_error("out of memory");
-                goto done;
-            }
-            if (!df__src_read_at(s, (uint64_t)start, (size_t)c->comp_size, chunk.data)) {
-                df__set_error("Parquet: cannot read column '%s'", pc->name);
-                goto done;
-            }
-
-            size_t before = df_len(pc->col);
-            d.pc = pc;
-            d.codec = c->codec;
-            d.ptype = c->type;
-            d.fixed_len = pc->el->type_length > 0 ? (size_t)pc->el->type_length : 0;
-            d.dec_bytes = pc->target == DF__PT_DEC_BYTES;
-            d.why = NULL;
-            bool ok = df__pq_chunk_read(&d, chunk.data, (size_t)c->comp_size, c->num_values);
-            df__pq_drop_dict(&d);
-            if (ok && df_len(pc->col) - before != (size_t)m.groups[g].nrows) {
-                ok = false;
-                d.why = "its row count does not match the row group";
-            }
-            if (!ok) {
-                if (d.why)
-                    df__set_error("Parquet: column '%s': %s", pc->name, d.why);
-                else
-                    df__set_error("out of memory");
-                goto done;
-            }
-        }
+/* Check one column chunk's metadata, load its bytes and decode them. */
+static bool df__pq_load_chunk(df__pq_file *f, df__pq_col *pc, const df__pq_group *g)
+{
+    const df__pq_chunk *c = &g->chunks[pc->leaf];
+    if (c->external || !c->has_meta || c->type != pc->el->type) {
+        df__set_error("Parquet: column '%s': %s", pc->name,
+                      c->external ? "its data is in another file" : "its metadata is damaged");
+        return false;
+    }
+    if (c->codec != 0 && c->codec != 1) {
+        df__set_error("Parquet: column '%s' uses %s compression; CFrames reads "
+                      "uncompressed and Snappy files (polars: write_parquet(..., "
+                      "compression=\"snappy\"))", pc->name, df__pq_codec_name(c->codec));
+        return false;
     }
 
-    out = (void **)DF_CALLOC(nfields ? nfields : 1, sizeof(void *));
+    int64_t start = c->has_dict && c->dict_off > 0 && c->dict_off < c->data_off
+                  ? c->dict_off : c->data_off;
+    if (start < 0 || c->comp_size < 0 || (uint64_t)start > f->size
+        || (uint64_t)c->comp_size > f->size - (uint64_t)start) {
+        df__set_error("Parquet: column '%s': its offsets are damaged", pc->name);
+        return false;
+    }
+    if (!df__pq_reserve(&f->chunk, (size_t)c->comp_size + 1)) {
+        df__set_error("out of memory");
+        return false;
+    }
+    if (!df__src_read_at(f->s, (uint64_t)start, (size_t)c->comp_size, f->chunk.data)) {
+        df__set_error("Parquet: cannot read column '%s'", pc->name);
+        return false;
+    }
+
+    size_t before = df_len(pc->col);
+    f->d.pc = pc;
+    f->d.codec = c->codec;
+    f->d.ptype = c->type;
+    f->d.fixed_len = pc->el->type_length > 0 ? (size_t)pc->el->type_length : 0;
+    f->d.dec_bytes = pc->target == DF__PT_DEC_BYTES;
+    f->d.why = NULL;
+
+    bool ok = df__pq_chunk_read(&f->d, f->chunk.data, (size_t)c->comp_size, c->num_values);
+    df__pq_drop_dict(&f->d);
+    if (ok && df_len(pc->col) - before != (size_t)g->nrows) {
+        ok = false;
+        f->d.why = "its row count does not match the row group";
+    }
+    if (!ok) {
+        if (f->d.why)
+            df__set_error("Parquet: column '%s': %s", pc->name, f->d.why);
+        else
+            df__set_error("out of memory");
+    }
+    return ok;
+}
+
+/* Move the columns into a new dataframe. */
+static df_t *df__pq_table(df__pq_file *f)
+{
+    void **out = (void **)DF_CALLOC(f->nfields ? f->nfields : 1, sizeof(void *));
     if (!out) {
         df__set_error("out of memory");
-        goto done;
+        return NULL;
     }
-    for (size_t f = 0; f < nfields; f++) {
-        if (cols[f].use) {
-            out[nout++] = cols[f].col;
-            cols[f].col = NULL;
+
+    size_t n = 0;
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (f->cols[i].use) {
+            out[n++] = f->cols[i].col;
+            f->cols[i].col = NULL;
         }
     }
-    df = df__from_cols(out, nout);   /* frees the columns on failure; the error is set */
-    if (df && o.max_rows && df_nrows(df) > o.max_rows)
-        df_head(df, o.max_rows);
+
+    df_t *df = df__from_cols(out, n);   /* frees the columns on failure; the error is set */
+    DF_FREE(out);
+    if (df && f->o.max_rows && df_nrows(df) > f->o.max_rows)
+        df_head(df, f->o.max_rows);
+
+    return df;
+}
+
+static void df__pq_file_free(df__pq_file *f)
+{
+    for (size_t i = 0; f->cols && i < f->nfields; i++) {
+        df__pool_free(&f->cols[i].pool);
+        df__col_free(f->cols[i].col);
+    }
+    df__pq_drop_dict(&f->d);
+    DF_FREE(f->d.page.data);
+    DF_FREE(f->d.vals.data);
+    DF_FREE(f->d.levels.data);
+    DF_FREE(f->d.text.data);
+    DF_FREE(f->chunk.data);
+    DF_FREE(f->cols);
+    DF_FREE(f->footer);
+    df__pq_meta_free(&f->m);
+}
+
+static df_t *df__pq_read(df__src *s, df_parquet_opts o)
+{
+    df__pq_file f = { .s = s, .o = o };
+    df_t *df = NULL;
+
+    if (!df__pq_open_footer(&f) || !df__pq_schema(&f) || !df__pq_select(&f) || !df__pq_prepare(&f))
+        goto done;
+
+    for (size_t g = 0; g < f.ngroups; g++) {
+        for (size_t i = 0; i < f.nfields; i++) {
+            if (f.cols[i].use && !df__pq_load_chunk(&f, &f.cols[i], &f.m.groups[g]))
+                goto done;
+        }
+    }
+    df = df__pq_table(&f);
 
 done:
-    for (size_t f = 0; cols && f < nfields; f++) {
-        df__pool_free(&cols[f].pool);
-        df__col_free(cols[f].col);
-    }
-    df__pq_drop_dict(&d);
-    DF_FREE(d.page.data);
-    DF_FREE(d.vals.data);
-    DF_FREE(d.levels.data);
-    DF_FREE(d.text.data);
-    DF_FREE(chunk.data);
-    DF_FREE(out);
-    DF_FREE(cols);
-    DF_FREE(footer);
-    df__pq_meta_free(&m);
-
+    df__pq_file_free(&f);
     return df;
 }
 

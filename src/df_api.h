@@ -1,6 +1,73 @@
 #ifndef DF_API_H
 #define DF_API_H
 
+/*
+ * ============================================================================
+ *  HOW TO USE CFRAMES
+ * ============================================================================
+ *
+ *  1. SETUP. Copy df.h into your project. In ONE .c file:
+ *
+ *         #define DF_IMPLEMENTATION
+ *         #include "df.h"
+ *
+ *     Other files include df.h without the define. You need C11 (gcc, clang,
+ *     or MSVC with /std:c11 /Zc:preprocessor). C++ is not supported.
+ *
+ *  2. FIRST PROGRAM
+ *
+ *         df_t *df = df_read("trips.csv");             // CSV or Parquet
+ *         if (!df) { puts(df_error()); return 1; }
+ *
+ *         double *fare = df_col(df, "fare", double);   // a plain C array
+ *         if (!fare) { puts(df_error()); return 1; }
+ *         df_filter(df, i, !df_is_null(fare, i) && fare[i] > 0);
+ *
+ *         df_t *g = df_summarize(df, DF_COLS("city"),
+ *                                df_count("n"), df_mean("fare", "avg"));
+ *         df_print(g, 10);
+ *         df_free(g);
+ *         df_free(df);
+ *
+ *  3. COLUMNS are typed arrays. Read with col[i], for i < df_len(col).
+ *     A null reads as 0 or NULL, so test df_is_null(col, i) first.
+ *     The type must match: a CSV integer column is int64_t, a CSV decimal
+ *     column is double, text is char *. Parquet columns keep their own width.
+ *     Change a value with df_set(col, row, value). Do not assign to a null row
+ *     or to a string with "=", and treat string text as read-only.
+ *
+ *  4. ERRORS. A function that fails returns false or NULL, and df_error()
+ *     says why. A function that changes a dataframe in place also marks it, so
+ *     you can run several steps and check once:
+ *
+ *         df_sort(df, "fare", DF_DESC);
+ *         df_head(df, 100);
+ *         df_derive(df, "twice", double, i, 2 * fare[i]);
+ *         if (!df_ok(df)) puts(df_error());
+ *
+ *     A programming mistake (a push of the wrong type, or to a column that a
+ *     dataframe owns) calls DF_ASSERT, which stops the program.
+ *
+ *  5. MEMORY. Free a dataframe with df_free; it frees its columns. Free a
+ *     column that is in no dataframe with df_col_free. A dataframe that a
+ *     function returns (df_read, df_clone, df_join, df_summarize) is yours.
+ *
+ *  6. WHAT IS HERE
+ *     Make       df_new df_from df_series df_push df_add df_derive
+ *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts] df_write_csv
+ *     Rows       df_filter df_head df_tail df_slice df_sort df_sort_by
+ *     Columns    df_col df_select df_drop df_rename df_set df_clone
+ *     Nulls      df_is_null df_set_null df_fill_null df_drop_nulls
+ *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
+ *                df_summarize df_groupby df_join df_join_on
+ *     Text/dates df_str_trim/lower/upper df_parse_time df_year ... df_weekday
+ *
+ *     Options before the include: DF_STATIC, DF_ASSERT, and DF_MALLOC,
+ *     DF_REALLOC, DF_CALLOC, DF_FREE (define all four together).
+ *     Full reference: docs/api.md.
+ * ============================================================================
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -31,6 +98,14 @@ typedef enum {
     DF_T_LLONG, DF_T_ULLONG, DF_T_FLOAT, DF_T_DOUBLE, DF_T_STR
 } df_type;
 
+/* The strictest basic alignment. MSVC has no max_align_t in C. */
+typedef union {
+    long long   i;
+    long double f;
+    void       *p;
+    void      (*fn)(void);
+} df__max_align;
+
 typedef struct {
     char    *name;
     size_t   len;
@@ -47,7 +122,7 @@ typedef struct {
     uint8_t  time_kind; /* 0: a number; 1: a date; 2: a date and time (seconds) */
     void    *pending;   /* df_set: the string that the new value replaces */
     size_t   pending_row; /* df_set: the row, so the macro evaluates it once */
-    alignas(max_align_t) char data[];
+    alignas(df__max_align) char data[];
 } df_col_hdr;
 
 typedef struct {

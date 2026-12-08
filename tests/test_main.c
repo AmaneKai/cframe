@@ -3,6 +3,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#  include <io.h>
+#  define dup    _dup
+#  define dup2   _dup2
+#  define fileno _fileno
+#else
+#  include <unistd.h>
+int dup(int);                 /* POSIX; hidden by -std=c11 on some systems */
+int dup2(int, int);
+int fileno(FILE *);
+#endif
+
 static long fail_after = -1;
 
 static long live_blocks = 0;
@@ -37,22 +49,40 @@ static int refused = 0;
 #define DF_IMPLEMENTATION
 #include "df.h"
 
+#define CAPTURE_FILE "build_test_capture.txt"
+static int capture_saved = -1;
+
+/* Send stdout to a file until capture_end. */
+static void capture_begin(void)
+{
+    fflush(stdout);
+    capture_saved = dup(fileno(stdout));
+    FILE *f = fopen(CAPTURE_FILE, "wb");
+    assert(f && capture_saved >= 0);
+    assert(dup2(fileno(f), fileno(stdout)) >= 0);
+    fclose(f);
+}
+
+/* Restore stdout and return what was printed. */
+static void capture_end(char *buf, size_t cap)
+{
+    fflush(stdout);
+    assert(dup2(capture_saved, fileno(stdout)) >= 0);
+    FILE *f = fopen(CAPTURE_FILE, "r");
+    assert(f);
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    remove(CAPTURE_FILE);
+}
+
 /* Capture df_print output into a buffer. */
 static char *print_to_string(const df_t *df)
 {
     static char buf[8192];
-    fflush(stdout);
-    FILE *old = stdout;
-    FILE *tmp = tmpfile();
-    assert(tmp);
-    stdout = tmp;
+    capture_begin();
     df_print(df, 0);
-    fflush(tmp);
-    stdout = old;
-    rewind(tmp);
-    size_t n = fread(buf, 1, sizeof(buf) - 1, tmp);
-    buf[n] = '\0';
-    fclose(tmp);
+    capture_end(buf, sizeof(buf));
     return buf;
 }
 
@@ -1211,9 +1241,11 @@ static void test_dates_stay_dates(void)
     assert(!df_summarize(df, DF_COLS("k"), df_sum_int("d", "s")));
 
     /* df_describe shows the first and last date, also when memory runs out. */
-    FILE *old = stdout, *tmp = tmpfile();
-    stdout = tmp;
+    char text[4096];
+    capture_begin();
     df_describe(df);
+    capture_end(text, sizeof(text));
+    capture_begin();
     long blocks = live_blocks;
     for (long k = 0; k < 40; k++) {
         fail_after = k;
@@ -1221,23 +1253,15 @@ static void test_dates_stay_dates(void)
         fail_after = -1;
         assert(live_blocks == blocks);
     }
-    stdout = old;
-    char text[4096] = {0};
-    rewind(tmp);
-    assert(fread(text, 1, sizeof(text) - 1, tmp) > 0);
-    fclose(tmp);
+    char ignored[64];
+    capture_end(ignored, sizeof(ignored));
     assert(strstr(text, "2026-01-05") && strstr(text, "2026-03-01"));
 
     /* Small numbers beside a date column keep their digits. */
     df_t *tiny = dated("d,p\n2026-01-01,0.0004\n");
-    tmp = tmpfile();
-    stdout = tmp;
+    capture_begin();
     df_describe(tiny);
-    stdout = old;
-    memset(text, 0, sizeof(text));
-    rewind(tmp);
-    assert(fread(text, 1, sizeof(text) - 1, tmp) > 0);
-    fclose(tmp);
+    capture_end(text, sizeof(text));
     assert(strstr(text, "0.0004"));
     df_free(tiny);
 
@@ -1511,6 +1535,11 @@ static void test_parquet(void)
     assert(w && w[0] == -7 && w[1] == -1 && w[2] == 0 && w[3] == 1 && w[4] == -123456);
     df_free(df);
 
+    /* Found by fuzzing: a column named twice leaked the first name. */
+    long held = live_blocks;
+    assert(!df_read_parquet("tests/data/damaged_repeated_name.parquet"));
+    assert(live_blocks == held);
+
     assert(!df_read_parquet("tests/data/zstd.parquet") && strstr(df_error(), "ZSTD"));
     assert(!df_read_parquet("tests/data/nested.parquet") && strstr(df_error(), "nested"));
     df = df_read_parquet_opts("tests/data/nested.parquet", (df_parquet_opts){ .usecols = DF_COLS("x") });
@@ -1652,6 +1681,44 @@ static void test_csv_number_fast_path(void)
     df_free(df);
 }
 
+/* Every failure leaves a message. */
+static void expect_error(bool failed, const char *word)
+{
+    assert(failed && strstr(df_error(), word));
+    df__set_error("%s", "");
+}
+
+static void test_every_failure_has_a_message(void)
+{
+    df__set_error("%s", "");
+    expect_error(!df_set_null(NULL, 0), "NULL");
+    expect_error(!df_slice(NULL, 0, 1), "dataframe");
+    expect_error(!df_tail(NULL, 1), "dataframe");
+    expect_error(!df_drop_any_null(NULL), "dataframe");
+    expect_error(!df_shrink(NULL), "dataframe");
+    expect_error(!df_clone(NULL), "dataframe");
+    expect_error(!df_sort(NULL, "a", DF_ASC), "dataframe");
+
+    int *x = NULL;
+    expect_error(!df_add(NULL, "x", x), "dataframe");
+    expect_error(!df_from(df_series("a", int, 1), (void *)NULL), "NULL");
+
+    int *c = df_series("c", int, 1);
+    expect_error(!df_set_null(c, 5), "past the end");
+    int before = refused;
+    int64_t *wrong = (int64_t *)(void *)c;
+    expect_error(!df_push(wrong, 1), "type");
+    assert(refused > before);
+
+    fail_after = 0;
+    expect_error(!df_new(), "memory");
+    int *n = NULL;
+    fail_after = 0;
+    expect_error(!df_push(n, 1), "memory");
+    fail_after = -1;
+    df_col_free(c);
+}
+
 int main(void)
 {
     char version[16];
@@ -1716,6 +1783,7 @@ int main(void)
     test_macro_hygiene();
     test_sort_structs_and_oom();
     test_csv_number_fast_path();
+    test_every_failure_has_a_message();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

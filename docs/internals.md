@@ -383,5 +383,6 @@ These are the limits of version 0.0.1.
 
 ### Platforms
 
-- CI builds and tests with GCC and Clang on Linux, and Clang on macOS. Windows is not tested.
-- The implementation needs a C11 compiler. It does not compile as C++.
+- CI builds and tests with GCC and Clang on Linux, Clang on macOS, and MSVC on Windows.
+- MSVC needs `/std:c11 /Zc:preprocessor`.
+- The implementation needs a C11 compiler. C++ is not supported.

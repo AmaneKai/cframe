@@ -1052,137 +1052,210 @@ static void df__csv_int_to_float(df__csv_col *pc)
     pc->kind = DF_CSV_FLOAT;
 }
 
-/* One pass over the data rows. Columns in "only" are read as text into fresh columns;
- * with only == NULL, every used column is read, and its type follows the values. */
-static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char *const *headers,
-                         size_t ncols, const df_csv_opts *o, size_t cap, size_t limit,
-                         const bool *only, size_t *out_rows)
+/* One pass over the data rows. With only == NULL, every used column is read and
+ * its type follows the values. Otherwise the columns in "only" are read again. */
+typedef struct {
+    df__src           *s;
+    df__csv_buf       *cell;
+    df__csv_col       *plan;
+    char *const       *headers;
+    size_t             ncols;
+    const df_csv_opts *o;
+    size_t             cap;        /* room that each new column gets */
+    const bool        *only;
+    size_t             row;
+    const char        *why;        /* what is wrong with the text; NULL means out of memory */
+    bool               reported;   /* the error message is already set */
+} df__csv_pass;
+
+typedef enum {
+    DF__CSV_OK,       /* the field is dealt with */
+    DF__CSV_PUSH,     /* the column is ready for the value */
+    DF__CSV_FAIL      /* stop: the error is set, or df__csv_pass.why says why */
+} df__csv_step;
+
+static df__csv_step df__csv_push(df__csv_pass *p, df__csv_col *pc, size_t c, bool quoted)
 {
-    const char *why = NULL;
-    size_t row = 0;
-    bool plain = !only && !o->na_values && !o->skip_space
+    bool bad = false;
+    if (df__csv_push_cell(pc, p->cell->data, p->cell->len, quoted, p->o, &bad))
+        return DF__CSV_OK;
+
+    if (bad) {
+        df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
+                      p->row + 1, p->headers[c], p->cell->data);
+        p->reported = true;
+    }
+    return DF__CSV_FAIL;       /* otherwise: out of memory */
+}
+
+/* Drop what was read so far: the column is read again, alone, as "kind". */
+static void df__csv_read_again(df__csv_col *pc, uint8_t kind)
+{
+    df__col_free(pc->col);
+    pc->col = NULL;
+    pc->redo = true;
+    pc->redo_kind = kind;
+}
+
+/* The type that a column needs after it has seen this field. */
+static uint8_t df__csv_kind_after(const df__csv_pass *p, uint8_t kind, bool quoted)
+{
+    if (quoted && !p->o->infer_quoted)
+        return DF_CSV_STRING;
+    if (df__csv_is_null_with(p->cell->data, p->cell->len, false, p->o->na_values))
+        return kind;
+
+    return df__csv_promote(kind, p->cell->data, p->cell->len);
+}
+
+/* Change the column type if this field needs it. */
+static df__csv_step df__csv_retype(df__csv_pass *p, df__csv_col *pc, size_t c, bool quoted)
+{
+    uint8_t kind = df__csv_kind_after(p, pc->kind, quoted);
+
+    if (quoted && p->o->infer_quoted && !pc->col
+        && df__csv_is_null_with(p->cell->data, p->cell->len, false, p->o->na_values))
+        pc->quoted_null = true;
+
+    if (kind != pc->kind) {
+        if (!pc->col && kind == DF_CSV_STRING && pc->quoted_null) {
+            /* Those quoted fields were text after all. */
+            df__csv_read_again(pc, DF_CSV_STRING);
+            return DF__CSV_OK;
+        }
+        if (!pc->col) {
+            pc->kind = kind;
+            if (!df__csv_start_col(pc, p->headers[c], p->cap, p->row))
+                return DF__CSV_FAIL;
+        } else if (pc->kind == DF_CSV_INT && kind == DF_CSV_FLOAT && !pc->neg_zero) {
+            df__csv_int_to_float(pc);
+        } else {
+            /* Numbers so far, then text (or a -0 before a decimal). */
+            df__csv_read_again(pc, kind);
+            return DF__CSV_OK;
+        }
+    }
+
+    return pc->col ? DF__CSV_PUSH : DF__CSV_OK;   /* no column: still only nulls */
+}
+
+/* True if the value can go in with one parse, without checking the type first. */
+static bool df__csv_settled(const df__csv_pass *p, const df__csv_col *pc, bool quoted)
+{
+    if (p->only || pc->forced || !pc->col)
+        return false;
+    if (pc->kind != DF_CSV_STRING && quoted && !p->o->infer_quoted)
+        return false;
+
+    /* A huge integer turns a float column into text, so check those first. */
+    return !(pc->kind == DF_CSV_FLOAT && p->cell->len >= 19
+             && df__csv_is_digits(p->cell->data, p->cell->len)
+             && !df__csv_parse_i64(p->cell->data, p->cell->len, NULL));
+}
+
+static df__csv_step df__csv_value(df__csv_pass *p, df__csv_col *pc, size_t c, bool quoted)
+{
+    if (df__csv_settled(p, pc, quoted)) {
+        bool bad = false;
+        if (df__csv_push_cell(pc, p->cell->data, p->cell->len, quoted, p->o, &bad))
+            return DF__CSV_OK;
+        if (!bad)
+            return DF__CSV_FAIL;
+    }
+
+    if (!p->only && !pc->forced) {
+        df__csv_step step = df__csv_retype(p, pc, c, quoted);
+        if (step != DF__CSV_PUSH)
+            return step;
+    }
+
+    return df__csv_push(p, pc, c, quoted);
+}
+
+/* Read field c of the current row and put it where it belongs. */
+static bool df__csv_field(df__csv_pass *p, size_t c, bool *eol)
+{
+    df__csv_col *pc = c < p->ncols ? &p->plan[c] : NULL;
+    bool want = pc && pc->use && (p->only ? p->only[c] : !pc->redo);
+    /* A column to be read again as a decimal can still turn out to be text. */
+    bool watch = !p->only && pc && pc->use && pc->redo && pc->redo_kind != DF_CSV_STRING;
+    bool extra = !p->only && !pc;
+    bool quoted = false;
+
+    if (!df__csv_next(p->s, p->cell, p->o, want || watch || extra, &quoted, eol, &p->why))
+        return false;
+
+    if (extra && (p->cell->len || quoted)) {
+        p->why = "more fields than the header";
+        return false;
+    }
+    if (watch)
+        pc->redo_kind = df__csv_kind_after(p, pc->redo_kind, quoted);
+
+    return !want || df__csv_value(p, pc, c, quoted) != DF__CSV_FAIL;
+}
+
+/* A short row: the missing fields are nulls. */
+static bool df__csv_pad_row(df__csv_pass *p, size_t c)
+{
+    for (; c < p->ncols; c++) {
+        df__csv_col *pc = &p->plan[c];
+        bool want = pc->use && (p->only ? p->only[c] : !pc->redo);
+        bool bad = false;
+        if (want && pc->col && !df__csv_push_cell(pc, "", 0, false, p->o, &bad)) {
+            df__set_error("CSV: out of memory");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
+{
+    const df_csv_opts *o = p->o;
+    /* Custom null words or skipped spaces need the general code. */
+    bool plain = !p->only && !o->na_values && !o->skip_space
               && o->delim != '.' && o->delim != '-' && !(o->delim >= '0' && o->delim <= '9');
 
-    while (row < limit && df__peek(s) != EOF) {
+    p->row = 0;
+    p->why = NULL;
+    p->reported = false;
+
+    while (p->row < limit && df__peek(p->s) != EOF) {
         /* With one column, an empty line is a null row. */
-        int first = df__peek(s);
-        if (ncols > 1 && (first == '\r' || first == '\n')) { s->p++; continue; }
+        int first = df__peek(p->s);
+        if (p->ncols > 1 && (first == '\r' || first == '\n')) {
+            p->s->p++;
+            continue;
+        }
 
         size_t c = 0;
-        bool quoted = false, eol = false, bad = false;
+        bool eol = false;
         do {
-            df__csv_col *pc = c < ncols ? &plan[c] : NULL;
+            df__csv_col *pc = c < p->ncols ? &p->plan[c] : NULL;
+            bool number = plain && pc && pc->use && !pc->redo && pc->col
+                       && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT);
 
-            /* Custom null words or skipped spaces need the general code. */
-            if (pc && plain && pc->use && !pc->redo && pc->col
-                && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT)
-                && df__csv_number(s, pc, o->delim, &eol)) {
-                c++;
-                continue;
-            }
-
-            bool want = pc && pc->use && (only ? only[c] : !pc->redo);
-            /* A column to be read again as a decimal can still turn out to be text. */
-            bool watch = !only && pc && pc->use && pc->redo && pc->redo_kind != DF_CSV_STRING;
-            bool keep = want || watch || (!only && !pc);
-            if (!df__csv_next(s, cell, o, keep, &quoted, &eol, &why))
+            if (!(number && df__csv_number(p->s, pc, o->delim, &eol))
+                && !df__csv_field(p, c, &eol))
                 goto fail;
-
-            if (watch) {
-                if (quoted && !o->infer_quoted)
-                    pc->redo_kind = DF_CSV_STRING;
-                else if (!df__csv_is_null_with(cell->data, cell->len, false, o->na_values))
-                    pc->redo_kind = df__csv_promote(pc->redo_kind, cell->data, cell->len);
-            } else if (!pc) {
-                if (!only && (cell->len || quoted)) {
-                    why = "more fields than the header";
-                    goto fail;
-                }
-            } else if (want) {
-                /* The usual case: the type is settled and the value fits it. One parse. */
-                bool settled = !only && !pc->forced && pc->col
-                            && (pc->kind == DF_CSV_STRING || !quoted || o->infer_quoted)
-                            && !(pc->kind == DF_CSV_FLOAT && cell->len >= 19
-                                 && df__csv_is_digits(cell->data, cell->len)
-                                 && !df__csv_parse_i64(cell->data, cell->len, NULL));
-                if (settled) {
-                    bad = false;
-                    if (df__csv_push_cell(pc, cell->data, cell->len, quoted, o, &bad)) {
-                        c++;
-                        continue;
-                    }
-                    if (!bad)
-                        goto oom;
-                    bad = false;
-                }
-
-                if (!only && !pc->forced) {
-                    uint8_t kind = pc->kind;
-                    if (quoted && !o->infer_quoted)
-                        kind = DF_CSV_STRING;
-                    else if (!df__csv_is_null_with(cell->data, cell->len, false, o->na_values))
-                        kind = df__csv_promote(kind, cell->data, cell->len);
-                    else if (quoted && !pc->col)
-                        pc->quoted_null = true;
-
-                    if (kind != pc->kind) {
-                        if (!pc->col && kind == DF_CSV_STRING && pc->quoted_null) {
-                            /* Those quoted fields were text after all. */
-                            pc->redo = true;
-                            pc->redo_kind = DF_CSV_STRING;
-                            c++;
-                            continue;
-                        } else if (!pc->col) {
-                            pc->kind = kind;
-                            if (!df__csv_start_col(pc, headers[c], cap, row))
-                                goto oom;
-                        } else if (pc->kind == DF_CSV_INT && kind == DF_CSV_FLOAT && !pc->neg_zero) {
-                            df__csv_int_to_float(pc);
-                        } else {
-                            /* Numbers so far, then text (or a -0 before a decimal):
-                             * read this column again. Text wins over a decimal. */
-                            df__col_free(pc->col);
-                            pc->col = NULL;
-                            pc->redo = true;
-                            pc->redo_kind = kind;
-                            c++;
-                            continue;
-                        }
-                    }
-                    if (!pc->col) {   /* still only nulls */
-                        c++;
-                        continue;
-                    }
-                }
-                if (!df__csv_push_cell(pc, cell->data, cell->len, quoted, o, &bad)) {
-                    if (!bad)
-                        goto oom;
-                    df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
-                                  row + 1, headers[c], cell->data);
-                    return false;
-                }
-            }
             c++;
         } while (!eol);
 
-        for (; c < ncols; c++) {
-            bool want = plan[c].use && (only ? only[c] : !plan[c].redo);
-            if (want && plan[c].col && !df__csv_push_cell(&plan[c], "", 0, false, o, &bad))
-                goto oom;
-        }
-        row++;
+        if (!df__csv_pad_row(p, c))
+            return false;
+        p->row++;
     }
 
-    *out_rows = row;
+    *out_rows = p->row;
     return true;
 
 fail:
-    if (why) {
-        df__set_error("CSV data row %zu: %s", row + 1, why);
-        return false;
-    }
-oom:
-    df__set_error("CSV: out of memory");
+    if (p->why)
+        df__set_error("CSV data row %zu: %s", p->row + 1, p->why);
+    else if (!p->reported)
+        df__set_error("CSV: out of memory");
+
     return false;
 }
 
@@ -1198,8 +1271,65 @@ static bool df__csv_restart(df__src *s, df__csv_buf *cell, const df_csv_opts *o)
     return ok;
 }
 
-/* Count the line breaks, then read the rows once. A column whose type turns out
- * to be text after it held numbers is read a second time, alone. */
+/* After the first pass: choose the columns to read again, and give a column with
+ * no value its type. redo[c] is set for the columns to read again. */
+static bool df__csv_finish_types(df__csv_pass *p, size_t nrows, bool *redo, bool *any_redo)
+{
+    for (size_t c = 0; c < p->ncols; c++) {
+        df__csv_col *pc = &p->plan[c];
+        if (pc->use && !pc->col && !pc->redo && pc->quoted_null)
+            df__csv_read_again(pc, DF_CSV_STRING);
+        if (pc->redo) {
+            pc->kind = pc->redo_kind;
+            *any_redo = redo[c] = true;
+        }
+        /* A column with no value at all is text. A column read again starts empty. */
+        if (pc->use && !pc->col
+            && !df__csv_start_col(pc, p->headers[c], nrows, pc->redo ? 0 : nrows)) {
+            df__set_error("CSV: out of memory");
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Count the line breaks, read the rows once, and read again the columns whose
+ * type turned out to be text after they held numbers. */
+static bool df__csv_load(df__csv_pass *p, bool *redo, size_t *limit, size_t *nrows)
+{
+    *limit = df__csv_count_lines(p->s);
+    if (p->o->max_rows && p->o->max_rows < *limit)
+        *limit = p->o->max_rows;
+    p->cap = *limit;
+
+    for (size_t c = 0; c < p->ncols; c++) {
+        df__csv_col *pc = &p->plan[c];
+        if (pc->use && pc->forced && !df__csv_alloc_col(pc, p->headers[c], *limit)) {
+            df__set_error("CSV: out of memory");
+            return false;
+        }
+    }
+
+    bool any_redo = false;
+    if (!df__csv_restart(p->s, p->cell, p->o) || !df__csv_rows(p, *limit, nrows)
+        || !df__csv_finish_types(p, *nrows, redo, &any_redo))
+        return false;
+
+    if (any_redo) {
+        size_t again = 0;
+        p->cap = *nrows;
+        p->only = redo;
+        if (!df__csv_restart(p->s, p->cell, p->o) || !df__csv_rows(p, *nrows, &again))
+            return false;
+    }
+
+    if (p->s->fp && ferror(p->s->fp)) {
+        df__set_error("CSV: read error");
+        return false;
+    }
+    return true;
+}
+
 static df_t *df__csv_read(df__src *s, df_csv_opts o)
 {
     if (!o.delim)
@@ -1210,12 +1340,12 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     }
 
     df__csv_buf cell = {0};
+    df__csv_pass p = { .s = s, .cell = &cell, .o = &o };
     char **headers = NULL;
-    df__csv_col *plan = NULL;
     void **cols = NULL;
     bool *redo = NULL;
     df_t *df = NULL;
-    size_t ncols = 0, nrows = 0, nout = 0;
+    size_t limit = 0, nrows = 0, nout = 0;
 
     if (!df__csv_preamble(s, &o))
         goto done;
@@ -1223,64 +1353,22 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     if (!headers)
         goto done;
 
-    ncols = df_len(headers);
-    plan = (df__csv_col *)DF_CALLOC(ncols, sizeof(*plan));
-    cols = (void **)DF_CALLOC(ncols, sizeof(*cols));
-    redo = (bool *)DF_CALLOC(ncols, sizeof(*redo));
-    if (!plan || !cols || !redo) {
+    p.headers = headers;
+    p.ncols = df_len(headers);
+    p.plan = (df__csv_col *)DF_CALLOC(p.ncols, sizeof(*p.plan));
+    cols = (void **)DF_CALLOC(p.ncols, sizeof(*cols));
+    redo = (bool *)DF_CALLOC(p.ncols, sizeof(*redo));
+    if (!p.plan || !cols || !redo) {
         df__set_error("CSV: out of memory");
         goto done;
     }
-    if (!df__csv_plan(plan, headers, ncols, &o))
+    if (!df__csv_plan(p.plan, headers, p.ncols, &o) || !df__csv_load(&p, redo, &limit, &nrows))
         goto done;
 
-    size_t limit = df__csv_count_lines(s);
-    if (o.max_rows && o.max_rows < limit)
-        limit = o.max_rows;
-
-    for (size_t c = 0; c < ncols; c++) {
-        if (plan[c].use && plan[c].forced && !df__csv_alloc_col(&plan[c], headers[c], limit)) {
-            df__set_error("CSV: out of memory");
-            goto done;
-        }
-    }
-
-    if (!df__csv_restart(s, &cell, &o)
-        || !df__csv_rows(s, &cell, plan, headers, ncols, &o, limit, limit, NULL, &nrows))
-        goto done;
-
-    bool any_redo = false;
-    for (size_t c = 0; c < ncols; c++) {
-        if (plan[c].use && !plan[c].col && !plan[c].redo && plan[c].quoted_null) {
-            plan[c].redo = true;
-            plan[c].redo_kind = DF_CSV_STRING;
-        }
-        if (plan[c].redo) {
-            plan[c].kind = plan[c].redo_kind;
-            any_redo = redo[c] = true;
-        }
-        /* A column with no value at all is text. A column read again starts empty. */
-        if (plan[c].use && !plan[c].col
-            && !df__csv_start_col(&plan[c], headers[c], nrows, plan[c].redo ? 0 : nrows)) {
-            df__set_error("CSV: out of memory");
-            goto done;
-        }
-    }
-
-    size_t again_rows = 0;
-    if (any_redo && (!df__csv_restart(s, &cell, &o)
-        || !df__csv_rows(s, &cell, plan, headers, ncols, &o, nrows, nrows, redo, &again_rows)))
-        goto done;
-
-    if (s->fp && ferror(s->fp)) {
-        df__set_error("CSV: read error");
-        goto done;
-    }
-
-    for (size_t c = 0; c < ncols; c++) {
-        if (plan[c].use) {
-            cols[nout++] = plan[c].col;
-            plan[c].col = NULL;
+    for (size_t c = 0; c < p.ncols; c++) {
+        if (p.plan[c].use) {
+            cols[nout++] = p.plan[c].col;
+            p.plan[c].col = NULL;
         }
     }
     df = df__from_cols(cols, nout);   /* frees the columns on failure */
@@ -1290,11 +1378,11 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
         df_shrink(df);
 
 done:
-    for (size_t c = 0; plan && c < ncols; c++) {
-        df__pool_free(&plan[c].pool);
-        df__col_free(plan[c].col);
+    for (size_t c = 0; p.plan && c < p.ncols; c++) {
+        df__pool_free(&p.plan[c].pool);
+        df__col_free(p.plan[c].col);
     }
-    DF_FREE(plan);
+    DF_FREE(p.plan);
     DF_FREE(cols);
     DF_FREE(redo);
     df_col_free(headers);

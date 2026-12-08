@@ -132,7 +132,6 @@ df_t *df = df_from(
 - Memory allocation fails.
 
 When `df_from` returns `NULL`, it frees the columns that you gave it.
-`df_error()` does not always hold a message for this failure.
 It does not free a column that another dataframe owns.
 
 ### `bool df_add(df, name, col)`
@@ -503,7 +502,7 @@ A value of 10^15 or more, or of -10^15 or less, prints like `1e+100`.
 
 Returns a message about the latest failure in this thread, or `""` if there was none.
 Read it only after a function reports a failure. A later success does not clear it.
-Allocation failures do not always set a message.
+Every failure sets a message.
 
 ## CSV
 

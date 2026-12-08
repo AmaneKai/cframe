@@ -31,11 +31,27 @@ DF_PRIV char *df__strdup(const char *s)
 
 /* The strings of a column carry a reference count, so equal values can share
  * one copy. A string never changes after it is made. */
-#if !defined(__STDC_NO_ATOMICS__)
-#  include <stdatomic.h>
-typedef atomic_size_t df__refs;   /* two tables can share a string across threads */
+/* Two tables can share a string across threads, so the count is atomic. */
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  if defined(_WIN64)
+typedef volatile long long df__refs;
+#    define DF__REF_UP(r)   ((void)_InterlockedIncrement64(r))
+#    define DF__REF_DOWN(r) (_InterlockedDecrement64(r) == 0)
+#  else
+typedef volatile long df__refs;
+#    define DF__REF_UP(r)   ((void)_InterlockedIncrement(r))
+#    define DF__REF_DOWN(r) (_InterlockedDecrement(r) == 0)
+#  endif
 #else
+#  if !defined(__STDC_NO_ATOMICS__)
+#    include <stdatomic.h>
+typedef atomic_size_t df__refs;
+#  else
 typedef size_t df__refs;
+#  endif
+#  define DF__REF_UP(r)   ((void)(*(r))++)
+#  define DF__REF_DOWN(r) (--(*(r)) == 0)
 #endif
 
 typedef struct {
@@ -60,13 +76,13 @@ static inline char *df__str_new(const char *s)
 
 static inline char *df__str_retain(char *s)
 {
-    if (s) DF__STR_HDR(s)->refs++;
+    if (s) DF__REF_UP(&DF__STR_HDR(s)->refs);
     return s;
 }
 
 static inline void df__str_release(char *s)
 {
-    if (s && --DF__STR_HDR(s)->refs == 0)
+    if (s && DF__REF_DOWN(&DF__STR_HDR(s)->refs))
         DF_FREE(DF__STR_HDR(s));
 }
 

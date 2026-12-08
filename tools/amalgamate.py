@@ -31,6 +31,11 @@ HEADER = """\
 #ifndef DF_H
 #define DF_H
 
+/* MSVC warns about fopen and friends; they are standard C. */
+#if defined(_MSC_VER) && defined(DF_IMPLEMENTATION) && !defined(_CRT_SECURE_NO_WARNINGS)
+#  define _CRT_SECURE_NO_WARNINGS
+#endif
+
 {api}
 
 #ifdef DF_IMPLEMENTATION
