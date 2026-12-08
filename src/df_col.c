@@ -582,6 +582,28 @@ DF_API void df__col_release(void *col_ptr)
     memcpy(col_ptr, &col, sizeof(void *));
 }
 
+/* An empty column with room for exactly n elements. NULL if n is 0. */
+DF_API void *df__col_reserve(size_t n, size_t elem_size, df_type type)
+{
+    if (n == 0)
+        return NULL;
+
+    size_t total = df__col_bytes(n, elem_size);
+    df_col_hdr *hdr = total ? (df_col_hdr *)DF_MALLOC(total) : NULL;
+    if (!hdr) {
+        df__set_error("out of memory");
+        return NULL;
+    }
+
+    memset(hdr, 0, offsetof(df_col_hdr, data));
+    hdr->cap = n;
+    hdr->elem_size = elem_size;
+    hdr->type = type;
+    hdr->own_ptrs = type == DF_T_STR;
+
+    return hdr->data;
+}
+
 DF_API df_t *df_new(void)
 {
     return (df_t *)DF_CALLOC(1, sizeof(df_t));

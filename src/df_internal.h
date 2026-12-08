@@ -109,8 +109,10 @@ static inline double df__load_f64(const void *p, size_t esz)
     return esz == 4 ? (double)*(const float *)p : *(const double *)p;
 }
 
-/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
-static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+/* Split seconds since 1970 into days (rounded down), seconds of that day,
+ * and the calendar date. */
+static inline void df__civil(int64_t secs, int64_t *days_out, int64_t *rest_out,
+                             long long *y_out, unsigned *m_out, unsigned *d_out)
 {
     int64_t days = secs / 86400, rest = secs % 86400;
     if (rest < 0) { rest += 86400; days--; }
@@ -121,9 +123,22 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
     unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
     unsigned m = mp < 10 ? mp + 3 : mp - 9;
-    long long y = (long long)(era * 400 + yoe + (m <= 2));
+
+    *days_out = days;
+    *rest_out = rest;
+    *y_out = (long long)(era * 400 + yoe + (m <= 2));
+    *m_out = m;
+    *d_out = doy - (153 * mp + 2) / 5 + 1;
+}
+
+/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
+static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+{
+    int64_t days, rest;
+    long long y;
+    unsigned m, d;
+    df__civil(secs, &days, &rest, &y, &m, &d);
 
     if (kind == 1)
         snprintf(buf, cap, "%04lld-%02u-%02u", y, m, d);

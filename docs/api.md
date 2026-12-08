@@ -35,6 +35,8 @@ Do not call private names. They can change without notice.
   a group, `df_clone`, `df_fill_null` and the `df_str_` functions.
   Strings that you add with `df_push`, `df_series` or `df_set` get their own copy.
 
+A pointer such as `char *s = name[0]` is valid only until that row changes or is removed.
+
 Warning: treat the text of a string column as read-only.
 Do not write into `name[0]`, do not `free` it, and do not move a pointer from one row to another.
 Use `df_set(name, i, "new text")` to change a row.
@@ -557,7 +559,7 @@ A time can end in `Z`, `+09:00` or `+0900`. CFrames converts it to UTC and does 
 A fraction of a second is refused, unless a CSV read sets `drop_fraction`.
 
 In `df_groupby` and `df_summarize`, `df_min` and `df_max` of a date column give a date.
-A sum or mean of a date column fails. A date key does not join to a plain integer.
+A sum, mean or median of a date column fails. A date key does not join to a plain integer.
 `df_col_min`, `df_col_max` and `df_col_mean` return seconds.
 
 To show a computed `int64_t` column as a date, call `df_mark_date(col)` or `df_mark_datetime(col)`.
@@ -599,6 +601,35 @@ A round trip does not keep these:
 These functions change the dataframe or column in place, except `df_clone`.
 `df_fill_null` refuses `DF_NULL` as the fill value, and calls `DF_ASSERT`.
 
+## Computed columns
+
+### `df_derive(df, name, T, i, expr)`
+### `df_derive_where(df, name, T, i, cond, expr)`
+
+Adds a column of type `T` with one value for each row. `i` is the row index, as in `df_filter`.
+`df_derive_where` makes the row null where `cond` is false.
+
+```c
+double *fare = df_col(df, "fare", double), *tip = df_col(df, "tip", double);
+df_derive_where(df, "tip_pct", double, i,
+                !df_is_null(fare, i) && !df_is_null(tip, i) && fare[i] > 0,
+                100 * tip[i] / fare[i]);
+if (!df_ok(df)) puts(df_error());
+```
+
+Nulls do not carry over by themselves: a null reads as 0. Test for them in `cond`.
+Check `df_ok` after the call. It fails if the name is taken or memory runs out.
+
+### Date parts
+
+`df_year`, `df_month`, `df_day`, `df_hour`, `df_minute`, `df_second` and `df_weekday`
+take seconds, as date columns store them. Monday is weekday 0.
+
+```c
+int64_t *pickup = df_col(df, "pickup", int64_t);
+df_derive(df, "weekday", int64_t, i, df_weekday(pickup[i]));
+```
+
 ## Statistics, group-by and joins
 
 `df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max` and `df_col_std` return a `double`.
@@ -606,6 +637,8 @@ They skip nulls and NaN.
 `df_col_std` is the sample standard deviation (it divides by n - 1).
 It returns NaN for fewer than two values.
 `df_describe(df)` prints these for every column.
+`df_col_median(col)` and `df_col_quantile(col, q)` interpolate between values, as pandas does.
+In a group, use `df_median("price", "med")`.
 
 ```c
 df_groupby(df, "city", df_count("n"), df_sum("price", "total"), df_mean("price", "avg"));

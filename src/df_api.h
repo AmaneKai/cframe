@@ -145,6 +145,19 @@ DF_API bool   df_parse_time(const char *s, int64_t *out);
 DF_API bool   df_mark_date(void *col);
 DF_API bool   df_mark_datetime(void *col);
 
+/* Parts of a time in seconds since 1970. Weekday: Monday is 0, Sunday is 6. */
+DF_API int    df_year(int64_t secs);
+DF_API int    df_month(int64_t secs);
+DF_API int    df_day(int64_t secs);
+DF_API int    df_hour(int64_t secs);
+DF_API int    df_minute(int64_t secs);
+DF_API int    df_second(int64_t secs);
+DF_API int    df_weekday(int64_t secs);
+
+/* q from 0 to 1, with linear interpolation. Nulls and NaN are skipped. */
+DF_API double df_col_median(const void *col);
+DF_API double df_col_quantile(const void *col, double q);
+
 /* Exact results for integer columns. False if there is no value or on overflow. */
 DF_API bool   df_col_sum_int(const void *col, int64_t *out);
 DF_API bool   df_col_min_int(const void *col, int64_t *out);
@@ -170,7 +183,8 @@ typedef enum {
     DF_AGG_MAX,
     DF_AGG_SUM_INT,
     DF_AGG_MIN_INT,
-    DF_AGG_MAX_INT
+    DF_AGG_MAX_INT,
+    DF_AGG_MEDIAN
 } df_agg_op;
 
 typedef struct {
@@ -284,6 +298,23 @@ typedef struct { char unused; } df__untyped;
         df_col_free(_df_keep); \
     } while (0)
 
+DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
+
+/* Add a column computed row by row. The row is null where cond is false. */
+#define df_derive_where(df, name, T, i, cond, expr) \
+    do { \
+        size_t _df_n = df_nrows(df); \
+        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
+        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) \
+            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
+        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+    } while (0)
+
+#define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+
 #define df_drop_nulls(df, ...) \
     df__drop_nulls((df), (const char *const[]){ __VA_ARGS__ }, \
                    sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
@@ -308,6 +339,7 @@ typedef struct { char unused; } df__untyped;
 #define df_min(col, alias)  ((df_agg){ (col), DF_AGG_MIN,   (alias) })
 #define df_max(col, alias)  ((df_agg){ (col), DF_AGG_MAX,   (alias) })
 
+#define df_median(col, alias)    ((df_agg){ (col), DF_AGG_MEDIAN,  (alias) })
 #define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
 #define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
 #define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })

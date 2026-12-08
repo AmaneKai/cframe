@@ -2,6 +2,7 @@
 #include "df_internal.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool df__col_is_num(const void *col)
@@ -244,6 +245,59 @@ static bool df__describe_text(char ***out, const void *col, double v)
     }
 
     return df_push(*out, buf);
+}
+
+static int df__cmp_f64(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* v is sorted and n is at least 1. */
+static double df__quantile_sorted(const double *v, size_t n, double q)
+{
+    double pos = q * (double)(n - 1);
+    size_t lo = (size_t)pos;
+    double frac = pos - (double)lo;
+
+    return frac > 0 && lo + 1 < n ? v[lo] + frac * (v[lo + 1] - v[lo]) : v[lo];
+}
+
+DF_API double df_col_quantile(const void *col, double q)
+{
+    if (!df__col_is_num(col) || !(q >= 0.0 && q <= 1.0)) {
+        df__set_error("a quantile needs a numeric column and q from 0 to 1");
+        return (double)NAN;
+    }
+
+    size_t len = df_len(col), n = 0;
+    if (len == 0)
+        return (double)NAN;
+
+    double *v = (double *)DF_MALLOC(len * sizeof(double));
+    if (!v) {
+        df__set_error("out of memory");
+        return (double)NAN;
+    }
+
+    for (size_t r = 0; r < len; r++) {
+        if (df_is_null(col, r))
+            continue;
+        double x = df__col_val_f64(col, r);
+        if (x == x)
+            v[n++] = x;
+    }
+
+    qsort(v, n, sizeof(double), df__cmp_f64);
+    double result = n ? df__quantile_sorted(v, n, q) : (double)NAN;
+    DF_FREE(v);
+
+    return result;
+}
+
+DF_API double df_col_median(const void *col)
+{
+    return df_col_quantile(col, 0.5);
 }
 
 DF_API void df_describe(const df_t *df)
@@ -555,6 +609,53 @@ static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
     return true;
 }
 
+/* Collect the values of each group side by side, sort each group, and keep
+ * the median in acc.sum. */
+static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
+                           const size_t *row_gid, size_t nrows)
+{
+    double *v = (double *)DF_MALLOC(nrows * sizeof(double));
+    size_t *end = (size_t *)DF_CALLOC(ngroups, sizeof(size_t));
+    if (!v || !end) {
+        df__set_error("out of memory");
+        DF_FREE(v);
+        DF_FREE(end);
+        return false;
+    }
+
+    for (size_t r = 0; r < nrows; r++) {
+        if (!df_is_null(src, r) && df__col_val_f64(src, r) == df__col_val_f64(src, r))
+            accs[row_gid[r]].count++;
+    }
+
+    size_t at = 0;
+    for (size_t g = 0; g < ngroups; g++) {
+        end[g] = at;             /* the start of the group, and then its end */
+        at += accs[g].count;
+    }
+
+    for (size_t r = 0; r < nrows; r++) {
+        if (df_is_null(src, r))
+            continue;
+        double x = df__col_val_f64(src, r);
+        if (x == x)
+            v[end[row_gid[r]]++] = x;
+    }
+
+    for (size_t g = 0; g < ngroups; g++) {
+        size_t n = accs[g].count;
+        if (n == 0)
+            continue;
+        double *start = v + end[g] - n;
+        qsort(start, n, sizeof(double), df__cmp_f64);
+        accs[g].sum = df__quantile_sorted(start, n, 0.5);
+    }
+
+    DF_FREE(v);
+    DF_FREE(end);
+    return true;
+}
+
 static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups,
                                const void *src)
 {
@@ -591,7 +692,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
         else if (is_i64)
             ((int64_t *)col)[at] = accs[g].exact;
         else
-            ((double *)col)[at] = agg->op == DF_AGG_SUM  ? accs[g].sum
+            ((double *)col)[at] = agg->op == DF_AGG_SUM || agg->op == DF_AGG_MEDIAN ? accs[g].sum
                                 : agg->op == DF_AGG_MEAN ? accs[g].sum / (double)accs[g].count
                                 : agg->op == DF_AGG_MIN  ? accs[g].min_v
                                                          : accs[g].max_v;
@@ -639,9 +740,9 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
             return false;
         }
         bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF_AGG_SUM_INT
-                 || aggs[a].op == DF_AGG_MEAN;
+                 || aggs[a].op == DF_AGG_MEAN || aggs[a].op == DF_AGG_MEDIAN;
         if (adds && df__hdr(df->cols[ci])->time_kind) {
-            df__set_error("group by: cannot take a sum or mean of date column '%s'", aggs[a].col);
+            df__set_error("group by: cannot take a sum, mean or median of date column '%s'", aggs[a].col);
             return false;
         }
         if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
@@ -703,7 +804,9 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
             if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
             if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
         }
-        if (ngroups > 0 && !df__acc_column(cur, &agg, src, row_gid, nrows))
+        if (ngroups > 0 && !(agg.op == DF_AGG_MEDIAN
+                             ? df__acc_median(cur, ngroups, src, row_gid, nrows)
+                             : df__acc_column(cur, &agg, src, row_gid, nrows)))
             goto done;
 
         out[nkeys + a] = df__agg_build_col(&agg, cur, ngroups, src);

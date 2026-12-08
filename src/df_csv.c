@@ -371,6 +371,35 @@ DF_API bool df_parse_time(const char *s, int64_t *out)
     return s && df__parse_time_span(s, strlen(s), false, out);
 }
 
+typedef struct {
+    int64_t   days;
+    int64_t   rest;
+    long long year;
+    unsigned  month;
+    unsigned  day;
+} df__when;
+
+static df__when df__split(int64_t secs)
+{
+    df__when w;
+    df__civil(secs, &w.days, &w.rest, &w.year, &w.month, &w.day);
+    return w;
+}
+
+DF_API int df_year(int64_t secs)   { return (int)df__split(secs).year; }
+DF_API int df_month(int64_t secs)  { return (int)df__split(secs).month; }
+DF_API int df_day(int64_t secs)    { return (int)df__split(secs).day; }
+DF_API int df_hour(int64_t secs)   { return (int)(df__split(secs).rest / 3600); }
+DF_API int df_minute(int64_t secs) { return (int)(df__split(secs).rest / 60 % 60); }
+DF_API int df_second(int64_t secs) { return (int)(df__split(secs).rest % 60); }
+
+/* 1970-01-01 was a Thursday, which is day 3. */
+DF_API int df_weekday(int64_t secs)
+{
+    int64_t d = (df__split(secs).days + 3) % 7;
+    return (int)(d < 0 ? d + 7 : d);
+}
+
 static bool df__mark_time(void *col, uint8_t kind)
 {
     if (!col || df__hdr(col)->type != df__type((int64_t)0)) {

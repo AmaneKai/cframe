@@ -149,6 +149,19 @@ DF_API bool   df_parse_time(const char *s, int64_t *out);
 DF_API bool   df_mark_date(void *col);
 DF_API bool   df_mark_datetime(void *col);
 
+/* Parts of a time in seconds since 1970. Weekday: Monday is 0, Sunday is 6. */
+DF_API int    df_year(int64_t secs);
+DF_API int    df_month(int64_t secs);
+DF_API int    df_day(int64_t secs);
+DF_API int    df_hour(int64_t secs);
+DF_API int    df_minute(int64_t secs);
+DF_API int    df_second(int64_t secs);
+DF_API int    df_weekday(int64_t secs);
+
+/* q from 0 to 1, with linear interpolation. Nulls and NaN are skipped. */
+DF_API double df_col_median(const void *col);
+DF_API double df_col_quantile(const void *col, double q);
+
 /* Exact results for integer columns. False if there is no value or on overflow. */
 DF_API bool   df_col_sum_int(const void *col, int64_t *out);
 DF_API bool   df_col_min_int(const void *col, int64_t *out);
@@ -174,7 +187,8 @@ typedef enum {
     DF_AGG_MAX,
     DF_AGG_SUM_INT,
     DF_AGG_MIN_INT,
-    DF_AGG_MAX_INT
+    DF_AGG_MAX_INT,
+    DF_AGG_MEDIAN
 } df_agg_op;
 
 typedef struct {
@@ -288,6 +302,23 @@ typedef struct { char unused; } df__untyped;
         df_col_free(_df_keep); \
     } while (0)
 
+DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
+
+/* Add a column computed row by row. The row is null where cond is false. */
+#define df_derive_where(df, name, T, i, cond, expr) \
+    do { \
+        size_t _df_n = df_nrows(df); \
+        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
+        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) \
+            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
+        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+    } while (0)
+
+#define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+
 #define df_drop_nulls(df, ...) \
     df__drop_nulls((df), (const char *const[]){ __VA_ARGS__ }, \
                    sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
@@ -312,6 +343,7 @@ typedef struct { char unused; } df__untyped;
 #define df_min(col, alias)  ((df_agg){ (col), DF_AGG_MIN,   (alias) })
 #define df_max(col, alias)  ((df_agg){ (col), DF_AGG_MAX,   (alias) })
 
+#define df_median(col, alias)    ((df_agg){ (col), DF_AGG_MEDIAN,  (alias) })
 #define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
 #define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
 #define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
@@ -454,8 +486,10 @@ static inline double df__load_f64(const void *p, size_t esz)
     return esz == 4 ? (double)*(const float *)p : *(const double *)p;
 }
 
-/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
-static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+/* Split seconds since 1970 into days (rounded down), seconds of that day,
+ * and the calendar date. */
+static inline void df__civil(int64_t secs, int64_t *days_out, int64_t *rest_out,
+                             long long *y_out, unsigned *m_out, unsigned *d_out)
 {
     int64_t days = secs / 86400, rest = secs % 86400;
     if (rest < 0) { rest += 86400; days--; }
@@ -466,9 +500,22 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
     unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
     unsigned m = mp < 10 ? mp + 3 : mp - 9;
-    long long y = (long long)(era * 400 + yoe + (m <= 2));
+
+    *days_out = days;
+    *rest_out = rest;
+    *y_out = (long long)(era * 400 + yoe + (m <= 2));
+    *m_out = m;
+    *d_out = doy - (153 * mp + 2) / 5 + 1;
+}
+
+/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
+static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+{
+    int64_t days, rest;
+    long long y;
+    unsigned m, d;
+    df__civil(secs, &days, &rest, &y, &m, &d);
 
     if (kind == 1)
         snprintf(buf, cap, "%04lld-%02u-%02u", y, m, d);
@@ -1060,6 +1107,28 @@ DF_API void df__col_release(void *col_ptr)
     df__col_free(col);
     col = NULL;
     memcpy(col_ptr, &col, sizeof(void *));
+}
+
+/* An empty column with room for exactly n elements. NULL if n is 0. */
+DF_API void *df__col_reserve(size_t n, size_t elem_size, df_type type)
+{
+    if (n == 0)
+        return NULL;
+
+    size_t total = df__col_bytes(n, elem_size);
+    df_col_hdr *hdr = total ? (df_col_hdr *)DF_MALLOC(total) : NULL;
+    if (!hdr) {
+        df__set_error("out of memory");
+        return NULL;
+    }
+
+    memset(hdr, 0, offsetof(df_col_hdr, data));
+    hdr->cap = n;
+    hdr->elem_size = elem_size;
+    hdr->type = type;
+    hdr->own_ptrs = type == DF_T_STR;
+
+    return hdr->data;
 }
 
 DF_API df_t *df_new(void)
@@ -2649,6 +2718,35 @@ DF_API bool df_parse_time(const char *s, int64_t *out)
     return s && df__parse_time_span(s, strlen(s), false, out);
 }
 
+typedef struct {
+    int64_t   days;
+    int64_t   rest;
+    long long year;
+    unsigned  month;
+    unsigned  day;
+} df__when;
+
+static df__when df__split(int64_t secs)
+{
+    df__when w;
+    df__civil(secs, &w.days, &w.rest, &w.year, &w.month, &w.day);
+    return w;
+}
+
+DF_API int df_year(int64_t secs)   { return (int)df__split(secs).year; }
+DF_API int df_month(int64_t secs)  { return (int)df__split(secs).month; }
+DF_API int df_day(int64_t secs)    { return (int)df__split(secs).day; }
+DF_API int df_hour(int64_t secs)   { return (int)(df__split(secs).rest / 3600); }
+DF_API int df_minute(int64_t secs) { return (int)(df__split(secs).rest / 60 % 60); }
+DF_API int df_second(int64_t secs) { return (int)(df__split(secs).rest % 60); }
+
+/* 1970-01-01 was a Thursday, which is day 3. */
+DF_API int df_weekday(int64_t secs)
+{
+    int64_t d = (df__split(secs).days + 3) % 7;
+    return (int)(d < 0 ? d + 7 : d);
+}
+
 static bool df__mark_time(void *col, uint8_t kind)
 {
     if (!col || df__hdr(col)->type != df__type((int64_t)0)) {
@@ -3209,6 +3307,7 @@ DF_API df_t *df_read_csv(const char *path)
 /* ==================== df_agg.c ==================== */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool df__col_is_num(const void *col)
@@ -3451,6 +3550,59 @@ static bool df__describe_text(char ***out, const void *col, double v)
     }
 
     return df_push(*out, buf);
+}
+
+static int df__cmp_f64(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* v is sorted and n is at least 1. */
+static double df__quantile_sorted(const double *v, size_t n, double q)
+{
+    double pos = q * (double)(n - 1);
+    size_t lo = (size_t)pos;
+    double frac = pos - (double)lo;
+
+    return frac > 0 && lo + 1 < n ? v[lo] + frac * (v[lo + 1] - v[lo]) : v[lo];
+}
+
+DF_API double df_col_quantile(const void *col, double q)
+{
+    if (!df__col_is_num(col) || !(q >= 0.0 && q <= 1.0)) {
+        df__set_error("a quantile needs a numeric column and q from 0 to 1");
+        return (double)NAN;
+    }
+
+    size_t len = df_len(col), n = 0;
+    if (len == 0)
+        return (double)NAN;
+
+    double *v = (double *)DF_MALLOC(len * sizeof(double));
+    if (!v) {
+        df__set_error("out of memory");
+        return (double)NAN;
+    }
+
+    for (size_t r = 0; r < len; r++) {
+        if (df_is_null(col, r))
+            continue;
+        double x = df__col_val_f64(col, r);
+        if (x == x)
+            v[n++] = x;
+    }
+
+    qsort(v, n, sizeof(double), df__cmp_f64);
+    double result = n ? df__quantile_sorted(v, n, q) : (double)NAN;
+    DF_FREE(v);
+
+    return result;
+}
+
+DF_API double df_col_median(const void *col)
+{
+    return df_col_quantile(col, 0.5);
 }
 
 DF_API void df_describe(const df_t *df)
@@ -3762,6 +3914,53 @@ static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
     return true;
 }
 
+/* Collect the values of each group side by side, sort each group, and keep
+ * the median in acc.sum. */
+static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
+                           const size_t *row_gid, size_t nrows)
+{
+    double *v = (double *)DF_MALLOC(nrows * sizeof(double));
+    size_t *end = (size_t *)DF_CALLOC(ngroups, sizeof(size_t));
+    if (!v || !end) {
+        df__set_error("out of memory");
+        DF_FREE(v);
+        DF_FREE(end);
+        return false;
+    }
+
+    for (size_t r = 0; r < nrows; r++) {
+        if (!df_is_null(src, r) && df__col_val_f64(src, r) == df__col_val_f64(src, r))
+            accs[row_gid[r]].count++;
+    }
+
+    size_t at = 0;
+    for (size_t g = 0; g < ngroups; g++) {
+        end[g] = at;             /* the start of the group, and then its end */
+        at += accs[g].count;
+    }
+
+    for (size_t r = 0; r < nrows; r++) {
+        if (df_is_null(src, r))
+            continue;
+        double x = df__col_val_f64(src, r);
+        if (x == x)
+            v[end[row_gid[r]]++] = x;
+    }
+
+    for (size_t g = 0; g < ngroups; g++) {
+        size_t n = accs[g].count;
+        if (n == 0)
+            continue;
+        double *start = v + end[g] - n;
+        qsort(start, n, sizeof(double), df__cmp_f64);
+        accs[g].sum = df__quantile_sorted(start, n, 0.5);
+    }
+
+    DF_FREE(v);
+    DF_FREE(end);
+    return true;
+}
+
 static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups,
                                const void *src)
 {
@@ -3798,7 +3997,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
         else if (is_i64)
             ((int64_t *)col)[at] = accs[g].exact;
         else
-            ((double *)col)[at] = agg->op == DF_AGG_SUM  ? accs[g].sum
+            ((double *)col)[at] = agg->op == DF_AGG_SUM || agg->op == DF_AGG_MEDIAN ? accs[g].sum
                                 : agg->op == DF_AGG_MEAN ? accs[g].sum / (double)accs[g].count
                                 : agg->op == DF_AGG_MIN  ? accs[g].min_v
                                                          : accs[g].max_v;
@@ -3846,9 +4045,9 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
             return false;
         }
         bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF_AGG_SUM_INT
-                 || aggs[a].op == DF_AGG_MEAN;
+                 || aggs[a].op == DF_AGG_MEAN || aggs[a].op == DF_AGG_MEDIAN;
         if (adds && df__hdr(df->cols[ci])->time_kind) {
-            df__set_error("group by: cannot take a sum or mean of date column '%s'", aggs[a].col);
+            df__set_error("group by: cannot take a sum, mean or median of date column '%s'", aggs[a].col);
             return false;
         }
         if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
@@ -3910,7 +4109,9 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
             if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
             if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
         }
-        if (ngroups > 0 && !df__acc_column(cur, &agg, src, row_gid, nrows))
+        if (ngroups > 0 && !(agg.op == DF_AGG_MEDIAN
+                             ? df__acc_median(cur, ngroups, src, row_gid, nrows)
+                             : df__acc_column(cur, &agg, src, row_gid, nrows)))
             goto done;
 
         out[nkeys + a] = df__agg_build_col(&agg, cur, ngroups, src);

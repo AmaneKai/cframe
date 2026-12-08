@@ -1353,6 +1353,91 @@ static void test_empty_name_and_missing_table(void)
     assert(!df_sort(NULL, "a", DF_ASC) && strstr(df_error(), "no dataframe"));
 }
 
+static void test_derive(void)
+{
+    df_t *df = csv_of("fare,tip,name\n10,2,a\n0,1,b\n,3,c\n");
+    int64_t *fare = df_col(df, "fare", int64_t), *tip = df_col(df, "tip", int64_t);
+    char **name = df_col(df, "name", char *);
+
+    df_derive(df, "total", int64_t, i, fare[i] + tip[i]);
+    df_derive_where(df, "pct", double, i, !df_is_null(fare, i) && fare[i] > 0,
+                    100.0 * (double)tip[i] / (double)fare[i]);
+    df_derive(df, "copy", char *, i, name[i]);
+    assert(df_ok(df) && df->ncols == 6);
+    assert(df_col(df, "total", int64_t)[0] == 12);
+    double *pct = df_col(df, "pct", double);
+    assert(pct[0] == 20.0 && df_is_null(pct, 1) && df_is_null(pct, 2));
+    assert(strcmp(df_col(df, "copy", char *)[2], "c") == 0);
+    assert(df_cap(pct) == 3);                      /* no spare memory */
+
+    df_derive(df, "total", int64_t, i, 1);          /* the name is taken */
+    assert(!df_ok(df) && df->ncols == 6 && strstr(df_error(), "total"));
+    df_free(df);
+
+    df = csv_of("a\n");
+    df_derive(df, "b", double, i, (double)i);
+    assert(df_ok(df) && df_col(df, "b", double) && df_nrows(df) == 0);
+    df_free(df);
+
+    long blocks = live_blocks;
+    for (long k = 0; k < 20; k++) {
+        df = df_from(df_series("n", char *, "x", "y"));
+        char **n = df_col(df, "n", char *);
+        long base = live_blocks;
+        fail_after = k;
+        df_derive_where(df, "m", char *, i, i == 0, n[i]);
+        fail_after = -1;
+        if (!df_ok(df))
+            assert(live_blocks == base && df->ncols == 1);
+        df_free(df);
+        assert(live_blocks == blocks);
+    }
+}
+
+static void test_date_parts(void)
+{
+    int64_t t = 0;
+    assert(df_parse_time("2026-09-01 13:45:07", &t));      /* a Tuesday */
+    assert(df_year(t) == 2026 && df_month(t) == 9 && df_day(t) == 1);
+    assert(df_hour(t) == 13 && df_minute(t) == 45 && df_second(t) == 7);
+    assert(df_weekday(t) == 1);                            /* Monday is 0 */
+    assert(df_parse_time("1969-12-31 23:59:59", &t));
+    assert(df_year(t) == 1969 && df_month(t) == 12 && df_day(t) == 31);
+    assert(df_hour(t) == 23 && df_second(t) == 59 && df_weekday(t) == 2);
+}
+
+static void test_median(void)
+{
+    double zero = 0.0;
+    double *x = df_series("x", double, 5, 1, DF_NULL, 3, zero / zero, 2);
+    assert(df_col_median(x) == 2.5);
+    assert(df_col_quantile(x, 0.0) == 1 && df_col_quantile(x, 1.0) == 5);
+    assert(df_col_quantile(x, 0.25) == 1.75);
+    assert(df_col_quantile(x, 1.5) != df_col_quantile(x, 1.5));
+    assert(x[0] == 5 && x[1] == 1);                        /* not reordered */
+    df_col_free(x);
+
+    df_t *df = csv_of("k,v\na,9\nb,4\na,1\nb,\nc,\na,2\n");
+    df_t *g = df_summarize(df, DF_COLS("k"), df_median("v", "med"), df_count("n"));
+    double *med = df_col(g, "med", double);
+    assert(med && med[0] == 2 && med[1] == 4 && df_is_null(med, 2));
+    df_free(g);
+
+    long blocks = live_blocks;
+    for (long k = 0; k < 20; k++) {
+        fail_after = k;
+        df_free(df_summarize(df, DF_COLS("k"), df_median("v", "med")));
+        df_col_median(df_col(df, "v", int64_t));
+        fail_after = -1;
+        assert(live_blocks == blocks);
+    }
+    df_free(df);
+
+    df = dated("d\n2026-01-01\n");
+    assert(!df_summarize(df, DF_COLS("d"), df_median("d", "m")));
+    df_free(df);
+}
+
 int main(void)
 {
     test_basic();
@@ -1404,6 +1489,9 @@ int main(void)
     test_csv_option_checks();
     test_equal_strings_share_memory();
     test_empty_name_and_missing_table();
+    test_derive();
+    test_date_parts();
+    test_median();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");
