@@ -230,6 +230,22 @@ DF_API bool df_col_sum_int(const void *col, int64_t *out) { return df__col_int_s
 DF_API bool df_col_min_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MIN_INT, out); }
 DF_API bool df_col_max_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MAX_INT, out); }
 
+/* One min or max cell of df_describe, when the table has date columns. */
+static bool df__describe_text(char ***out, const void *col, double v)
+{
+    char buf[400];
+    if (df__hdr(col)->time_kind)
+        df__format_time(buf, sizeof(buf), (int64_t)v, df__hdr(col)->time_kind);
+    else {
+        /* The same rule as df_print uses for floats. */
+        double mag = v < 0 ? -v : v;
+        const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
+        snprintf(buf, sizeof(buf), fmt, v);
+    }
+
+    return df_push(*out, buf);
+}
+
 DF_API void df_describe(const df_t *df)
 {
     if (!df || df->ncols == 0) {
@@ -240,55 +256,61 @@ DF_API void df_describe(const df_t *df)
     const char **names = NULL;
     int64_t *count = NULL, *nulls = NULL;
     double  *mean = NULL, *std = NULL, *lo = NULL, *hi = NULL;
-    bool ok = true;
+    char   **lo_text = NULL, **hi_text = NULL;
+    bool ok = true, dates = false;
+
+    for (size_t c = 0; c < df->ncols; c++)
+        dates = dates || df__hdr(df->cols[c])->time_kind;
 
     for (size_t c = 0; ok && c < df->ncols; c++) {
         const void *col = df->cols[c];
         size_t nc = df_null_count(col);
         size_t vc = df_len(col) - nc;
         const char *cname = df_col_name(col);
+        bool has = df__col_is_num(col) && vc > 0;
+        bool is_date = df__hdr(col)->time_kind != 0;
 
         ok = df_push(names, cname ? cname : "")
           && df_push(count, (int64_t)vc)
           && df_push(nulls, (int64_t)nc);
 
-        if (ok && df__col_is_num(col) && !df__hdr(col)->time_kind && vc > 0) {
+        /* A date has a first and a last value, but no mean or std. */
+        if (ok && has && !is_date) {
             double sd = df_col_std(col);
             ok = df_push(mean, df_col_mean(col))
-              && (sd == sd ? df_push(std, sd) : df_push_null(std))
-              && df_push(lo,   df_col_min(col))
-              && df_push(hi,   df_col_max(col));
+              && (sd == sd ? df_push(std, sd) : df_push_null(std));
         } else if (ok) {
-            ok = df_push_null(mean) && df_push_null(std)
-              && df_push_null(lo)   && df_push_null(hi);
+            ok = df_push_null(mean) && df_push_null(std);
+        }
+
+        if (ok && dates) {
+            ok = has ? df__describe_text(&lo_text, col, df_col_min(col))
+                    && df__describe_text(&hi_text, col, df_col_max(col))
+                     : df_push_null(lo_text) && df_push_null(hi_text);
+        } else if (ok) {
+            ok = has ? df_push(lo, df_col_min(col)) && df_push(hi, df_col_max(col))
+                     : df_push_null(lo) && df_push_null(hi);
         }
     }
 
     df_t *summary = ok ? df_new() : NULL;
     if (summary && df_add(summary, "column", names) && df_add(summary, "count", count)
                 && df_add(summary, "nulls",  nulls) && df_add(summary, "mean",  mean)
-                && df_add(summary, "std",    std)   && df_add(summary, "min",   lo)
-                && df_add(summary, "max",    hi)) {
+                && df_add(summary, "std",    std)
+                && (dates ? df_add(summary, "min", lo_text) && df_add(summary, "max", hi_text)
+                          : df_add(summary, "min", lo) && df_add(summary, "max", hi))) {
         df_print(summary, 0);
         df_free(summary);
         return;
     }
 
+    /* Free the columns that the summary does not own. */
+    void *cols[] = { names, count, nulls, mean, std, lo, hi, lo_text, hi_text };
+    for (size_t i = 0; i < sizeof(cols) / sizeof(*cols); i++) {
+        if (cols[i] && !df__hdr(cols[i])->in_frame)
+            df__col_free(cols[i]);
+    }
     df_free(summary);
-    if (names && !df__hdr(names)->in_frame) 
-        df_col_free(names);
-    if (count && !df__hdr(count)->in_frame) 
-        df_col_free(count);
-    if (nulls && !df__hdr(nulls)->in_frame) 
-        df_col_free(nulls);
-    if (mean  && !df__hdr(mean)->in_frame)  
-        df_col_free(mean);
-    if (std   && !df__hdr(std)->in_frame)   
-        df_col_free(std);
-    if (lo    && !df__hdr(lo)->in_frame)    
-        df_col_free(lo);
-    if (hi    && !df__hdr(hi)->in_frame)    
-        df_col_free(hi);
 }
 
 
@@ -616,6 +638,12 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
             df__set_error("group by: column '%s' is not numeric", aggs[a].col);
             return false;
         }
+        bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF_AGG_SUM_INT
+                 || aggs[a].op == DF_AGG_MEAN;
+        if (adds && df__hdr(df->cols[ci])->time_kind) {
+            df__set_error("group by: cannot take a sum or mean of date column '%s'", aggs[a].col);
+            return false;
+        }
         if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
             df__set_error("group by: column '%s' is not an integer column", aggs[a].col);
             return false;
@@ -668,10 +696,17 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
     for (size_t a = 0; a < naggs; a++) {
         const void *src = aggs[a].col ? df->cols[df__agg_find_col(df, aggs[a].col)] : NULL;
         df__acc *cur = accs ? &accs[a * ngroups] : NULL;
-        if (ngroups > 0 && !df__acc_column(cur, &aggs[a], src, row_gid, nrows))
+
+        /* The min or max of a date column is a date, so keep it as int64. */
+        df_agg agg = aggs[a];
+        if (src && df__hdr(src)->time_kind) {
+            if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
+            if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
+        }
+        if (ngroups > 0 && !df__acc_column(cur, &agg, src, row_gid, nrows))
             goto done;
 
-        out[nkeys + a] = df__agg_build_col(&aggs[a], cur, ngroups, src);
+        out[nkeys + a] = df__agg_build_col(&agg, cur, ngroups, src);
         if (!out[nkeys + a]) 
             goto done;
     }
@@ -810,6 +845,11 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
 
         const df_col_hdr *lh = df__hdr(left->cols[li]);
         const df_col_hdr *rh = df__hdr(right->cols[ri]);
+        if (!lh->time_kind != !rh->time_kind) {
+            df__set_error("df_join: key '%s' is a date on one side only", keys[i]);
+            goto done;
+        }
+
         bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
         if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
             df__set_error("df_join: key '%s' has a different type on each side", keys[i]);

@@ -532,6 +532,10 @@ Every field is optional.
 | `na_values` | The words that mean null. They replace the default words and are case-sensitive. An empty field is always null. |
 | `skip_space` | Ignore spaces before each field, as in `1, "x,y"`. |
 | `infer_quoted` | Find number types in quoted fields too, for files that quote every value. |
+| `drop_fraction` | Accept `12:00:00.123` in a date column and drop the fraction. |
+
+`delim` cannot be a quote or a line break.
+`usecols` fails if the header has a name more than once.
 
 Types: `DF_CSV_INT` (`int64_t`), `DF_CSV_FLOAT` (`double`), `DF_CSV_STRING` (`char *`),
 `DF_CSV_BOOL` (`bool`; true, false, 1 or 0), `DF_CSV_DATE` and `DF_CSV_DATETIME`.
@@ -542,6 +546,14 @@ A date or datetime column is an `int64_t` column of seconds since 1970-01-01, wi
 `df_print` and `df_write_csv` show it as a date. CFrames never guesses this type:
 ask for it in `types`, also when you read a file that you wrote.
 The accepted forms are `YYYY-MM-DD`, then optionally `HH:MM` or `HH:MM:SS` after a space or `T`.
+A time can end in `Z`, `+09:00` or `+0900`. CFrames converts it to UTC and does not keep the zone.
+A fraction of a second is refused, unless a CSV read sets `drop_fraction`.
+
+In `df_groupby` and `df_summarize`, `df_min` and `df_max` of a date column give a date.
+A sum or mean of a date column fails. A date key does not join to a plain integer.
+`df_col_min`, `df_col_max` and `df_col_mean` return seconds.
+
+To show a computed `int64_t` column as a date, call `df_mark_date(col)` or `df_mark_datetime(col)`.
 
 ```c
 int64_t start;

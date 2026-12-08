@@ -1191,6 +1191,101 @@ static void test_print_newlines(void)
     df_free(df);
 }
 
+static df_t *dated(const char *s)
+{
+    return csv_opts_of(s, (df_csv_opts){ .types = DF_TYPES({"d", DF_CSV_DATE}) });
+}
+
+static void test_dates_stay_dates(void)
+{
+    df_t *df = dated("k,d,n\na,2026-03-01,1\na,2026-01-05,2\nb,,3\n");
+    df_t *g = df_summarize(df, DF_COLS("k"), df_min("d", "first"), df_max("d", "last"));
+    assert(g && df_col(g, "first", int64_t) && df_is_null(df_col(g, "last", int64_t), 1));
+    char *out = print_to_string(g);
+    assert(strstr(out, "2026-01-05") && strstr(out, "2026-03-01"));
+    df_free(g);
+
+    assert(!df_summarize(df, DF_COLS("k"), df_sum("d", "s")) && strstr(df_error(), "date"));
+    assert(!df_summarize(df, DF_COLS("k"), df_mean("d", "s")));
+    assert(!df_summarize(df, DF_COLS("k"), df_sum_int("d", "s")));
+
+    /* df_describe shows the first and last date, also when memory runs out. */
+    FILE *old = stdout, *tmp = tmpfile();
+    stdout = tmp;
+    df_describe(df);
+    long blocks = live_blocks;
+    for (long k = 0; k < 40; k++) {
+        fail_after = k;
+        df_describe(df);
+        fail_after = -1;
+        assert(live_blocks == blocks);
+    }
+    stdout = old;
+    char text[4096] = {0};
+    rewind(tmp);
+    assert(fread(text, 1, sizeof(text) - 1, tmp) > 0);
+    fclose(tmp);
+    assert(strstr(text, "2026-01-05") && strstr(text, "2026-03-01"));
+
+    /* Small numbers beside a date column keep their digits. */
+    df_t *tiny = dated("d,p\n2026-01-01,0.0004\n");
+    tmp = tmpfile();
+    stdout = tmp;
+    df_describe(tiny);
+    stdout = old;
+    memset(text, 0, sizeof(text));
+    rewind(tmp);
+    assert(fread(text, 1, sizeof(text) - 1, tmp) > 0);
+    fclose(tmp);
+    assert(strstr(text, "0.0004"));
+    df_free(tiny);
+
+    /* A computed column can be marked as a date. */
+    int64_t *d = df_col(df, "d", int64_t), *due = NULL;
+    for (size_t i = 0; i < df_len(d); i++) df_push(due, 86400);
+    assert(df_mark_date(due) && df_add(df, "due", due));
+    assert(strstr(print_to_string(df), "1970-01-02"));
+    assert(df_mark_datetime(due) && strstr(print_to_string(df), "1970-01-02 00:00:00"));
+    int *small = df_series("s", int, 1);
+    assert(!df_mark_date(small));
+    df_col_free(small);
+
+    /* A date does not join to a plain integer. */
+    df_t *n = df_from(df_series("d", int64_t, 86400));
+    assert(!df_join(df, n, "d", DF_JOIN_INNER) && strstr(df_error(), "date"));
+    df_free(n); df_free(df);
+}
+
+static void test_time_zones_and_fractions(void)
+{
+    int64_t utc = 0, v = 0;
+    assert(df_parse_time("2026-01-05 01:00:00", &utc));
+    assert(df_parse_time("2026-01-05T01:00:00Z", &v) && v == utc);
+    assert(df_parse_time("2026-01-05T10:00:00+09:00", &v) && v == utc);
+    assert(df_parse_time("2026-01-04 20:00-0500", &v) && v == utc);
+    assert(!df_parse_time("2026-01-05Z", &v));
+    assert(!df_parse_time("2026-01-05 01:00:00+25:00", &v));
+    assert(!df_parse_time("2026-01-05 01:00:00.123", &v));
+    assert(!df_parse_time("2026-01-05 01:00:00.", &v));
+
+    df_csv_opts o = { .types = DF_TYPES({"t", DF_CSV_DATETIME}) };
+    assert(!csv_opts_of("t\n2026-01-05 01:00:00.123\n", o));
+    o.drop_fraction = true;
+    df_t *df = csv_opts_of("t\n2026-01-05 01:00:00.999Z\n", o);
+    assert(df && df_col(df, "t", int64_t)[0] == utc);
+    df_free(df);
+}
+
+static void test_csv_option_checks(void)
+{
+    const char bad[] = { '"', '\n', '\r' };
+    for (int i = 0; i < 3; i++)
+        assert(!csv_opts_of("a\n1\n", (df_csv_opts){ .delim = bad[i] }) && strstr(df_error(), "delim"));
+
+    assert(!csv_opts_of("id,v,v\n1,2,3\n", (df_csv_opts){ .usecols = DF_COLS("v") })
+           && strstr(df_error(), "'v'"));
+}
+
 int main(void)
 {
     test_basic();
@@ -1237,6 +1332,9 @@ int main(void)
     test_exact_integers();
     test_string_tools();
     test_print_newlines();
+    test_dates_stay_dates();
+    test_time_zones_and_fractions();
+    test_csv_option_checks();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

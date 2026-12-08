@@ -129,6 +129,7 @@ typedef struct {
     const char *const     *na_values;    /* DF_COLS(...): replaces the default words */
     bool                   skip_space;   /* ignore spaces before a field */
     bool                   infer_quoted; /* find number types in quoted fields too */
+    bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
 } df_csv_opts;
 
 #define DF_COLS(...)  ((const char *const[]){ __VA_ARGS__, NULL })
@@ -139,6 +140,10 @@ DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts
 
 /* "YYYY-MM-DD[ HH:MM[:SS]]" to seconds since 1970, as date columns store it. */
 DF_API bool   df_parse_time(const char *s, int64_t *out);
+
+/* Show an int64 column of seconds as a date, or as a date and time. */
+DF_API bool   df_mark_date(void *col);
+DF_API bool   df_mark_datetime(void *col);
 
 /* Exact results for integer columns. False if there is no value or on overflow. */
 DF_API bool   df_col_sum_int(const void *col, int64_t *out);
