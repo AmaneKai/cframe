@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-int main() 
+int main(void)
 {
     const char *file_path = "titanic.csv";
     df_t *df = df_read_csv(file_path);

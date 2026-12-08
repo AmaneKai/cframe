@@ -1438,8 +1438,137 @@ static void test_median(void)
     df_free(df);
 }
 
+/* The values that tests/data/make_parquet.py writes. Every fifth row is null. */
+static void check_parquet_types(const df_t *df, size_t first_row)
+{
+    assert(df && df->ncols == 12);
+    bool     *b   = df_col(df, "b",   bool);
+    int8_t   *i8  = df_col(df, "i8",  int8_t);
+    uint16_t *u16 = df_col(df, "u16", uint16_t);
+    int32_t  *i32 = df_col(df, "i32", int32_t);
+    int64_t  *i64 = df_col(df, "i64", int64_t);
+    uint64_t *u64 = df_col(df, "u64", uint64_t);
+    float    *f32 = df_col(df, "f32", float);
+    double   *f64 = df_col(df, "f64", double), *dec = df_col(df, "dec", double);
+    char    **s   = df_col(df, "s",   char *);
+    int64_t  *d   = df_col(df, "d",   int64_t), *ts = df_col(df, "ts", int64_t);
+    assert(b && i8 && u16 && i32 && i64 && u64 && f32 && f64 && dec && s && d && ts);
+
+    int64_t day0 = 0, ts0 = 0;
+    assert(df_parse_time("2026-01-01", &day0) && df_parse_time("2026-09-01 12:00:00", &ts0));
+    const char *cities[] = { "Tokyo", "Osaka", "東京", "" };
+
+    for (size_t r = 0; r < df_nrows(df); r++) {
+        size_t i = r + first_row;
+        if (i % 5 == 4) {
+            assert(df_is_null(b, r) && df_is_null(s, r) && df_is_null(ts, r) && df_is_null(dec, r));
+            continue;
+        }
+        assert(b[r] == (i % 3 == 0) && i8[r] == (int)i - 25 && u16[r] == 65535 - i);
+        assert(i32[r] == (int32_t)i * 1000 - 7 && i64[r] == ((int64_t)i - 25) * 1000000000000000LL);
+        assert(u64[r] == UINT64_MAX - i && f32[r] == (float)i / 4 && f64[r] == (double)i / 10);
+        assert(strcmp(s[r], cities[i % 4]) == 0);
+        assert(d[r] == day0 + (int64_t)i * 86400 && ts[r] == ts0 + (int64_t)i * 3600);
+        assert(dec[r] == (double)((int)i * 125 - 1000) / 100);
+    }
+}
+
+static void test_parquet(void)
+{
+    df_t *df = df_read_parquet("tests/data/types_snappy.parquet");
+    assert(df_nrows(df) == 50);
+    check_parquet_types(df, 0);
+    char **s = df_col(df, "s", char *);
+    assert(s[0] == s[4 * 3] && s[0] != s[1]);     /* dictionary strings share memory */
+    char *out = print_to_string(df);
+    assert(strstr(out, "2026-01-01") && strstr(out, "2026-09-01 12:00:00"));
+    df_free(df);
+
+    df = df_read("tests/data/types_v2.parquet");   /* the format comes from the file */
+    assert(df_nrows(df) == 50);
+    check_parquet_types(df, 0);
+    df_free(df);
+
+    df = df_read_parquet_opts("tests/data/types_v2.parquet",
+                              (df_parquet_opts){ .usecols = DF_COLS("s", "i32"), .max_rows = 20 });
+    assert(df && df->ncols == 2 && df_nrows(df) == 20 && df_col(df, "i32", int32_t)[18] == 17993
+           && df_is_null(df_col(df, "i32", int32_t), 19));
+    df_free(df);
+
+    df = df_read_parquet("tests/data/delta.parquet");
+    assert(df && df_col(df, "i64", int64_t)[48] == 23000000000000000LL
+           && df_is_null(df_col(df, "i32", int32_t), 49));
+    df_free(df);
+
+    df = df_read_parquet("tests/data/int96.parquet");
+    int64_t ts0 = 0;
+    assert(df_parse_time("2026-09-01 13:00:00", &ts0) && df_col(df, "ts", int64_t)[1] == ts0);
+    df_free(df);
+
+    assert(!df_read_parquet("tests/data/zstd.parquet") && strstr(df_error(), "ZSTD"));
+    assert(!df_read_parquet("tests/data/nested.parquet") && strstr(df_error(), "nested"));
+    df = df_read_parquet_opts("tests/data/nested.parquet", (df_parquet_opts){ .usecols = DF_COLS("x") });
+    assert(df && df_nrows(df) == 2);
+    df_free(df);
+    assert(!df_read_parquet_opts("tests/data/types_v2.parquet",
+                                 (df_parquet_opts){ .usecols = DF_COLS("zz") }) && strstr(df_error(), "zz"));
+    assert(!df_read_parquet("tests/test_main.c") && strstr(df_error(), "not a Parquet"));
+
+    /* Damaged files fail or load, but never crash. Failed allocations leak nothing. */
+    FILE *f = fopen("tests/data/types_snappy.parquet", "rb");
+    assert(f);
+    static unsigned char buf[16384], bad[16384];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    srand(1);
+    for (int k = 0; k < 3000; k++) {
+        memcpy(bad, buf, n);
+        size_t len = n;
+        if (k % 4 == 3) len = (size_t)rand() % n;
+        else bad[(size_t)rand() % n] ^= (unsigned char)(1 + rand() % 255);
+        df_free(df_read_parquet_mem(bad, len, (df_parquet_opts){0}));
+    }
+    long blocks = live_blocks;
+    for (long k = 0; k < 300; k++) {
+        fail_after = k;
+        df_free(df_read_parquet_mem(buf, n, (df_parquet_opts){0}));
+        fail_after = -1;
+        assert(live_blocks == blocks);
+    }
+}
+
+static void test_csv_one_pass(void)
+{
+    /* An integer column that meets a decimal becomes double, even after -0. */
+    df_t *df = csv_of("a,b,c\n1,-0,x\n2.5,1,1\n,2.5,\n");
+    double *a = df_col(df, "a", double), *b = df_col(df, "b", double);
+    assert(a && a[0] == 1.0 && a[1] == 2.5 && df_is_null(a, 2));
+    assert(b && b[0] == 0.0 && 1 / b[0] < 0 && b[2] == 2.5);
+    assert(strcmp(df_col(df, "c", char *)[1], "1") == 0);      /* numbers after text stay text */
+    df_free(df);
+
+    /* Numbers first, text later: the column is read again as text. */
+    df = csv_of("v\n1\n2\nabc\n007\n");
+    char **v = df_col(df, "v", char *);
+    assert(v && strcmp(v[0], "1") == 0 && strcmp(v[3], "007") == 0);
+    df_free(df);
+
+    /* The fast number parser gives the same double as strtod. */
+    df = csv_of("x\n0.1\n1e-5\n-123.456\n9007199254740993\n0.30000000000000004\n");
+    double *x = df_col(df, "x", double);
+    const char *texts[] = { "0.1", "1e-5", "-123.456", "9007199254740993", "0.30000000000000004" };
+    for (int i = 0; i < 5; i++)
+        assert(x[i] == strtod(texts[i], NULL));
+    df_free(df);
+}
+
 int main(void)
 {
+    char version[16];
+    snprintf(version, sizeof(version), "%d.%d.%d",
+             DF_VERSION_MAJOR, DF_VERSION_MINOR, DF_VERSION_PATCH);
+    assert(strcmp(version, DF_VERSION) == 0);
+
     test_basic();
     test_set_null();
     test_df_null_text();
@@ -1492,6 +1621,8 @@ int main(void)
     test_derive();
     test_date_parts();
     test_median();
+    test_parquet();
+    test_csv_one_pass();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

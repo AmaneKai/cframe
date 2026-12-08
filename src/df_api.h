@@ -6,6 +6,11 @@
 #include <stdbool.h>
 #include <stdalign.h>
 
+#define DF_VERSION_MAJOR 0
+#define DF_VERSION_MINOR 0
+#define DF_VERSION_PATCH 1
+#define DF_VERSION       "0.0.1"
+
 #ifndef DF_ASSERT
 #  include <assert.h>
 #  define DF_ASSERT(x) assert(x)
@@ -13,7 +18,7 @@
 
 #ifndef DF_API
 #  ifdef DF_STATIC
-#    define DF_API static
+#    define DF_API static inline   /* no warning for the functions you do not call */
 #  else
 #    define DF_API extern
 #  endif
@@ -137,6 +142,19 @@ typedef struct {
 
 DF_API df_t  *df_read_csv_opts(const char *path, df_csv_opts opts);
 DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts);
+
+/* Parquet: flat columns, uncompressed or Snappy. Every field is optional. */
+typedef struct {
+    const char *const *usecols;   /* DF_COLS(...) */
+    size_t             max_rows;  /* 0 reads all rows */
+} df_parquet_opts;
+
+DF_API df_t  *df_read_parquet(const char *path);
+DF_API df_t  *df_read_parquet_opts(const char *path, df_parquet_opts opts);
+DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts);
+
+/* Read a CSV or Parquet file. The first bytes of the file decide. */
+DF_API df_t  *df_read(const char *path);
 
 /* "YYYY-MM-DD[ HH:MM[:SS]]" to seconds since 1970, as date columns store it. */
 DF_API bool   df_parse_time(const char *s, int64_t *out);

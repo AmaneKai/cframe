@@ -7,10 +7,12 @@ We made CFrames for professors who think data cleaning in C is a good idea.
 CFrames is a single-header library.
 You copy one file, `df.h`, into your project.
 The library needs only C11 and the standard library.
+It reads CSV and Parquet files, and writes CSV files.
 
 ## Contents
 
 - [Quick start](#quick-start)
+- [Analyse a CSV file](#analyse-a-csv-file)
 - [How to add CFrames to a project](#how-to-add-cframes-to-a-project)
 - [Build and test](#build-and-test)
 - [Project layout](#project-layout)
@@ -72,6 +74,61 @@ The program prints this output:
 A column is a plain C array.
 You read a value with normal indexing, for example `score[i]`.
 CFrames stores the column length and the null flags in a hidden header before the array.
+
+## Analyse a CSV file
+
+This program loads two columns of the Titanic sample, adds a column and groups the rows.
+Run it from `examples/titanic/`.
+
+```c
+#define DF_IMPLEMENTATION
+#include "df.h"
+#include <stdio.h>
+
+int main(void)
+{
+    df_t *df = df_read_csv_opts("titanic.csv", (df_csv_opts){
+        .usecols = DF_COLS("sex", "age", "fare", "survived"),
+        .types   = DF_TYPES({"age", DF_CSV_FLOAT}),
+    });
+    if (!df) {
+        puts(df_error());
+        return 1;
+    }
+
+    double *age = df_col(df, "age", double);
+    df_derive_where(df, "child", int64_t, i, !df_is_null(age, i), age[i] < 18);
+
+    df_t *by_sex = df_summarize(df, DF_COLS("sex"),
+                                df_count("people"),
+                                df_mean("survived", "survival"),
+                                df_median("fare", "median_fare"),
+                                df_sum_int("child", "children"));
+    if (!df_ok(df) || !by_sex) {
+        puts(df_error());
+        return 1;
+    }
+
+    df_print(by_sex, 0);
+    df_free(by_sex);
+    df_free(df);
+    return 0;
+}
+```
+
+The program prints this output:
+
+```text
++--------+--------+----------+-------------+----------+
+| sex    | people | survival | median_fare | children |
++--------+--------+----------+-------------+----------+
+| male   |      7 |     0.00 |        8.46 |        1 |
+| female |      8 |     1.00 |       21.62 |        2 |
++--------+--------+----------+-------------+----------+
+[2 rows x 5 cols]
+```
+
+The [API reference](api.md) describes each function.
 
 ## How to add CFrames to a project
 
@@ -139,20 +196,23 @@ The test passes when the last line is `All tests passed!`.
 | `src/df_col.c` | Columns, dataframes, series and row filters. |
 | `src/df_print.c` | The table printer. |
 | `src/df_ops.c` | Row and column operations, and sorting. |
+| `src/df_files.c` | File input shared by the readers, and `df_read`. |
 | `src/df_csv.c` | CSV input and output. |
+| `src/df_parquet.c` | The Parquet reader. |
+| `tests/data/` | Parquet files for the tests, and the script that makes them. |
 | `src/df_agg.c` | Statistics, group-by and joins. |
 | `tools/amalgamate.py` | The script that joins the `src/` files into `df.h`. |
 | `tests/test_main.c` | The test program. |
 | `examples/basic.c` | An example program. It shows series, hand-built columns, nulls and filters. |
+| `examples/titanic/` | A program that reads a small CSV file. |
 | `LICENSE` | The MIT license. |
 
 ## Status
 
-CFrames is at an early stage.
-The API can change between commits.
-The library has CSV input and output, column selection, sorting, statistics, group-by and joins.
-It has CSV read options and date columns. It has no categorical type yet.
-[Internals: known issues](internals.md#known-issues) lists the current bugs and limits.
+The version is 0.0.1. CFrames is at an early stage, and the API can change between versions.
+It is made for low memory use and plain C code. It uses one thread.
+[Internals: known issues](internals.md#known-issues) lists the limits,
+and the [changelog](../CHANGELOG.md) lists what each version holds.
 
 ## License
 

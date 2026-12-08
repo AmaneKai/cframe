@@ -19,6 +19,7 @@ To use the library, read the [API reference](api.md).
 - [Row filters](#row-filters)
 - [The printer](#the-printer)
 - [How to add a source file](#how-to-add-a-source-file)
+- [File input](#file-input)
 - [Code conventions](#code-conventions)
 - [Known issues](#known-issues)
 
@@ -292,6 +293,36 @@ For a number cell, it formats the value into a 64-byte buffer.
 - It prints larger floats with `%.6g`. A huge value in `%.2f` needs up to 312 characters, and the buffer cuts it.
 It returns the text `"NULL"` for a null row and for a row past the end of the column.
 
+## File input
+
+`src/df_files.c` holds `df__src`, the input of every reader.
+It is a memory buffer or a file. A file is read in 64 KiB chunks with `df__src_fill`,
+or a range at a time with `df__src_read_at`. `df_read` looks at the first four bytes.
+
+### The CSV reader
+
+1. `df__csv_count_lines` counts the line breaks. The count is an upper bound on the rows,
+   so every column gets its full size at once and never moves.
+2. `df__csv_rows` reads every row once. A column's type follows its values:
+   the first value starts the column, an integer column that meets a decimal becomes `double`
+   in place, and a column that meets text is marked `redo`.
+3. The `redo` columns are read again, alone, as text.
+   An integer `-0` followed by a decimal also forces a second read, so the sign is kept.
+
+`df__csv_next` copies a field in one step, not one byte at a time. With `keep` false it only skips the field.
+`df__fast_f64` parses most decimals without `strtod`: a value with at most 19 digits below 2^53
+and a power of ten up to 22 is exact after one multiply or divide.
+The writer uses a 64 KiB buffer and the same idea in reverse.
+
+### The Parquet reader
+
+`src/df_parquet.c` decodes the footer with a small Thrift compact-protocol reader.
+Each length in the footer is checked against the bytes that are left, so a damaged file
+cannot ask for a huge allocation. The reader then loads one column chunk at a time,
+decompresses each page (`df__snappy`), decodes the null levels and values,
+and stores them in a column that already has room for every row.
+Dictionary strings are made once and shared by every row that uses them.
+
 ## How to add a source file
 
 Use this procedure to add a new part of the library, for example CSV input.
@@ -318,13 +349,37 @@ Python joins two strings with no comma between them into one name.
 
 ## Known issues
 
-These limits are part of the design:
+These are the limits of version 0.0.1.
 
-1. **The text `00000000` always means `DF_NULL`.**
-   A real zero written with eight digits becomes a null. Write `0` instead.
-2. **`df_ok` does not say which operation failed.**
-   It reports only that at least one operation failed. The flag never clears.
-   `df_error` holds the message of the latest failure.
-3. **`df__keep_rows` does not shrink memory by itself.**
-   Shrinking moves the columns, and `df_filter` promises that column pointers stay valid.
-   Call `df_shrink` when you want the memory back.
+### Speed and memory
+
+- CFrames uses one thread. polars reads files several times faster on a computer with many cores.
+- Reading a CSV file costs about 5 times as much time as reading the same data from Parquet.
+- A CSV integer column always uses 8 bytes for each value.
+- Each row of a string column holds an 8-byte pointer. There is no category type with small codes.
+- `df_shrink` and `df__keep_rows` do not shrink memory by themselves: a filter keeps the old capacity.
+  Shrinking moves the columns, and `df_filter` promises that column pointers stay valid.
+
+### Missing features
+
+- Right and outer joins, and joining tables end to end.
+- Pivot, melt, rolling and window functions.
+- Writing Parquet. The CSV writer writes commas only.
+- Zstd, Gzip, LZ4 and Brotli compression in Parquet, and nested Parquet columns.
+- Parquet page checksums are not checked. A damaged value in a page can load without an error.
+- `df_print` does not shorten wide tables or long values.
+
+### Behaviour to know
+
+- The text `00000000` always means `DF_NULL`. A real zero written with eight digits becomes a null.
+- A null reads as `0` or `NULL`. `df_filter` and `df_derive` do not skip nulls for you.
+- The text of a string column is read-only. Change a row with `df_set`.
+- `df_ok` does not say which operation failed, and the flag never clears.
+  `df_error` holds the message of the latest failure.
+- Dates have no time zone. Times with a zone are converted to UTC.
+- String functions change the case of ASCII letters only.
+
+### Platforms
+
+- CI builds and tests with GCC and Clang on Linux, and Clang on macOS. Windows is not tested.
+- The implementation needs a C11 compiler. It does not compile as C++.

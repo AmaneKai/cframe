@@ -17,6 +17,7 @@ Do not call private names. They can change without notice.
 - [Print](#print)
 - [Errors](#errors)
 - [CSV](#csv)
+- [Parquet](#parquet)
 - [Select, sort and reshape](#select-sort-and-reshape)
 - [Statistics, group-by and joins](#statistics-group-by-and-joins)
 - [Memory and ownership](#memory-and-ownership)
@@ -52,6 +53,11 @@ df_push(prices, 4.50);
 ```
 
 ## Types
+
+### Version
+
+`DF_VERSION` is the version as a string, such as `"0.0.1"`.
+`DF_VERSION_MAJOR`, `DF_VERSION_MINOR` and `DF_VERSION_PATCH` are numbers.
 
 ### `df_t`
 
@@ -503,7 +509,10 @@ Allocation failures do not always set a message.
 ### `df_t *df_read_csv_mem(const char *buf, size_t len)`
 
 Reads comma-separated text with a header row. Returns `NULL` on failure.
-`df_read_csv` reads the file twice, one chunk at a time, so it needs a regular file, not a pipe.
+`df_read_csv` reads the file one chunk at a time, so the whole file is never in memory.
+It first counts the lines, then reads the values in one pass.
+A column that holds numbers and then text is read a second time, alone.
+The reader needs a regular file, not a pipe: use `df_read_csv_mem` for other input.
 
 - Each column becomes `int64_t`, `double` or `char *`, from all of its values.
 - An unquoted empty field, `null`, `na`, `n/a` or `nan` is a null.
@@ -582,6 +591,54 @@ A round trip does not keep these:
 - The exact type: every integer reads back as `int64_t`, `bool` as 0 or 1, `float` as `double`.
 - A column with only nulls, which reads back as `char *`.
 - A float NaN, which reads back as a null.
+
+## Parquet
+
+### `df_read(path)`
+
+Reads a CSV or a Parquet file. A Parquet file starts with the bytes `PAR1`. Any other file is read as CSV.
+
+### `df_read_parquet(path)`, `df_read_parquet_opts(path, opts)`, `df_read_parquet_mem(buf, len, opts)`
+
+```c
+df_t *df = df_read_parquet_opts("trips.parquet", (df_parquet_opts){
+    .usecols  = DF_COLS("pickup", "fare"),
+    .max_rows = 1000,
+});
+if (!df) puts(df_error());
+```
+
+| Field | Effect |
+|---|---|
+| `usecols` | Load only these columns. The reader does not touch the others. |
+| `max_rows` | Read at most this many rows. 0 reads all. |
+
+The reader loads one column chunk at a time, so it needs little memory beyond the table.
+
+CFrames reads flat tables with these column types:
+
+| Parquet type | CFrames column |
+|---|---|
+| boolean | `bool` |
+| int8, int16, int32, int64 | `int8_t`, `int16_t`, `int32_t`, `int64_t` |
+| uint8, uint16, uint32, uint64 | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t` |
+| float, double | `float`, `double` |
+| string, enum, JSON, plain bytes | `char *` |
+| date | `int64_t` date column (seconds) |
+| timestamp in ms, us or ns, and INT96 | `int64_t` datetime column. Fractions of a second are dropped. |
+| decimal | `double` |
+
+Warning: a Parquet column keeps its own type. Read an int32 column with `df_col(df, "x", int32_t)`,
+not with `int64_t`. A CSV integer column is always `int64_t`.
+
+The reader supports uncompressed and Snappy files, data pages version 1 and 2, and the
+PLAIN, dictionary, RLE and DELTA_BINARY_PACKED encodings.
+It does not read Zstd, Gzip, LZ4 or Brotli files, nested columns (lists, maps, structs),
+times of day, UUID or float16 columns. It reports the column and the reason.
+polars writes Zstd by default: use `df.write_parquet(path, compression="snappy")`.
+pandas and pyarrow write Snappy by default.
+
+CFrames cannot write Parquet.
 
 ## Select, sort and reshape
 

@@ -28,6 +28,28 @@ static bool df__csv_putc(df__csv_buf *b, char ch)
     return true;
 }
 
+static bool df__csv_append(df__csv_buf *b, const char *s, size_t n)
+{
+    if (b->len + n + 1 > b->cap) {
+        size_t next = b->cap ? b->cap : 64;
+        while (next < b->len + n + 1)
+            next *= 2;
+        char *p = (char *)DF_REALLOC(b->data, next);
+        if (!p) return false;
+        b->data = p;
+        b->cap  = next;
+    }
+    if (n <= 16) {
+        for (size_t i = 0; i < n; i++)
+            b->data[b->len + i] = s[i];
+    } else {
+        memcpy(b->data + b->len, s, n);
+    }
+    b->len += n;
+    b->data[b->len] = '\0';
+    return true;
+}
+
 static bool df__csv_reset(df__csv_buf *b)
 {
     b->len = 0;
@@ -37,50 +59,6 @@ static bool df__csv_reset(df__csv_buf *b)
         b->cap = 64;
     }
     b->data[0] = '\0';
-    return true;
-}
-
-/* The input: a memory buffer, or a file that is read one chunk at a time. */
-#define DF__CSV_CHUNK 65536
-
-typedef struct {
-    FILE       *fp;
-    char       *chunk;
-    const char *mem;
-    size_t      mem_len;
-    const char *p;
-    const char *end;
-} df__src;
-
-static bool df__src_fill(df__src *s)
-{
-    if (s->p < s->end)
-        return true;
-    if (!s->fp)
-        return false;
-
-    size_t got = fread(s->chunk, 1, DF__CSV_CHUNK, s->fp);
-    s->p = s->chunk;
-    s->end = s->chunk + got;
-
-    return got > 0;
-}
-
-static int df__peek(df__src *s)
-{
-    return df__src_fill(s) ? (unsigned char)*s->p : EOF;
-}
-
-static bool df__src_rewind(df__src *s)
-{
-    if (s->fp) {
-        if (fseek(s->fp, 0, SEEK_SET) != 0)
-            return false;
-        s->p = s->end = s->chunk;
-    } else {
-        s->p = s->mem;
-        s->end = s->mem + s->mem_len;
-    }
     return true;
 }
 
@@ -95,18 +73,19 @@ static void df__eat_eol(df__src *s)
     if (df__peek(s) == '\n') s->p++;
 }
 
-/* Read one field. *why is set when the text is wrong; it stays NULL when memory runs out. */
-static bool df__csv_next(df__src *s, df__csv_buf *out, const df_csv_opts *o,
+/* Read one field. *why is set when the text is wrong; it stays NULL when memory runs out.
+ * With keep false the field is only skipped, and out stays empty. */
+static bool df__csv_next(df__src *s, df__csv_buf *out, const df_csv_opts *o, bool keep,
                          bool *quoted, bool *eol, const char **why)
 {
     if (!df__csv_reset(out))
         return false;
 
-    int delim = (unsigned char)o->delim;
+    char delim = o->delim;
     int c = df__peek(s);
     *quoted = false;
 
-    while (o->skip_space && c != delim && (c == ' ' || c == '\t')) {
+    while (o->skip_space && c != (unsigned char)delim && (c == ' ' || c == '\t')) {
         s->p++;
         c = df__peek(s);
     }
@@ -115,44 +94,61 @@ static bool df__csv_next(df__src *s, df__csv_buf *out, const df_csv_opts *o,
         *quoted = true;
         s->p++;
         for (;;) {
-            c = df__peek(s);
-            if (c == EOF) {
+            if (!df__src_fill(s)) {
                 *why = "a quote is never closed";
                 return false;
             }
-            s->p++;
-            if (c == '"') {
-                if (df__peek(s) != '"')
-                    break;
-                s->p++;
-            }
-            if (c == 0) {
+
+            /* Copy the whole run up to the next quote at once. */
+            const char *a = s->p, *e = s->end, *q = a;
+            while (q < e && *q != '"' && *q != '\0')
+                q++;
+            if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
+                return false;
+            s->p = q;
+            if (q == e)
+                continue;
+            if (*q == '\0') {
                 *why = "the input holds a NUL byte";
                 return false;
             }
-            if (!df__csv_putc(out, (char)c))
+
+            s->p++;
+            if (df__peek(s) != '"')
+                break;
+            s->p++;
+            if (keep && !df__csv_putc(out, '"'))
                 return false;
         }
 
-        for (c = df__peek(s); c != delim && (c == ' ' || c == '\t'); c = df__peek(s))
+        for (c = df__peek(s); c != (unsigned char)delim && (c == ' ' || c == '\t'); c = df__peek(s))
             s->p++;
-        if (c != delim && !df__is_eol(c)) {
+        if (c != (unsigned char)delim && !df__is_eol(c)) {
             *why = "text follows a closing quote";
             return false;
         }
     } else {
-        for (; c != delim && !df__is_eol(c); c = df__peek(s)) {
-            if (c == 0) {
-                *why = "the input holds a NUL byte";
-                return false;
+        while (df__src_fill(s)) {
+            const char *a = s->p, *e = s->end, *q = a;
+            while (q < e) {
+                char ch = *q;
+                if (ch == delim || ch == '\n' || ch == '\r' || ch == '\0')
+                    break;
+                q++;
             }
-            if (!df__csv_putc(out, (char)c))
+            if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
                 return false;
-            s->p++;
+            s->p = q;
+            if (q < e)
+                break;
+        }
+        if (df__peek(s) == 0) {
+            *why = "the input holds a NUL byte";
+            return false;
         }
     }
 
-    if (df__peek(s) == delim) {
+    if (df__peek(s) == (unsigned char)delim) {
         s->p++;
         *eol = false;
     } else {
@@ -194,6 +190,9 @@ static bool df__csv_is_null_with(const char *s, size_t len, bool quoted,
     if (n == 0)
         return true;
 
+    if (!na_values && t[0] != 'n' && t[0] != 'N')
+        return false;
+
     if (na_values) {
         for (; *na_values; na_values++) {
             if (strlen(*na_values) == n && memcmp(*na_values, t, n) == 0)
@@ -218,17 +217,92 @@ static bool df__csv_parse_i64(const char *s, size_t len, int64_t *out)
     df__trim_span(s, len, &t, &n);
     if (n == 0) return false;
 
-    size_t off = (t[0] == '+' || t[0] == '-') ? 1 : 0;
-    if (off >= n || !isdigit((unsigned char)t[off]))
+    bool neg = t[0] == '-';
+    size_t i = (t[0] == '+' || t[0] == '-') ? 1 : 0;
+    if (i >= n)
         return false;
 
-    errno = 0;
-    char *ep = NULL;
-    long long v = strtoll(t, &ep, 10);
-    if (errno != 0 || ep != t + n)
+    uint64_t v = 0;
+    for (; i < n; i++) {
+        unsigned d = (unsigned)(unsigned char)t[i] - '0';
+        if (d > 9 || v > (UINT64_MAX - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+
+    uint64_t limit = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    if (v > limit)
         return false;
 
-    if (out) *out = (int64_t)v;
+    if (out) *out = neg ? (int64_t)(0 - v) : (int64_t)v;
+    return true;
+}
+
+static const double df__pow10[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+/* The common case without strtod: at most 19 digits that fit in 2^53, and a
+ * small power of ten. One rounded multiply or divide of two exact values is
+ * the correctly rounded result. False means "use the slow path". */
+static bool df__fast_f64(const char *t, size_t n, double *out)
+{
+    size_t i = 0;
+    bool neg = false;
+    if (t[0] == '+' || t[0] == '-') {
+        neg = t[0] == '-';
+        i = 1;
+    }
+
+    uint64_t m = 0;
+    int sig = 0, frac = 0;
+    bool any = false, dot = false;
+    for (; i < n; i++) {
+        unsigned d = (unsigned)(unsigned char)t[i] - '0';
+        if (d <= 9) {
+            any = true;
+            if (m || d) {
+                if (++sig > 19)
+                    return false;
+                m = m * 10 + d;
+            }
+            frac += dot;
+        } else if (t[i] == '.' && !dot) {
+            dot = true;
+        } else {
+            break;
+        }
+    }
+    if (!any)
+        return false;
+
+    int exp = 0;
+    if (i < n && (t[i] == 'e' || t[i] == 'E')) {
+        bool eneg = false;
+        if (++i < n && (t[i] == '+' || t[i] == '-'))
+            eneg = t[i++] == '-';
+        if (i >= n)
+            return false;
+        for (; i < n; i++) {
+            unsigned d = (unsigned)(unsigned char)t[i] - '0';
+            if (d > 9)
+                return false;
+            if (exp < 100000)
+                exp = exp * 10 + (int)d;
+        }
+        exp = eneg ? -exp : exp;
+    }
+    if (i != n || m > (1ULL << 53))
+        return false;
+
+    int e10 = exp - frac;
+    double v = (double)m;
+    if (e10 > 22 || e10 < -22)
+        return false;
+    v = e10 >= 0 ? v * df__pow10[e10] : v / df__pow10[-e10];
+
+    *out = neg ? -v : v;
     return true;
 }
 
@@ -238,6 +312,12 @@ static bool df__csv_parse_f64(const char *s, size_t len, double *out)
     size_t n;
     df__trim_span(s, len, &t, &n);
     if (n == 0) return false;
+
+    double fast;
+    if (df__fast_f64(t, n, &fast)) {
+        if (out) *out = fast;
+        return true;
+    }
 
     size_t off = (t[0] == '+' || t[0] == '-') ? 1 : 0;
     if (off < n && (df__ci_eq(t + off, n - off, "inf") || df__ci_eq(t + off, n - off, "infinity"))) {
@@ -428,20 +508,73 @@ static bool df__parse_bool_span(const char *s, size_t len, bool *out)
     return true;
 }
 
-static void df__csv_put_str(FILE *fp, const char *s, bool force_quote)
+/* A large output buffer: one fwrite per 64 KiB instead of one call per character. */
+typedef struct {
+    FILE  *fp;
+    size_t n;
+    char   buf[65536];
+} df__out;
+
+static void df__out_flush(df__out *w)
+{
+    if (w->n)
+        fwrite(w->buf, 1, w->n, w->fp);
+    w->n = 0;
+}
+
+static void df__out_mem(df__out *w, const char *s, size_t n)
+{
+    if (w->n + n > sizeof(w->buf)) {
+        df__out_flush(w);
+        if (n > sizeof(w->buf)) {
+            fwrite(s, 1, n, w->fp);
+            return;
+        }
+    }
+    memcpy(w->buf + w->n, s, n);
+    w->n += n;
+}
+
+static void df__out_c(df__out *w, char c)
+{
+    if (w->n == sizeof(w->buf))
+        df__out_flush(w);
+    w->buf[w->n++] = c;
+}
+
+static void df__out_u64(df__out *w, uint64_t v, bool neg)
+{
+    char tmp[24];
+    size_t i = sizeof(tmp);
+    do {
+        tmp[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    if (neg)
+        tmp[--i] = '-';
+    df__out_mem(w, tmp + i, sizeof(tmp) - i);
+}
+
+static void df__out_i64(df__out *w, int64_t v)
+{
+    df__out_u64(w, v < 0 ? 0 - (uint64_t)v : (uint64_t)v, v < 0);
+}
+
+static void df__csv_put_str(df__out *w, const char *s, bool force_quote)
 {
     if (!s) return;
     if (!force_quote && !strpbrk(s, ",\"\r\n")) {
-        fputs(s, fp);
+        df__out_mem(w, s, strlen(s));
         return;
     }
 
-    fputc('"', fp);
-    for (; *s; s++) {
-        if (*s == '"') fputc('"', fp);
-        fputc(*s, fp);
+    df__out_c(w, '"');
+    for (const char *q; (q = strchr(s, '"')); s = q + 1) {
+        df__out_mem(w, s, (size_t)(q - s) + 1);
+        df__out_c(w, '"');
     }
-    fputc('"', fp);
+    df__out_mem(w, s, strlen(s));
+    df__out_c(w, '"');
 }
 
 /* A string needs quotes if the reader would see a null or a number. */
@@ -453,12 +586,45 @@ static bool df__csv_looks_typed(const char *s)
                  || df__csv_parse_f64(s, n, NULL));
 }
 
-/* Write the shortest text that reads back as the same value, and as a float. */
-static void df__csv_put_f64(FILE *fp, double v, bool is_f32)
+/* Write the text that reads back as the same value, and as a float.
+ * Fast path: the fewest decimals d with round(v * 10^d) / 10^d == v, when the
+ * scaled value fits in 2^53. The reader then gets exactly v back. */
+static void df__csv_put_f64(df__out *w, double v, bool is_f32)
 {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    bool neg = bits >> 63;
+    double mag = neg ? -v : v;
+
+    for (int d = 0; mag < 1e15 && d <= 15; d++) {
+        double x = mag * df__pow10[d];
+        if (x >= 9007199254740992.0)
+            break;
+        uint64_t m = (uint64_t)(x + 0.5);
+        double back = (double)m / df__pow10[d];
+        if (is_f32 ? (float)back != (float)mag : back != mag)
+            continue;
+
+        char tmp[48];
+        size_t i = sizeof(tmp);
+        int places = d ? d : 1;          /* "3" is written "3.0" */
+        for (int k = 0; k < places; k++) {
+            tmp[--i] = d ? (char)('0' + m % 10) : '0';
+            if (d) m /= 10;
+        }
+        tmp[--i] = '.';
+        do {
+            tmp[--i] = (char)('0' + m % 10);
+            m /= 10;
+        } while (m);
+        if (neg)
+            tmp[--i] = '-';
+        df__out_mem(w, tmp + i, sizeof(tmp) - i);
+        return;
+    }
+
     char buf[40];
     int digits = is_f32 ? 6 : 15, most = is_f32 ? 9 : 17;
-
     for (;; digits++) {
         snprintf(buf, sizeof(buf), "%.*g", digits, v);
         double back = strtod(buf, NULL);
@@ -466,12 +632,12 @@ static void df__csv_put_f64(FILE *fp, double v, bool is_f32)
             break;
     }
 
-    fputs(buf, fp);
+    df__out_mem(w, buf, strlen(buf));
     if (!strpbrk(buf, ".eEn"))   /* "n" covers inf and nan */
-        fputs(".0", fp);
+        df__out_mem(w, ".0", 2);
 }
 
-static void df__csv_put_cell(FILE *fp, const void *col, size_t r)
+static void df__csv_put_cell(df__out *w, const void *col, size_t r)
 {
     if (df_is_null(col, r))
         return;
@@ -479,20 +645,20 @@ static void df__csv_put_cell(FILE *fp, const void *col, size_t r)
     const df_col_hdr *h = df__hdr(col);
     const char *p = (const char *)col + r * h->elem_size;
 
-    if (h->own_ptrs)
-        df__csv_put_str(fp, *(const char *const *)p,
+    if (h->own_ptrs) {
+        df__csv_put_str(w, *(const char *const *)p,
                         df__csv_looks_typed(*(const char *const *)p));
-    else if (h->time_kind) {
+    } else if (h->time_kind) {
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
-        fputs(buf, fp);
+        df__out_mem(w, buf, strlen(buf));
+    } else if (h->is_flt) {
+        df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
+    } else if (h->is_uns && df__is_int_size(h->elem_size)) {
+        df__out_u64(w, df__load_u64(p, h->elem_size), false);
+    } else if (df__is_int_size(h->elem_size)) {
+        df__out_i64(w, df__load_i64(p, h->elem_size));
     }
-    else if (h->is_flt)
-        df__csv_put_f64(fp, df__load_f64(p, h->elem_size), h->elem_size == 4);
-    else if (h->is_uns && df__is_int_size(h->elem_size))
-        fprintf(fp, "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
-    else if (df__is_int_size(h->elem_size))
-        fprintf(fp, "%lld", (long long)df__load_i64(p, h->elem_size));
 }
 
 DF_API bool df_write_csv(const df_t *df, const char *path)
@@ -502,31 +668,41 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
         return false;
     }
 
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
+    df__out *w = (df__out *)DF_MALLOC(sizeof(df__out));
+    if (!w) {
+        df__set_error("df_write_csv: out of memory");
+        return false;
+    }
+
+    w->n = 0;
+    w->fp = fopen(path, "wb");
+    if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));
+        DF_FREE(w);
         return false;
     }
 
     for (size_t c = 0; c < df->ncols; c++) {
-        if (c > 0) fputc(',', fp);
+        if (c > 0) df__out_c(w, ',');
         /* A lone empty name needs quotes: an empty line would be skipped. */
         const char *name = df_col_name(df->cols[c]);
-        df__csv_put_str(fp, name ? name : "", df->ncols == 1 && (!name || !*name));
+        df__csv_put_str(w, name ? name : "", df->ncols == 1 && (!name || !*name));
     }
-    fputc('\n', fp);
+    df__out_c(w, '\n');
 
     size_t nrows = df_nrows(df);
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < df->ncols; c++) {
-            if (c > 0) fputc(',', fp);
-            df__csv_put_cell(fp, df->cols[c], r);
+            if (c > 0) df__out_c(w, ',');
+            df__csv_put_cell(w, df->cols[c], r);
         }
-        fputc('\n', fp);
+        df__out_c(w, '\n');
     }
 
-    bool ok = !ferror(fp);
-    ok = fclose(fp) == 0 && ok;
+    df__out_flush(w);
+    bool ok = !ferror(w->fp);
+    ok = fclose(w->fp) == 0 && ok;
+    DF_FREE(w);
     if (!ok)
         df__set_error("df_write_csv: cannot write '%s'", path);
 
@@ -552,6 +728,10 @@ typedef struct {
     bool    use;
     bool    forced;
     uint8_t kind;
+    bool    redo;      /* numbers turned into text: read the column again */
+    bool    neg_zero;  /* an integer "-0": a double keeps its sign, so convert by reading again */
+    uint8_t redo_kind; /* the type for the second read */
+    bool    quoted_null; /* a quoted "" was counted as a null before the type was known */
     void   *col;
     df__pool pool;     /* repeats in a string column share one copy */
 } df__csv_col;
@@ -598,7 +778,7 @@ static char **df__csv_read_header(df__src *s, df__csv_buf *cell, const df_csv_op
     }
 
     do {
-        if (!df__csv_next(s, cell, o, &quoted, &eol, &why) || !df_push(headers, cell->data)) {
+        if (!df__csv_next(s, cell, o, true, &quoted, &eol, &why) || !df_push(headers, cell->data)) {
             df__set_error("CSV header: %s", why ? why : "out of memory");
             df_col_free(headers);
             return NULL;
@@ -651,53 +831,6 @@ static bool df__csv_plan(df__csv_col *plan, char *const *headers, size_t ncols,
     return true;
 }
 
-static bool df__csv_infer_pass(df__src *s, df__csv_buf *cell, df__csv_col *plan,
-                               size_t ncols, const df_csv_opts *o, size_t *out_nrows)
-{
-    size_t nrows = 0;
-    const char *why = NULL;
-
-    while (df__peek(s) != EOF && (!o->max_rows || nrows < o->max_rows)) {
-        /* With one column, an empty line is a null row. */
-        int first = df__peek(s);
-        if (ncols > 1 && (first == '\r' || first == '\n')) { s->p++; continue; }
-
-        size_t c = 0;
-        bool quoted = false, eol = false;
-        do {
-            if (!df__csv_next(s, cell, o, &quoted, &eol, &why))
-                goto fail;
-
-            if (c >= ncols) {
-                if (cell->len || quoted) {
-                    why = "more fields than the header";
-                    goto fail;
-                }
-            } else if (plan[c].use && !plan[c].forced) {
-                bool as_text = quoted && !o->infer_quoted;
-                if (as_text)
-                    plan[c].kind = DF_CSV_STRING;
-                else if (!df__csv_is_null_with(cell->data, cell->len, false, o->na_values))
-                    plan[c].kind = df__csv_promote(plan[c].kind, cell->data, cell->len);
-            }
-            c++;
-        } while (!eol);
-
-        nrows++;
-    }
-
-    *out_nrows = nrows;
-    return true;
-
-fail:
-    if (why)
-        df__set_error("CSV data row %zu: %s", nrows + 1, why);
-    else
-        df__set_error("CSV: out of memory");
-
-    return false;
-}
-
 static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
 {
     if (pc->kind == DF_CSV_AUTO)
@@ -746,16 +879,15 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     }
 
     if (pc->kind == DF_CSV_STRING) {
+        /* Make room first, so a failure leaves the column in place. */
+        if (df_len(pc->col) == df_cap(pc->col)) {
+            void *room = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
+            if (!room) return false;
+            pc->col = room;
+        }
         char *text = df__pool_get(&pc->pool, s);
         if (!text) return false;
-        /* Make room first, so a failure leaves the column in place. */
-        void *room = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
-        if (!room) {
-            df__str_release(text);
-            return false;
-        }
-        pc->col = room;
-        pc->col = df__col_push_owned((char **)pc->col, text);
+        ((char **)pc->col)[df__hdr(pc->col)->len++] = text;
         return true;
     }
 
@@ -773,6 +905,8 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
         value = &b;
     } else if (pc->kind == DF_CSV_INT) {
         ok = df__csv_parse_i64(s, len, &i);
+        if (ok && i == 0 && memchr(s, '-', len))
+            pc->neg_zero = true;
     } else {
         ok = df__parse_time_span(s, len, o->drop_fraction, &i);
         if (ok && pc->kind == DF_CSV_DATE && i % 86400 != 0)
@@ -784,54 +918,203 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
         return false;
     }
 
-    void *next = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
-    if (!next) return false;
-    memcpy((char *)next + df__hdr(next)->len * esz, value, esz);
-    df__hdr(next)->len++;
-    pc->col = next;
+    if (df_len(pc->col) == df_cap(pc->col)) {
+        void *next = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
+        if (!next) return false;
+        pc->col = next;
+    }
+    df_col_hdr *h = df__hdr(pc->col);
+    memcpy((char *)pc->col + h->len * esz, value, esz);
+    h->len++;
 
     return true;
 }
 
-static bool df__csv_fill_pass(df__src *s, df__csv_buf *cell, df__csv_col *plan,
-                              size_t ncols, const df_csv_opts *o, size_t nrows)
+/* An upper bound on the number of data rows: one more than the line breaks.
+ * It costs one quick scan and lets every column get its full size at once. */
+static size_t df__csv_count_lines(df__src *s)
+{
+    size_t lines = 1;
+    bool cr = false;
+
+    while (df__src_fill(s)) {
+        for (const char *p = s->p; p < s->end; p++) {
+            if (*p == '\n')
+                lines += !cr;     /* \r\n is one break */
+            cr = *p == '\r';
+            lines += cr;
+        }
+        s->p = s->end;
+    }
+    return lines;
+}
+
+/* Push nulls for the rows before the first value of a column. */
+static bool df__csv_start_col(df__csv_col *pc, const char *name, size_t cap, size_t rows)
+{
+    if (!df__csv_alloc_col(pc, name, cap))
+        return false;
+
+    size_t esz = df__hdr(pc->col)->elem_size;
+    for (size_t r = 0; r < rows; r++) {
+        void *next = df__col_push_null(pc->col, esz);
+        if (!next) return false;
+        pc->col = next;
+    }
+    return true;
+}
+
+/* An integer column met a decimal: turn its values into doubles in place. */
+static void df__csv_int_to_float(df__csv_col *pc)
+{
+    df_col_hdr *h = df__hdr(pc->col);
+    int64_t *iv = (int64_t *)pc->col;
+    double *fv = (double *)pc->col;
+    for (size_t r = 0; r < h->len; r++)
+        fv[r] = (double)iv[r];
+
+    h->type = df__type((double)0);
+    h->is_flt = true;
+    pc->kind = DF_CSV_FLOAT;
+}
+
+/* One pass over the data rows. Columns in "only" are read as text into fresh columns;
+ * with only == NULL, every used column is read, and its type follows the values. */
+static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char *const *headers,
+                         size_t ncols, const df_csv_opts *o, size_t cap, size_t limit,
+                         const bool *only, size_t *out_rows)
 {
     const char *why = NULL;
+    size_t row = 0;
 
-    for (size_t row = 0; row < nrows && df__peek(s) != EOF; ) {
+    while (row < limit && df__peek(s) != EOF) {
+        /* With one column, an empty line is a null row. */
         int first = df__peek(s);
         if (ncols > 1 && (first == '\r' || first == '\n')) { s->p++; continue; }
 
         size_t c = 0;
         bool quoted = false, eol = false, bad = false;
         do {
-            if (!df__csv_next(s, cell, o, &quoted, &eol, &why))
-                goto oom;
-            if (c < ncols && plan[c].use
-                && !df__csv_push_cell(&plan[c], cell->data, cell->len, quoted, o, &bad)) {
-                if (!bad)
-                    goto oom;
-                df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
-                              row + 1, df_col_name(plan[c].col), cell->data);
-                return false;
+            df__csv_col *pc = c < ncols ? &plan[c] : NULL;
+            bool want = pc && pc->use && (only ? only[c] : !pc->redo);
+            /* A column to be read again as a decimal can still turn out to be text. */
+            bool watch = !only && pc && pc->use && pc->redo && pc->redo_kind != DF_CSV_STRING;
+            bool keep = want || watch || (!only && !pc);
+            if (!df__csv_next(s, cell, o, keep, &quoted, &eol, &why))
+                goto fail;
+
+            if (watch) {
+                if (quoted && !o->infer_quoted)
+                    pc->redo_kind = DF_CSV_STRING;
+                else if (!df__csv_is_null_with(cell->data, cell->len, false, o->na_values))
+                    pc->redo_kind = df__csv_promote(pc->redo_kind, cell->data, cell->len);
+            } else if (!pc) {
+                if (!only && (cell->len || quoted)) {
+                    why = "more fields than the header";
+                    goto fail;
+                }
+            } else if (want) {
+                /* The usual case: the type is settled and the value fits it. One parse. */
+                bool settled = !only && !pc->forced && pc->col
+                            && (pc->kind == DF_CSV_STRING || !quoted || o->infer_quoted)
+                            && !(pc->kind == DF_CSV_FLOAT && cell->len >= 19
+                                 && df__csv_is_digits(cell->data, cell->len)
+                                 && !df__csv_parse_i64(cell->data, cell->len, NULL));
+                if (settled) {
+                    bad = false;
+                    if (df__csv_push_cell(pc, cell->data, cell->len, quoted, o, &bad)) {
+                        c++;
+                        continue;
+                    }
+                    if (!bad)
+                        goto oom;
+                    bad = false;
+                }
+
+                if (!only && !pc->forced) {
+                    uint8_t kind = pc->kind;
+                    if (quoted && !o->infer_quoted)
+                        kind = DF_CSV_STRING;
+                    else if (!df__csv_is_null_with(cell->data, cell->len, false, o->na_values))
+                        kind = df__csv_promote(kind, cell->data, cell->len);
+                    else if (quoted && !pc->col)
+                        pc->quoted_null = true;
+
+                    if (kind != pc->kind) {
+                        if (!pc->col && kind == DF_CSV_STRING && pc->quoted_null) {
+                            /* Those quoted fields were text after all. */
+                            pc->redo = true;
+                            pc->redo_kind = DF_CSV_STRING;
+                            c++;
+                            continue;
+                        } else if (!pc->col) {
+                            pc->kind = kind;
+                            if (!df__csv_start_col(pc, headers[c], cap, row))
+                                goto oom;
+                        } else if (pc->kind == DF_CSV_INT && kind == DF_CSV_FLOAT && !pc->neg_zero) {
+                            df__csv_int_to_float(pc);
+                        } else {
+                            /* Numbers so far, then text (or a -0 before a decimal):
+                             * read this column again. Text wins over a decimal. */
+                            df__col_free(pc->col);
+                            pc->col = NULL;
+                            pc->redo = true;
+                            pc->redo_kind = kind;
+                            c++;
+                            continue;
+                        }
+                    }
+                    if (!pc->col) {   /* still only nulls */
+                        c++;
+                        continue;
+                    }
+                }
+                if (!df__csv_push_cell(pc, cell->data, cell->len, quoted, o, &bad)) {
+                    if (!bad)
+                        goto oom;
+                    df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
+                                  row + 1, headers[c], cell->data);
+                    return false;
+                }
             }
             c++;
         } while (!eol);
 
         for (; c < ncols; c++) {
-            if (plan[c].use && !df__csv_push_cell(&plan[c], "", 0, false, o, &bad))
+            bool want = plan[c].use && (only ? only[c] : !plan[c].redo);
+            if (want && plan[c].col && !df__csv_push_cell(&plan[c], "", 0, false, o, &bad))
                 goto oom;
         }
         row++;
     }
+
+    *out_rows = row;
     return true;
 
+fail:
+    if (why) {
+        df__set_error("CSV data row %zu: %s", row + 1, why);
+        return false;
+    }
 oom:
     df__set_error("CSV: out of memory");
     return false;
 }
 
-/* Read the input twice: first to find the types and the row count, then the values. */
+/* Go back to the first data row. */
+static bool df__csv_restart(df__src *s, df__csv_buf *cell, const df_csv_opts *o)
+{
+    if (!df__csv_preamble(s, o))
+        return false;
+
+    char **again = df__csv_read_header(s, cell, o);
+    bool ok = again != NULL;
+    df_col_free(again);
+    return ok;
+}
+
+/* Count the line breaks, then read the rows once. A column whose type turns out
+ * to be text after it held numbers is read a second time, alone. */
 static df_t *df__csv_read(df__src *s, df_csv_opts o)
 {
     if (!o.delim)
@@ -842,9 +1125,10 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     }
 
     df__csv_buf cell = {0};
-    char **headers = NULL, **again = NULL;
+    char **headers = NULL;
     df__csv_col *plan = NULL;
     void **cols = NULL;
+    bool *redo = NULL;
     df_t *df = NULL;
     size_t ncols = 0, nrows = 0, nout = 0;
 
@@ -857,27 +1141,52 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     ncols = df_len(headers);
     plan = (df__csv_col *)DF_CALLOC(ncols, sizeof(*plan));
     cols = (void **)DF_CALLOC(ncols, sizeof(*cols));
-    if (!plan || !cols) {
+    redo = (bool *)DF_CALLOC(ncols, sizeof(*redo));
+    if (!plan || !cols || !redo) {
         df__set_error("CSV: out of memory");
         goto done;
     }
-
-    if (!df__csv_plan(plan, headers, ncols, &o)
-        || !df__csv_infer_pass(s, &cell, plan, ncols, &o, &nrows))
+    if (!df__csv_plan(plan, headers, ncols, &o))
         goto done;
 
+    size_t limit = df__csv_count_lines(s);
+    if (o.max_rows && o.max_rows < limit)
+        limit = o.max_rows;
+
     for (size_t c = 0; c < ncols; c++) {
-        if (plan[c].use && !df__csv_alloc_col(&plan[c], headers[c], nrows)) {
+        if (plan[c].use && plan[c].forced && !df__csv_alloc_col(&plan[c], headers[c], limit)) {
             df__set_error("CSV: out of memory");
             goto done;
         }
     }
 
-    if (!df__csv_preamble(s, &o))
+    if (!df__csv_restart(s, &cell, &o)
+        || !df__csv_rows(s, &cell, plan, headers, ncols, &o, limit, limit, NULL, &nrows))
         goto done;
-    again = df__csv_read_header(s, &cell, &o);
-    if (!again || !df__csv_fill_pass(s, &cell, plan, ncols, &o, nrows))
+
+    bool any_redo = false;
+    for (size_t c = 0; c < ncols; c++) {
+        if (plan[c].use && !plan[c].col && !plan[c].redo && plan[c].quoted_null) {
+            plan[c].redo = true;
+            plan[c].redo_kind = DF_CSV_STRING;
+        }
+        if (plan[c].redo) {
+            plan[c].kind = plan[c].redo_kind;
+            any_redo = redo[c] = true;
+        }
+        /* A column with no value at all is text. A column read again starts empty. */
+        if (plan[c].use && !plan[c].col
+            && !df__csv_start_col(&plan[c], headers[c], nrows, plan[c].redo ? 0 : nrows)) {
+            df__set_error("CSV: out of memory");
+            goto done;
+        }
+    }
+
+    size_t again_rows = 0;
+    if (any_redo && (!df__csv_restart(s, &cell, &o)
+        || !df__csv_rows(s, &cell, plan, headers, ncols, &o, nrows, nrows, redo, &again_rows)))
         goto done;
+
     if (s->fp && ferror(s->fp)) {
         df__set_error("CSV: read error");
         goto done;
@@ -891,6 +1200,10 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     }
     df = df__from_cols(cols, nout);   /* frees the columns on failure */
 
+    /* Quoted line breaks make the line count too high: give back the spare room. */
+    if (df && limit > nrows + nrows / 8 + 16)
+        df_shrink(df);
+
 done:
     for (size_t c = 0; plan && c < ncols; c++) {
         df__pool_free(&plan[c].pool);
@@ -898,8 +1211,8 @@ done:
     }
     DF_FREE(plan);
     DF_FREE(cols);
+    DF_FREE(redo);
     df_col_free(headers);
-    df_col_free(again);
     DF_FREE(cell.data);
 
     return df;
@@ -923,26 +1236,12 @@ DF_API df_t *df_read_csv_opts(const char *path, df_csv_opts opts)
         return NULL;
     }
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        df__set_error("cannot open '%s': %s", path, strerror(errno));
+    df__src s;
+    if (!df__src_open(&s, path, "df_read_csv_mem"))
         return NULL;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        df__set_error("'%s' is not a regular file; use df_read_csv_mem", path);
-        fclose(fp);
-        return NULL;
-    }
 
-    df_t *df = NULL;
-    df__src s = { .fp = fp, .chunk = (char *)DF_MALLOC(DF__CSV_CHUNK) };
-    if (s.chunk)
-        df = df__csv_read(&s, opts);
-    else
-        df__set_error("CSV: out of memory");
-
-    DF_FREE(s.chunk);
-    fclose(fp);
+    df_t *df = df__csv_read(&s, opts);
+    df__src_close(&s);
 
     return df;
 }

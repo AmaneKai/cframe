@@ -11,6 +11,9 @@ test_main
 *.dylib
 *.out
 
+# Editor tooling with local paths
+compile_commands.json
+
 # Editors
 .vscode/
 .idea/
