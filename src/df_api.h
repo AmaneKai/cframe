@@ -39,6 +39,7 @@ typedef struct {
     bool     is_uns;
     bool     in_frame;
     df_type  type;
+    void    *pending;   /* df_set: the string that the new value replaces */
     alignas(max_align_t) char data[];
 } df_col_hdr;
 
@@ -64,6 +65,10 @@ DF_API bool   df_set_null(void *col, size_t row);
 DF_API bool   df_ok(const df_t *df);
 DF_API bool   df_shrink(df_t *df);
 DF_API void   df__fail(df_t *df);
+DF_API const char *df_error(void);
+DF_API void   df__set_error(const char *fmt, ...);
+DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type);
+DF_API bool   df__set_commit(void *col, size_t row, bool is_str, const char *val_text);
 DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
@@ -175,6 +180,12 @@ static inline bool df__ok(bool ok) { return ok; }
     df__col_push_null_ptr(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
 
 #define df_col_free(a) df__col_release(&(a))
+
+/* Change one row that exists. DF_NULL makes it null; any other value clears the null. */
+#define df_set(col, row, val) \
+    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col))) \
+        ? ((col)[(row)] = (val), df__set_commit((col), (row), df__is_str(*(col)), DF__STR(val))) \
+        : false)
 
 typedef struct { char unused; } df__untyped;
 

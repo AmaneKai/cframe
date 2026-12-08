@@ -1,11 +1,39 @@
 #include "df_api.h"
 #include "df_internal.h"
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+static _Thread_local char df__errbuf[256];
+
+DF_API const char *df_error(void)
+{
+    return df__errbuf;
+}
+
+DF_API void df__set_error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(df__errbuf, sizeof(df__errbuf), fmt, ap);
+    va_end(ap);
+}
+
+static const char *df__type_name(df_type type)
+{
+    static const char *const names[] = {
+        "other", "bool", "char", "signed char", "unsigned char", "short",
+        "unsigned short", "int", "unsigned int", "long", "unsigned long",
+        "long long", "unsigned long long", "float", "double", "string"
+    };
+
+    return (size_t)type < sizeof(names) / sizeof(*names) ? names[type] : "unknown";
+}
 
 DF__PRIV bool df__grow_valid(df_col_hdr *hdr, size_t new_cap)
 {
@@ -267,12 +295,132 @@ static size_t df__text_count(const char *text)
     return n;
 }
 
+/* True if DF_NULL is only a part of the value, as in `x ? DF_NULL : 7`.
+ * The text check cannot see which branch ran, so such a value is refused. */
+static bool df__text_hides_null(const char *start, const char *end)
+{
+    if (df__text_is_null(start, end) || memchr(start, '{', (size_t)(end - start)))
+        return false;
+
+    char quote = 0;
+    for (const char *p = start; p < end; p++) {
+        if (quote) {
+            if (*p == '\\' && p + 1 < end)
+                p++;
+            else if (*p == quote)
+                quote = 0;
+
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            quote = *p;
+            continue;
+        }
+        if (end - p < 8 || memcmp(p, "00000000", 8) != 0)
+            continue;
+
+        bool joined_before = p > start && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.');
+        bool joined_after  = p + 8 < end && (isalnum((unsigned char)p[8]) || p[8] == '_' || p[8] == '.');
+        if (!joined_before && !joined_after)
+            return true;
+    }
+
+    return false;
+}
+
+static bool df__refuse_hidden_null(const char *start, const char *end)
+{
+    if (!df__text_hides_null(start, end))
+        return false;
+
+    df__set_error("DF_NULL inside an expression is not a null; use df_push_null or df_set_null");
+    DF_ASSERT(!"DF_NULL inside an expression");
+
+    return true;
+}
+
+DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
+{
+    if (!col) {
+        df__set_error("df_set: the column is NULL");
+        return false;
+    }
+
+    df_col_hdr *hdr = df__hdr(col);
+    if (hdr->type != type || hdr->elem_size != elem_size) {
+        df__set_error("df_set: column '%s' holds %s, not %s", hdr->name ? hdr->name : "",
+                      df__type_name(hdr->type), df__type_name(type));
+        return false;
+    }
+    if (row >= hdr->len) {
+        df__set_error("df_set: row %zu is past the end (%zu rows)", row, hdr->len);
+        return false;
+    }
+
+    hdr->pending = NULL;
+    if (hdr->own_ptrs)
+        hdr->pending = ((void **)col)[row];
+
+    return true;
+}
+
+/* The macro has written the new value into the row. Take ownership of it. */
+DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_text)
+{
+    df_col_hdr *hdr = df__hdr(col);
+    char *slot = (char *)col + row * hdr->elem_size;
+    const char *text_end = val_text + strlen(val_text);
+    bool was_null = hdr->valid && !hdr->valid[row];
+    char *old = (char *)hdr->pending;
+    hdr->pending = NULL;
+
+    bool hidden = df__refuse_hidden_null(val_text, text_end);
+    bool is_null = df__text_is_null(val_text, text_end)
+                || (is_str && *(char **)slot == NULL);
+
+    if (hidden || (is_null && !df__ensure_valid(hdr))) {
+        if (is_str)
+            *(char **)slot = old;
+        if (was_null)
+            memset(slot, 0, hdr->elem_size);
+
+        return false;
+    }
+
+    if (is_null) {
+        memset(slot, 0, hdr->elem_size);
+        if (!was_null)
+            hdr->null_count++;
+        hdr->valid[row] = 0;
+    } else {
+        if (is_str) {
+            /* Copy before the free: the new value can be the old string. */
+            char *copy = df__strdup(*(const char *const *)slot);
+            if (!copy) {
+                *(char **)slot = old;
+                return false;
+            }
+            *(char **)slot = copy;
+        }
+        if (was_null) {
+            hdr->null_count--;
+            hdr->valid[row] = 1;
+        }
+    }
+
+    DF_FREE(old);
+    return true;
+}
+
 DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
 {
     df_col_hdr *hdr = df__hdr(col);
     char *slot = (char *)col + hdr->len * hdr->elem_size;
     if (is_str) 
         hdr->own_ptrs = true;
+
+    if (df__refuse_hidden_null(val_text, val_text + strlen(val_text)))
+        return false;
 
     bool is_null = df__text_is_null(val_text, val_text + strlen(val_text))
                 || (is_str && *(char **)slot == NULL);
@@ -379,11 +527,27 @@ static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_si
                            df_type type)
 {
     /* A column has one owner, and its type must match the pointer type. */
-    if (df__hdr(col)->in_frame || df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size)
+    if (df__hdr(col)->in_frame) {
+        df__set_error("column '%s': a dataframe already owns it", name);
         return false;
-
-    if (df->ncols > 0 && df_len(col) != df_nrows(df))
+    }
+    if (df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size) {
+        df__set_error("column '%s': the pointer type does not match the column type", name);
         return false;
+    }
+    if (df->ncols > 0 && df_len(col) != df_nrows(df)) {
+        df__set_error("column '%s' has %zu rows, the dataframe has %zu",
+                      name, df_len(col), df_nrows(df));
+        return false;
+    }
+    /* Empty names can repeat: CSV files often have unnamed columns. */
+    for (size_t i = 0; *name && i < df->ncols; i++) {
+        const char *other = df_col_name(df->cols[i]);
+        if (other && strcmp(other, name) == 0) {
+            df__set_error("duplicate column name '%s'", name);
+            return false;
+        }
+    }
 
     df_col_hdr *hdr = df__hdr(col);
     char *name_copy = (hdr->name == name) ? hdr->name : df__strdup(name);
@@ -472,21 +636,34 @@ static void *df__col_lookup(const df_t *df, const char *name)
 
 static void *df__col_checked(void *col, df_type type, size_t elem_size)
 {
-    if (!col || df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size)
+    if (!col)
         return NULL;
+
+    df_col_hdr *hdr = df__hdr(col);
+    if (hdr->type != type || hdr->elem_size != elem_size) {
+        df__set_error("column '%s' holds %s, not %s", hdr->name ? hdr->name : "",
+                      df__type_name(hdr->type), df__type_name(type));
+        return NULL;
+    }
 
     return col;
 }
 
 DF_API void *df__col_find(const df_t *df, const char *name, df_type type, size_t elem_size)
 {
-    return df__col_checked(df__col_lookup(df, name), type, elem_size);
+    void *col = df__col_lookup(df, name);
+    if (!col)
+        df__set_error("no column '%s'", name ? name : "(null)");
+
+    return df__col_checked(col, type, elem_size);
 }
 
 DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_size)
 {
-    if (!df || idx >= df->ncols) 
+    if (!df || idx >= df->ncols) {
+        df__set_error("no column at index %zu", idx);
         return NULL;
+    }
 
     return df__col_checked(df->cols[idx], type, elem_size);
 }
@@ -529,6 +706,11 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
     for (size_t i = 0; i < n; i++) {
         const char *src = (const char *)vals + i * esz;
         const char *text_end = df__text_item_end(text);
+        if (df__refuse_hidden_null(text, text_end)) {
+            df__col_free(col);
+            return NULL;
+        }
+
         bool is_null = df__text_is_null(text, text_end);
         text = *text_end ? text_end + 1 : text_end;
         void *next;

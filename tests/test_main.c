@@ -736,7 +736,7 @@ static void test_stats_and_describe(void)
     assert(df_col_min(x)  == 2.0);
     assert(df_col_max(x)  == 9.0);
     double sd = df_col_std(x);
-    assert(sd > 1.999999 && sd < 2.000001);   /* exact population std = 2.0 */
+    assert(sd > 2.138089 && sd < 2.138091);   /* sample std: sqrt(32 / 7) */
 
     printf("\n--- df_describe ---\n");
     df_describe(df);
@@ -859,6 +859,183 @@ static void test_join(void)
     assert(live_blocks == 0);
 }
 
+static df_t *csv_of(const char *s) { return df_read_csv_mem(s, strlen(s)); }
+
+/* Write a dataframe to a file and read it back. */
+static df_t *round_trip(const df_t *df)
+{
+    const char *path = "build_test_roundtrip.csv";
+    assert(df_write_csv(df, path));
+    df_t *back = df_read_csv(path);
+    remove(path);
+    assert(back);
+    return back;
+}
+
+static void test_csv_round_trip_keeps_data(void)
+{
+    /* A null in a one-column table must not remove the row. */
+    df_t *a = df_from(df_series("x", int64_t, 1, DF_NULL, 3, DF_NULL));
+    df_t *b = round_trip(a);
+    assert(df_nrows(b) == 4 && df_is_null(df_col(b, "x", int64_t), 1));
+    df_free(a); df_free(b);
+
+    /* Doubles keep every bit, and whole numbers stay doubles. */
+    a = df_from(df_series("v", double, 0.1 + 0.2, 1.0 / 3), df_series("w", double, 3.0, -4.0));
+    b = round_trip(a);
+    double *v = df_col(b, "v", double), *w = df_col(b, "w", double);
+    assert(v && v[0] == 0.1 + 0.2 && v[1] == 1.0 / 3);
+    assert(w && w[0] == 3.0 && w[1] == -4.0);
+    df_free(a); df_free(b);
+
+    /* Strings stay strings. */
+    a = df_from(df_series("zip", char *, "00501", "02134"),
+                df_series("cc",  char *, "NA", DF_NULL),
+                df_series("s",   char *, "", "  "));
+    b = round_trip(a);
+    char **zip = df_col(b, "zip", char *), **cc = df_col(b, "cc", char *);
+    char **e = df_col(b, "s", char *);
+    assert(zip && strcmp(zip[0], "00501") == 0);
+    assert(cc && strcmp(cc[0], "NA") == 0 && df_is_null(cc, 1));
+    assert(e && !df_is_null(e, 0) && strcmp(e[0], "") == 0 && strcmp(e[1], "  ") == 0);
+    df_free(a); df_free(b);
+}
+
+static void test_csv_rejects_bad_input(void)
+{
+    assert(!csv_of("a,b\n1,\"oops\n2,x\n") && strstr(df_error(), "quote"));
+    assert(!csv_of("a,b\n\"x\"yz,1\n")    && strstr(df_error(), "quote"));
+    assert(!csv_of("a,b\n1,2,3\n")        && strstr(df_error(), "row 1"));
+    assert(!csv_of("a,a\n1,2\n")          && strstr(df_error(), "'a'"));
+    assert(!df_read_csv("build_no_such_file.csv") && strstr(df_error(), "build_no_such_file"));
+
+    /* Spaces after a closing quote are harmless. */
+    df_t *pad = csv_of("a,b\n\"x\" \t,1\n");
+    assert(pad && strcmp(df_col(pad, "a", char *)[0], "x") == 0);
+    df_free(pad);
+
+    /* Empty extra fields and short rows are still accepted. */
+    df_t *df = csv_of("a,b\n1,2,\n3\n");
+    assert(df && df_nrows(df) == 2 && df->ncols == 2);
+    df_free(df);
+}
+
+static void test_csv_numbers(void)
+{
+    df_t *df = csv_of("a\n1.5\ninf\n-Infinity\n");
+    double *a = df_col(df, "a", double);
+    assert(a && a[1] > 1e308 && a[2] < -1e308);
+    df_t *back = round_trip(df);
+    assert(df_col(back, "a", double));
+    df_free(df); df_free(back);
+
+    /* An integer that does not fit stays text, so no digit is lost. */
+    df = csv_of("id\n18446744073709551615\n1\n");
+    char **id = df_col(df, "id", char *);
+    assert(id && strcmp(id[0], "18446744073709551615") == 0);
+    df_free(df);
+}
+
+static void test_nan_is_missing_in_stats(void)
+{
+    double zero = 0.0, nan = zero / zero;
+    double *x = df_series("x", double, 1.0, nan, 3.0);
+    assert(df_col_sum(x) == 4.0 && df_col_mean(x) == 2.0);
+    assert(df_col_min(x) == 1.0 && df_col_max(x) == 3.0);
+    assert(df_col_std(x) > 1.41421 && df_col_std(x) < 1.41422);
+    df_col_free(x);
+
+    double *one = df_series("one", double, 5.0);
+    assert(df_col_std(one) != df_col_std(one));   /* NaN for one value */
+    df_col_free(one);
+}
+
+static void test_hidden_df_null_is_refused(void)
+{
+    int missing = 1, before = refused;
+    int64_t *c = NULL;
+    assert(!df_push(c, missing ? DF_NULL : 7));
+    assert(refused == before + 1 && df_len(c) == 0);
+    assert(!df_series("s", int64_t, 1, (int64_t)DF_NULL));
+    assert(df_push(c, 100000000) && c[0] == 100000000);   /* not a null */
+    df_col_free(c);
+}
+
+static void test_duplicate_names_are_refused(void)
+{
+    df_t *df = df_from(df_series("a", int, 1), df_series("b", int, 2));
+    assert(!df_rename(df, "a", "b") && strstr(df_error(), "'b'"));
+    assert(df_rename(df, "a", "a"));
+    assert(!df_add_series(df, "a", int, 3) && df->ncols == 2);
+    assert(!df_groupby(df, "a", df_sum("b", "a")) && df->ncols == 2);
+    df_free(df);
+    assert(!df_from(df_series("a", int, 1), df_series("a", int, 2)));
+
+    df_t *l = csv_of("id,v,v_right\n1,2,3\n"), *r = csv_of("id,v\n1,9\n");
+    df_t *j = df_join(l, r, "id", DF_JOIN_INNER);
+    assert(j && j->ncols == 4 && df_col(j, "v_right2", int64_t)[0] == 9);
+    df_free(l); df_free(r); df_free(j);
+}
+
+static void test_join_integer_widths(void)
+{
+    df_t *l = df_from(df_series("id", int, 1, -1));
+    df_t *r = csv_of("id,city\n1,Tokyo\n-1,Osaka\n");
+    df_t *j = df_join(l, r, "id", DF_JOIN_INNER);
+    assert(j && df_nrows(j) == 2 && strcmp(df_col(j, "city", char *)[1], "Osaka") == 0);
+    df_free(j);
+
+    df_t *u = df_from(df_series("id", uint32_t, 4294967295u));
+    j = df_join(l, u, "id", DF_JOIN_INNER);
+    assert(j && df_nrows(j) == 0);                 /* -1 is not 4294967295 */
+    df_free(j); df_free(u);
+
+    df_t *s = csv_of("id\nx\n");
+    assert(!df_join(l, s, "id", DF_JOIN_INNER) && strstr(df_error(), "id"));
+    df_free(l); df_free(r); df_free(s);
+}
+
+static void test_set(void)
+{
+    df_t *df = df_from(df_series("age",  int64_t, 30, DF_NULL),
+                       df_series("name", char *,  "ann", DF_NULL));
+    int64_t *age = df_col(df, "age", int64_t);
+    char **name = df_col(df, "name", char *);
+
+    assert(df_set(age, 1, 40) && age[1] == 40 && !df_is_null(age, 1));
+    assert(df_null_count(age) == 0);
+    assert(df_set(age, 0, DF_NULL) && df_is_null(age, 0) && df_null_count(age) == 1);
+    assert(df_set(name, 1, "bob") && strcmp(name[1], "bob") == 0 && !df_is_null(name, 1));
+    assert(df_set(name, 0, name[1]) && strcmp(name[0], "bob") == 0);
+    assert(df_set(name, 0, name[0]) && strcmp(name[0], "bob") == 0);
+    assert(df_set(name, 0, NULL) && df_is_null(name, 0));
+    assert(!df_set(age, 2, 1));
+
+    fail_after = 0;
+    assert(!df_set(name, 1, "carol"));
+    fail_after = -1;
+    assert(strcmp(name[1], "bob") == 0);
+    df_free(df);
+}
+
+static void test_error_messages(void)
+{
+    df_t *df = df_from(df_series("age", int64_t, 1));
+    assert(!df_col(df, "age", int) && strstr(df_error(), "age"));
+    assert(!df_col(df, "nope", int64_t) && strstr(df_error(), "nope"));
+    assert(!df_sort(df, "zzz", DF_ASC) && strstr(df_error(), "zzz"));
+    assert(!df_select(df, "qqq") && strstr(df_error(), "qqq"));
+    df_free(df);
+}
+
+static void test_print_small_float(void)
+{
+    df_t *df = df_from(df_series("p", double, 0.0004, 0.0, 2.5));
+    char *out = print_to_string(df);
+    assert(strstr(out, "0.0004") && strstr(out, "0.00") && strstr(out, "2.50"));
+    df_free(df);
+}
+
 int main(void)
 {
     test_basic();
@@ -887,6 +1064,16 @@ int main(void)
     test_stats_and_describe();
     test_groupby();
     test_join();
+    test_csv_round_trip_keeps_data();
+    test_csv_rejects_bad_input();
+    test_csv_numbers();
+    test_nan_is_missing_in_stats();
+    test_hidden_df_null_is_refused();
+    test_duplicate_names_are_refused();
+    test_join_integer_widths();
+    test_set();
+    test_error_messages();
+    test_print_small_float();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

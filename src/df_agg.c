@@ -55,8 +55,12 @@ DF_API double df_col_sum(const void *col)
     double sum = 0.0;
     size_t len = df_len(col);
     for (size_t r = 0; r < len; r++) {
-        if (!df_is_null(col, r))
-            sum += df__col_val_f64(col, r);
+        if (df_is_null(col, r))
+            continue;
+
+        double v = df__col_val_f64(col, r);
+        if (v == v)
+            sum += v;
     }
 
     return sum;
@@ -73,7 +77,11 @@ DF_API double df_col_mean(const void *col)
         if (df_is_null(col, r)) 
             continue;
 
-        sum += df__col_val_f64(col, r);
+        double v = df__col_val_f64(col, r);
+        if (v != v)
+            continue;
+
+        sum += v;
         n++;
     }
 
@@ -145,6 +153,8 @@ DF_API double df_col_std(const void *col)
             continue;
 
         double v = df__col_val_f64(col, r);
+        if (v != v)
+            continue;
         n++;
 
         double delta = v - mean;
@@ -152,7 +162,8 @@ DF_API double df_col_std(const void *col)
         m2   += delta * (v - mean);
     }
 
-    return n > 0 ? df__sqrt(m2 / (double)n) : (double)NAN;
+    /* Sample standard deviation (divide by n - 1), as pandas and polars do. */
+    return n > 1 ? df__sqrt(m2 / (double)(n - 1)) : (double)NAN;
 }
 
 DF_API void df_describe(const df_t *df)
@@ -178,8 +189,9 @@ DF_API void df_describe(const df_t *df)
           && df_push(nulls, (int64_t)nc);
 
         if (ok && df__col_is_num(col) && vc > 0) {
+            double sd = df_col_std(col);
             ok = df_push(mean, df_col_mean(col))
-              && df_push(std,  df_col_std(col))
+              && (sd == sd ? df_push(std, sd) : df_push_null(std))
               && df_push(lo,   df_col_min(col))
               && df_push(hi,   df_col_max(col));
         } else if (ok) {
@@ -240,6 +252,11 @@ static uint64_t df__fnv1a(const void *data, size_t n)
     return h;
 }
 
+static bool df__key_is_int(const df_col_hdr *h)
+{
+    return !h->own_ptrs && !h->is_flt && h->type != DF_T_OTHER && df__is_int_size(h->elem_size);
+}
+
 static uint64_t df__key_hash(const void *col, size_t r)
 {
     if (df_is_null(col, r))
@@ -255,6 +272,13 @@ static uint64_t df__key_hash(const void *col, size_t r)
     if (h->is_flt) {
         double v = df__load_f64(p, h->elem_size);
         if (v == 0.0) v = 0.0; /* normalize -0.0 */
+        if (v != v) v = (double)NAN;
+        return df__fnv1a(&v, sizeof(v));
+    }
+    if (df__key_is_int(h)) {
+        /* Hash the value, so that every integer width gives the same hash. */
+        uint64_t v = h->is_uns ? df__load_u64(p, h->elem_size)
+                               : (uint64_t)df__load_i64(p, h->elem_size);
         return df__fnv1a(&v, sizeof(v));
     }
     return df__fnv1a(p, h->elem_size);
@@ -278,6 +302,15 @@ static bool df__key_eq(const void *ca, size_t ra, const void *cb, size_t rb)
         double va = df__load_f64(pa, ha->elem_size);
         double vb = df__load_f64(pb, hb->elem_size);
         return va == vb || (va != va && vb != vb);
+    }
+    if (df__key_is_int(ha) && df__key_is_int(hb)) {
+        bool neg_a = !ha->is_uns && df__load_i64(pa, ha->elem_size) < 0;
+        bool neg_b = !hb->is_uns && df__load_i64(pb, hb->elem_size) < 0;
+        uint64_t va = ha->is_uns ? df__load_u64(pa, ha->elem_size)
+                                 : (uint64_t)df__load_i64(pa, ha->elem_size);
+        uint64_t vb = hb->is_uns ? df__load_u64(pb, hb->elem_size)
+                                 : (uint64_t)df__load_i64(pb, hb->elem_size);
+        return neg_a == neg_b && va == vb;
     }
     if (ha->elem_size != hb->elem_size)
         return false;
@@ -451,8 +484,10 @@ static bool df__groupby_validate(const df_t *df, const char *key_col,
         return false;
 
     *key_idx = df__agg_find_col(df, key_col);
-    if (*key_idx == SIZE_MAX) 
+    if (*key_idx == SIZE_MAX) {
+        df__set_error("df_groupby: no column '%s'", key_col);
         return false;
+    }
 
     for (size_t a = 0; a < naggs; a++) {
         if (!aggs[a].alias) 
@@ -462,11 +497,15 @@ static bool df__groupby_validate(const df_t *df, const char *key_col,
             continue;
 
         size_t ci = df__agg_find_col(df, aggs[a].col);
-        if (ci == SIZE_MAX) 
+        if (ci == SIZE_MAX) {
+            df__set_error("df_groupby: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
             return false;
+        }
 
-        if (aggs[a].op != DF_AGG_COUNT && !df__col_is_num(df->cols[ci])) 
+        if (aggs[a].op != DF_AGG_COUNT && !df__col_is_num(df->cols[ci])) {
+            df__set_error("df_groupby: column '%s' is not numeric", aggs[a].col);
             return false;
+        }
     }
     return true;
 }
@@ -577,17 +616,32 @@ static bool df__join_probe(const void *lkey, const void *rkey,
     return true;
 }
 
-static char *df__join_right_name(const df_t *left, const char *rname)
+static bool df__join_name_taken(void *const *cols, size_t ncols, const char *name)
+{
+    for (size_t c = 0; c < ncols; c++) {
+        const char *other = df_col_name(cols[c]);
+        if (other && strcmp(other, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Keep the right name if it is free. Otherwise add _right, _right2, _right3, ... */
+static char *df__join_right_name(void *const *done, size_t ndone, const char *rname)
 {
     if (!rname) rname = "";
-    if (df__agg_find_col(left, rname) == SIZE_MAX)
-        return df__strdup(rname);
 
-    size_t n = strlen(rname);
-    char *s = (char *)DF_MALLOC(n + 7); /* "_right\0" */
+    size_t cap = strlen(rname) + 32;
+    char *s = (char *)DF_MALLOC(cap);
     if (!s) return NULL;
-    memcpy(s, rname, n);
-    memcpy(s + n, "_right", 7);
+
+    snprintf(s, cap, "%s", rname);
+    for (size_t i = 1; *rname && df__join_name_taken(done, ndone, s); i++) {
+        if (i == 1)
+            snprintf(s, cap, "%s_right", rname);
+        else
+            snprintf(s, cap, "%s_right%zu", rname, i);
+    }
     return s;
 }
 
@@ -596,13 +650,19 @@ DF_API df_t *df_join(const df_t *left, const df_t *right,
 {
     size_t lkey_i = df__agg_find_col(left, key_col);
     size_t rkey_i = df__agg_find_col(right, key_col);
-    if (lkey_i == SIZE_MAX || rkey_i == SIZE_MAX)
+    if (lkey_i == SIZE_MAX || rkey_i == SIZE_MAX) {
+        df__set_error("df_join: both dataframes need a column '%s'",
+                      key_col ? key_col : "(null)");
         return NULL;
+    }
 
     const df_col_hdr *lh = df__hdr(left->cols[lkey_i]);
     const df_col_hdr *rh = df__hdr(right->cols[rkey_i]);
-    if (lh->type != rh->type || lh->elem_size != rh->elem_size)
+    bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
+    if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
+        df__set_error("df_join: key '%s' has a different type on each side", key_col);
         return NULL;
+    }
 
     size_t rnrows   = df_nrows(right);
     size_t ht_cap   = df__next_pow2(rnrows * 2);
@@ -641,7 +701,7 @@ DF_API df_t *df_join(const df_t *left, const df_t *right,
 
     for (size_t c = 0; c < right->ncols; c++) {
         if (c == rkey_i) continue;
-        char *rname = df__join_right_name(left, df_col_name(right->cols[c]));
+        char *rname = df__join_right_name(out, k, df_col_name(right->cols[c]));
         if (!rname) goto fail;
         out[k] = df__gather_col(right->cols[c], r_idx, nout, rname);
         DF_FREE(rname);

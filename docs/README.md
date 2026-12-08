@@ -138,6 +138,9 @@ The test passes when the last line is `All tests passed!`.
 | `src/df_internal.h` | Private helpers and the allocator macros. |
 | `src/df_col.c` | Columns, dataframes, series and row filters. |
 | `src/df_print.c` | The table printer. |
+| `src/df_ops.c` | Row and column operations, and sorting. |
+| `src/df_csv.c` | CSV input and output. |
+| `src/df_agg.c` | Statistics, group-by and joins. |
 | `tools/amalgamate.py` | The script that joins the `src/` files into `df.h`. |
 | `tests/test_main.c` | The test program. |
 | `examples/basic.c` | An example program. It shows series, hand-built columns, nulls and filters. |
@@ -147,7 +150,8 @@ The test passes when the last line is `All tests passed!`.
 
 CFrames is at an early stage.
 The API can change between commits.
-CSV input, column operations and aggregation are not in the library yet.
+The library has CSV input and output, column selection, sorting, statistics, group-by and joins.
+It has no date type, categorical type or CSV read options yet.
 [Internals: known issues](internals.md#known-issues) lists the current bugs and limits.
 
 ## License

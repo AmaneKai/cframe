@@ -74,6 +74,15 @@ DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name)
     }
 
     for (size_t c = 0; c < df->ncols; ++c) {
+        const char *other = df_col_name(df->cols[c]);
+        if (*new_name && strcmp(old_name, new_name) != 0 && other && strcmp(other, new_name) == 0) {
+            df__set_error("df_rename: column '%s' already exists", new_name);
+            df__fail(df);
+            return false;
+        }
+    }
+
+    for (size_t c = 0; c < df->ncols; ++c) {
         df_col_hdr *hdr = df__hdr(df->cols[c]);
         if (!hdr->name || strcmp(hdr->name, old_name) != 0)
             continue;
@@ -89,6 +98,7 @@ DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name)
         return true;
     }
 
+    df__set_error("df_rename: no column '%s'", old_name);
     df__fail(df);
     return false;
 }
@@ -161,6 +171,7 @@ DF_API bool df__drop_nulls(df_t *df, const char *const *names, size_t nnames)
             }
         }
         if (!found) {
+            df__set_error("df_drop_nulls: no column '%s'", names[i] ? names[i] : "(null)");
             DF_FREE(targets);
             df__fail(df);
             return false;
@@ -292,6 +303,9 @@ DF_API bool df__select(df_t *df, const char *const *names, size_t nnames)
     for (size_t i = 0; i < nnames; ++i) {
         size_t idx = df__find_col_idx(df, names[i]);
         if (idx == SIZE_MAX || kept[idx]) {
+            df__set_error(idx == SIZE_MAX ? "df_select: no column '%s'"
+                                          : "df_select: column '%s' is listed twice",
+                          names[i] ? names[i] : "(null)");
             DF_FREE(next);
             DF_FREE(kept);
             df__fail(df);
@@ -330,6 +344,7 @@ DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames)
     for (size_t i = 0; i < nnames; ++i) {
         size_t idx = df__find_col_idx(df, names[i]);
         if (idx == SIZE_MAX) {
+            df__set_error("df_drop: no column '%s'", names[i] ? names[i] : "(null)");
             DF_FREE(drop);
             df__fail(df);
             return false;
@@ -520,6 +535,7 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
 {
     size_t key_idx = df__find_col_idx(df, col_name);
     if (key_idx == SIZE_MAX) {
+        df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
         df__fail(df);
         return false;
     }

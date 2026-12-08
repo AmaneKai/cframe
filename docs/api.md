@@ -15,6 +15,10 @@ Do not call private names. They can change without notice.
 - [Read a column](#read-a-column)
 - [Nulls](#nulls)
 - [Print](#print)
+- [Errors](#errors)
+- [CSV](#csv)
+- [Select, sort and reshape](#select-sort-and-reshape)
+- [Statistics, group-by and joins](#statistics-group-by-and-joins)
 - [Memory and ownership](#memory-and-ownership)
 
 ## Core ideas
@@ -143,8 +147,7 @@ df_push(score, 77.5);
 df_add(df, "score", score);
 ```
 
-Warning: `df_add` does not check for a duplicate name.
-`df_col` returns the first column with a matching name.
+`df_add` refuses a name that another column already has. Only an empty name can repeat.
 
 ### `bool df_add_series(df, name, T, ...)`
 
@@ -182,7 +185,8 @@ Returns `NULL` in these cases:
 - No column has that name.
 - The column type is not `T`.
 
-If two columns have the same name, `df_col` checks only the first one.
+`df_error()` then says which case it was.
+A CSV integer column holds `int64_t`. Read it as `int64_t`, not as `int` or `long`.
 
 ```c
 double *score = df_col(df, "score", double);
@@ -306,6 +310,8 @@ if (!df_push(prices, 9.99)) {
 ```
 
 If `val` is the word `DF_NULL`, `df_push` adds a null.
+`DF_NULL` must be the whole value. A value such as `x ? DF_NULL : 7` is refused,
+because CFrames cannot see which branch ran. Use `df_push_null` in one branch instead.
 
 ```c
 int64_t *age = NULL;
@@ -429,6 +435,27 @@ df_set_null(age, 1);   /* Row 1 is now null. */
 Always check `df_is_null(col, i)` before you use a value.
 A null row holds zero bytes, so `col[i]` reads as `0` or `NULL`.
 
+Warning: this also applies in `df_filter`.
+`df_filter(df, i, age[i] < 18)` keeps the rows where `age` is null.
+Write `!df_is_null(age, i) && age[i] < 18` to drop them.
+
+### `df_set(col, row, val)`
+
+Changes one row that exists. Returns `true` on success.
+It works on a column in a dataframe.
+
+```c
+df_set(age, 1, 40);            /* The row is no longer null. */
+df_set(name, 0, "bob");        /* The column stores a copy and frees the old string. */
+df_set(age, 2, DF_NULL);       /* The row becomes null. */
+```
+
+- `df_set` returns `false` if the row is past the end or the pointer type is wrong.
+- The macro uses `row` more than once. Do not pass an expression such as `i++`.
+- Warning: do not assign with `=` to a string column or to a null row.
+  `name[0] = "bob"` makes `df_free` free a string literal, and the program crashes.
+  `age[1] = 40` leaves a null row null.
+
 ## Print
 
 ### `void df_print(const df_t *df, size_t max_rows)`
@@ -452,6 +479,84 @@ The last line shows the full row count and the column count.
 
 Very large floating-point values print in short exponent form.
 A value of 10^15 or more, or of -10^15 or less, prints like `1e+100`.
+
+## Errors
+
+### `const char *df_error(void)`
+
+Returns a message about the latest failure in this thread, or `""` if there was none.
+Read it only after a function reports a failure. A later success does not clear it.
+Allocation failures do not always set a message.
+
+## CSV
+
+### `df_t *df_read_csv(const char *path)`
+### `df_t *df_read_csv_mem(const char *buf, size_t len)`
+
+Reads comma-separated text with a header row. Returns `NULL` on failure.
+
+- Each column becomes `int64_t`, `double` or `char *`, from all of its values.
+- An unquoted empty field, `null`, `na`, `n/a` or `nan` is a null.
+- A quoted value is always a string.
+- An integer too big for `int64_t` keeps its column as strings.
+- A short row gets nulls for the missing fields.
+- With one column, an empty line is a null row. Otherwise CFrames skips empty lines.
+
+The read fails for a quote that never closes, text after a closing quote,
+a row with more non-empty fields than the header, or a repeated header name.
+
+Warning: unquoted values are converted. `00501` becomes the number 501,
+and the country code `NA` becomes a null.
+
+### `bool df_write_csv(const df_t *df, const char *path)`
+
+Writes the dataframe. Returns `false` on failure.
+CFrames quotes a string that would read back as a number or a null,
+and writes floats with enough digits to keep their value.
+
+A round trip does not keep these:
+
+- The exact type: every integer reads back as `int64_t`, `bool` as 0 or 1, `float` as `double`.
+- A column with only nulls, which reads back as `char *`.
+- A float NaN, which reads back as a null.
+
+## Select, sort and reshape
+
+| Call | Effect |
+|---|---|
+| `df_select(df, "a", "b")` | Keeps these columns, in this order. |
+| `df_drop(df, "a")` | Removes columns. |
+| `df_rename(df, "old", "new")` | Renames a column. The new name must be free. |
+| `df_head(df, n)`, `df_tail(df, n)`, `df_slice(df, offset, count)` | Keeps a range of rows. |
+| `df_sort(df, "a", DF_ASC)` | Sorts by one column. The sort is stable. Nulls come last. |
+| `df_drop_nulls(df, "a")`, `df_drop_any_null(df)` | Removes rows with nulls. |
+| `df_fill_null(col, val)` | Replaces every null in a column. |
+| `df_clone(df)` | Returns a deep copy. |
+
+These functions change the dataframe in place, except `df_clone`.
+
+## Statistics, group-by and joins
+
+`df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max` and `df_col_std` return a `double`.
+They skip nulls and NaN.
+`df_col_std` is the sample standard deviation (it divides by n - 1).
+It returns NaN for fewer than two values.
+`df_describe(df)` prints these for every column.
+
+```c
+df_groupby(df, "city", df_count("n"), df_sum("price", "total"), df_mean("price", "avg"));
+```
+
+`df_groupby` replaces the dataframe with one row per key, in order of first appearance.
+Null keys form their own group. Each alias must differ from the key and from other aliases.
+
+```c
+df_t *all = df_join(users, orders, "id", DF_JOIN_LEFT);   /* or DF_JOIN_INNER */
+```
+
+`df_join` returns a new dataframe, or `NULL` on failure.
+Integer keys of different widths match by value.
+A right column with a taken name gets `_right`, then `_right2`, and so on.
 
 ## Memory and ownership
 

@@ -79,6 +79,7 @@ The header has these fields:
 | `is_uns` | `true` if the elements are an unsigned integer type or `bool`. `df_print` reads this flag. |
 | `in_frame` | `true` if a dataframe owns the column. A push or `df_col_free` is then refused. |
 | `type` | The element type, a `df_type` value. `df_col` and the push macros check it. |
+| `pending` | Used by `df_set`: the old string, kept until the new value is stored. |
 | `data` | A flexible array member. The elements start here. |
 
 `data` uses `alignas(max_align_t)`.
@@ -168,6 +169,9 @@ A wrapper expands `DF_NULL` to `00000000` before it passes the values on.
 
 Clang treats `00000000` as a literal zero.
 So `DF_NULL` in a pointer series and `{DF_NULL}` in a struct series cause no warnings.
+
+`df__text_hides_null` looks for `00000000` as a part of a larger value, such as a ternary.
+`df_push`, `df_series` and `df_set` refuse such a value. Values with braces are not checked.
 
 ## The failed flag
 
@@ -306,13 +310,13 @@ Python joins two strings with no comma between them into one name.
 
 ## Known issues
 
-No bugs are known now.
 These limits are part of the design:
 
 1. **The text `00000000` always means `DF_NULL`.**
    A real zero written with eight digits becomes a null. Write `0` instead.
 2. **`df_ok` does not say which operation failed.**
    It reports only that at least one operation failed. The flag never clears.
+   `df_error` holds the message of the latest failure.
 3. **`df__keep_rows` does not shrink memory by itself.**
    Shrinking moves the columns, and `df_filter` promises that column pointers stay valid.
    Call `df_shrink` when you want the memory back.

@@ -82,8 +82,10 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
     if (h->is_flt) {
         double v = (h->elem_size == 8) ? *(const double *)p : (double)*(const float *)p;
         double mag = v < 0 ? -v : v;
-        /* %.2f of a huge value needs up to 312 characters: use %g instead. */
-        snprintf(num_buf, cap, mag < 1e15 ? "%.2f" : "%.6g", v);
+        /* %.2f of a huge value needs up to 312 characters: use %g instead.
+         * %.2f also shows a small value as 0.00. */
+        const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
+        snprintf(num_buf, cap, fmt, v);
         return num_buf;
     }
 
