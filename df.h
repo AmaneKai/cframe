@@ -125,6 +125,20 @@
 #  endif
 #endif
 
+/* Names that start with df__ are private. They are declared at the end of this
+ * file; some macros below use them. */
+
+/* ==================== Types ==================== */
+
+/* A dataframe: a list of named columns of the same length. Read the fields if
+ * you need them, but do not change them. */
+typedef struct {
+    void **cols;
+    size_t ncols;
+    size_t cols_cap;
+    bool failed;          /* see df_ok */
+} df_t;
+
 /* The element type of a column. All other types, such as structs, are DF_T_OTHER. */
 typedef enum {
     DF_T_OTHER, DF_T_BOOL, DF_T_CHAR, DF_T_SCHAR, DF_T_UCHAR,
@@ -140,6 +154,8 @@ typedef union {
     void      (*fn)(void);
 } df__max_align;
 
+/* The hidden header in front of element 0 of every column. Use the macros in
+ * "Read a column" instead of these fields. */
 typedef struct {
     char    *name;
     size_t   len;
@@ -159,72 +175,64 @@ typedef struct {
     alignas(df__max_align) char data[];
 } df_col_hdr;
 
-typedef struct {
-    void **cols;
-    size_t ncols;
-    size_t cols_cap;
-    bool failed;
-} df_t;
+/* ==================== Errors ==================== */
 
-typedef enum {
-    DF_ASC  = 0,
-    DF_DESC = 1
-} df_order;
+/* Why the latest failure in this thread happened. A later success does not
+ * clear it, so read it only after a function reports a failure. */
+DF_API const char *df_error(void);
+
+/* False if df is NULL, or if any change to it has failed. The mark never
+ * clears, so you can run several steps and check once at the end. */
+DF_API bool   df_ok(const df_t *df);
+
+/* ==================== Make and free ==================== */
 
 DF_API df_t  *df_new(void);
-DF_API void   df_free(df_t *df);
-DF_API size_t df_nrows(const df_t *df);
-DF_API void  *df__col_find(const df_t *df, const char *name, df_type type, size_t elem_size);
-DF_API void  *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_size);
-DF_API void   df_print(const df_t *df, size_t max_rows);
-DF_API bool   df_set_null(void *col, size_t row);
-DF_API bool   df_ok(const df_t *df);
-DF_API bool   df_shrink(df_t *df);
-DF_API void   df__fail(df_t *df);
-DF_API const char *df_error(void);
-DF_API void   df__set_error(const char *fmt, ...);
-DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
-                              const char *val_text);
-DF_API bool   df__set_commit(void *col, bool is_str, const char *val_text);
-DF_API bool   df__add_series(df_t *df, const char *name, void *col);
+DF_API void   df_free(df_t *df);          /* frees the columns too; NULL is fine */
 
-DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
-DF_API void  *df__col_push_null(void *col, size_t elem_size);
-DF_API char **df__col_push_str(char **col, const char *s);
-DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool is_flt, bool is_uns);
-DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
-                                    bool is_flt, bool is_uns);
-DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
-DF_API void   df__col_free(void *col);
-DF_API void   df__col_release(void *col_ptr);
-DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
-DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
-                              size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
-DF_API df_t  *df__from_cols(void *const *cols, size_t ncols);
-DF_API void   df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
+/* A copy that you free and can change on its own. NULL on failure. It shares the
+ * text of its strings with the original, which uses little memory. */
+DF_API df_t  *df_clone(const df_t *df);
 
-DF_API bool df_slice(df_t *df, size_t offset, size_t count);
-DF_API bool df_head(df_t *df, size_t n);
-DF_API bool df_tail(df_t *df, size_t n);
-DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name);
+/* A new column from a list of values; DF_NULL marks a missing one. NULL on
+ * failure. Pass it to df_from or df_add, or free it with df_col_free. */
+#define df_series(name, T, ...) \
+    ((T *)df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \
+                    sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T), \
+                    df__type(*(const T *)0), df__is_str(*(const T *)0), df__is_flt(*(const T *)0), \
+                    df__is_uns(*(const T *)0)))
 
-DF_API bool   df_drop_any_null(df_t *df);
-DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
-DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
-DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
-DF_API size_t df__first_null(const void *col);
-DF_API bool   df__fill_commit(void *col, const char *val_text);
+/* A dataframe from named columns, which it then owns. NULL on failure, and the
+ * columns are freed then. */
+#define df_from(...) \
+    df__from_cols((void *const[]){ __VA_ARGS__ }, \
+                  sizeof((void *const[]){ __VA_ARGS__ }) / sizeof(void *))
 
-DF_API bool df__select(df_t *df, const char *const *names, size_t nnames); 
-DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames);
-DF_API df_t *df_clone(const df_t *df);
+#define DF_NULL 00000000   /* write it as the whole value, never inside an expression */
 
-DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
+/* Add a value to a column that no dataframe owns; start with a NULL pointer.
+ * False if memory runs out. The column can move, and `a` is evaluated more than
+ * once: pass a plain variable. A wrong type or an owned column calls DF_ASSERT. */
+#define df_push(a, val) \
+    df__ok(df__col_prepare(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a))) \
+        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), DF__STR(val))) \
+        : false)
 
-DF_API bool   df_write_csv(const df_t *df, const char *path);
-DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
-DF_API df_t  *df_read_csv(const char *path);
+#define df_push_null(a) \
+    df__col_push_null_ptr(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
 
+/* Free a column that no dataframe owns, and set the pointer to NULL. */
+#define df_col_free(a) df__col_release(&(a))
+
+/* ==================== Files ==================== */
+
+/* Every reader returns a new dataframe that you free, or NULL on failure. */
+
+/* Read a CSV or Parquet file. The first bytes of the file decide. */
+DF_API df_t  *df_read(const char *path);
+
+/* CSV: a column becomes int64_t, double or char *, from all of its values. The
+ * path versions need a regular file; use the _mem versions for other input. */
 typedef enum {
     DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
     DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME
@@ -248,13 +256,20 @@ typedef struct {
     bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
 } df_csv_opts;
 
+/* Lists for the options and for the multi-column functions. */
 #define DF_COLS(...)  ((const char *const[]){ __VA_ARGS__, NULL })
 #define DF_TYPES(...) ((const df_csv_col_type[]){ __VA_ARGS__, { NULL, DF_CSV_AUTO } })
 
+DF_API df_t  *df_read_csv(const char *path);
+DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
 DF_API df_t  *df_read_csv_opts(const char *path, df_csv_opts opts);
 DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts);
 
-/* Parquet: flat columns, uncompressed or Snappy. Every field is optional. */
+/* False on failure; the file can then be incomplete. */
+DF_API bool   df_write_csv(const df_t *df, const char *path);
+
+/* Parquet: flat columns, uncompressed or Snappy (not Zstd, which polars writes
+ * by default). Columns keep their width: read an int32 column as int32_t. */
 typedef struct {
     const char *const *usecols;   /* DF_COLS(...) */
     size_t             max_rows;  /* 0 reads all rows */
@@ -264,45 +279,171 @@ DF_API df_t  *df_read_parquet(const char *path);
 DF_API df_t  *df_read_parquet_opts(const char *path, df_parquet_opts opts);
 DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts);
 
-/* Read a CSV or Parquet file. The first bytes of the file decide. */
-DF_API df_t  *df_read(const char *path);
+/* ==================== Read a column ==================== */
 
-/* "YYYY-MM-DD[ HH:MM[:SS]]" to seconds since 1970, as date columns store it. */
-DF_API bool   df_parse_time(const char *s, int64_t *out);
+/* These accept a NULL column. */
+#define df_len(a)         ((a) ? df__hdr(a)->len : 0)
+#define df_cap(a)         ((a) ? df__hdr(a)->cap : 0)
+#define df_null_count(a)  ((a) ? df__hdr(a)->null_count : 0)
+#define df_col_name(a)    ((a) ? df__hdr(a)->name : NULL)
+/* Does not check that i < df_len(a). A null row reads as 0 or NULL. */
+#define df_is_null(a, i)  ((a) && df__hdr(a)->valid && !df__hdr(a)->valid[(i)])
 
-/* Show an int64 column of seconds as a date, or as a date and time. */
-DF_API bool   df_mark_date(void *col);
-DF_API bool   df_mark_datetime(void *col);
+DF_API size_t df_nrows(const df_t *df);
 
-/* Parts of a time in seconds since 1970. Weekday: Monday is 0, Sunday is 6. */
-DF_API int    df_year(int64_t secs);
-DF_API int    df_month(int64_t secs);
-DF_API int    df_day(int64_t secs);
-DF_API int    df_hour(int64_t secs);
-DF_API int    df_minute(int64_t secs);
-DF_API int    df_second(int64_t secs);
-DF_API int    df_weekday(int64_t secs);
+/* The column as a plain array of T, still owned by df. NULL if there is no such
+ * column or it does not hold T, so check it before use. */
+#define df_col(df, name, T) \
+    ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
+#define df_col_at(df, idx, T) \
+    ((T *)df__col_at((df), (idx), df__type(*(T *)0), sizeof(T)))
 
-/* q from 0 to 1, with linear interpolation. Nulls and NaN are skipped. */
-DF_API double df_col_median(const void *col);
-DF_API double df_col_quantile(const void *col, double q);
+/* Print the first max_rows rows; 0 prints all of them. */
+DF_API void   df_print(const df_t *df, size_t max_rows);
 
-/* Exact results for integer columns. False if there is no value or on overflow. */
-DF_API bool   df_col_sum_int(const void *col, int64_t *out);
-DF_API bool   df_col_min_int(const void *col, int64_t *out);
-DF_API bool   df_col_max_int(const void *col, int64_t *out);
+/* ==================== Change values ==================== */
 
-/* ASCII only. They change a string column in place. */
+/* Change one row that exists, also in a dataframe. DF_NULL makes it null; any
+ * other value clears the null. Use this, not "=", for a string or a null row.
+ * False if the row is past the end or the type is wrong. */
+#define df_set(col, row, val) \
+    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
+        ? ((col)[df__hdr(col)->pending_row] = (val), \
+           df__set_commit((col), df__is_str(*(col)), DF__STR(val))) \
+        : false)
+
+DF_API bool   df_set_null(void *col, size_t row);
+
+/* Replace every null in a column. DF_NULL is not allowed as the value. */
+#define df_fill_null(col, val) \
+    df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
+        ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
+        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)))
+
+/* Change a string column in place. ASCII only. */
 DF_API bool   df_str_trim(void *col);
 DF_API bool   df_str_lower(void *col);
 DF_API bool   df_str_upper(void *col);
 
+/* ==================== Rows ==================== */
+
+/* These change df in place. On failure they return false and df_ok(df) becomes
+ * false. */
+
+/* Keep the rows where expr is true; i is the row number. Column pointers stay
+ * valid. A null reads as 0, so test df_is_null in expr. Check df_ok after. */
+#define df_filter(df, i, expr) \
+    do { \
+        size_t *_df_keep = NULL; \
+        bool _df_ok = true; \
+        size_t _df_n = df_nrows(df); /* before i exists: df may name a variable i */ \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
+            if (expr) _df_ok = df_push(_df_keep, i); \
+        } \
+        if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
+        else df__fail(df); \
+        df_col_free(_df_keep); \
+    } while (0)
+
+DF_API bool   df_slice(df_t *df, size_t offset, size_t count);
+DF_API bool   df_head(df_t *df, size_t n);
+DF_API bool   df_tail(df_t *df, size_t n);
+
+typedef enum {
+    DF_ASC  = 0,
+    DF_DESC = 1
+} df_order;
+
+typedef struct {
+    const char *col;
+    df_order    order;
+} df_sort_key;
+
+/* Sorting keeps the order of equal rows and puts nulls last. No row moves if it
+ * fails. */
+DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
+
+#define df_asc(col)  ((df_sort_key){ (col), DF_ASC })
+#define df_desc(col) ((df_sort_key){ (col), DF_DESC })
+
+/* Sort by several columns. The first key is the most important. */
+#define df_sort_by(df, ...) \
+    df__sort_by((df), (const df_sort_key[]){ __VA_ARGS__ }, \
+                sizeof((const df_sort_key[]){ __VA_ARGS__ }) / sizeof(df_sort_key))
+
+DF_API bool   df_drop_any_null(df_t *df);
+#define df_drop_nulls(df, ...) \
+    df__drop_nulls((df), (const char *const[]){ __VA_ARGS__ }, \
+                   sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+/* Free the memory that removed rows left behind. This moves the columns: get
+ * your column pointers again with df_col. A failure loses nothing and does not
+ * change df_ok. */
+DF_API bool   df_shrink(df_t *df);
+
+/* ==================== Columns ==================== */
+
+/* These change df in place. On failure they return false and df_ok(df) becomes
+ * false. A name can be used once. */
+
+/* Move a column into df under this name. df then owns it: do not push to it or
+ * free it. On failure it is still yours. */
+#define df_add(df, name, col) \
+    df__add_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+                df__type(df__elem(col)))
+
+/* df_series and df_add in one step. */
+#define df_add_series(df, name, T, ...) \
+    df__add_series((df), (name), df_series((name), T, __VA_ARGS__))
+
+/* Add a column computed row by row; i is the row number. Check df_ok after.
+ * df_derive_where makes the row null where cond is false. */
+#define df_derive_where(df, name, T, i, cond, expr) \
+    do { \
+        size_t _df_n = df_nrows(df); \
+        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
+        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) \
+            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
+        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+    } while (0)
+
+#define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+
+/* Keep only these columns, in this order, or remove these columns. */
+#define df_select(df, ...) \
+    df__select((df), (const char *const[]){ __VA_ARGS__ }, \
+               sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+#define df_drop(df, ...) \
+    df__drop((df), (const char *const[]){ __VA_ARGS__ }, \
+             sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
+
+/* ==================== Statistics ==================== */
+
+/* Nulls and NaN are skipped. For a column that is not numeric, the sum is 0 and
+ * the others are NaN. */
 DF_API double df_col_sum(const void *col);
 DF_API double df_col_mean(const void *col);
 DF_API double df_col_min(const void *col);
 DF_API double df_col_max(const void *col);
-DF_API double df_col_std(const void *col);
+DF_API double df_col_std(const void *col);       /* sample: divides by n - 1 */
+DF_API double df_col_median(const void *col);
+DF_API double df_col_quantile(const void *col, double q);   /* q from 0 to 1 */
+
+/* Exact results for integer columns; the double versions round above 2^53.
+ * False on overflow, and for min and max when there is no value. */
+DF_API bool   df_col_sum_int(const void *col, int64_t *out);
+DF_API bool   df_col_min_int(const void *col, int64_t *out);
+DF_API bool   df_col_max_int(const void *col, int64_t *out);
+
 DF_API void   df_describe(const df_t *df);
+
+/* ==================== Group and join ==================== */
 
 typedef enum {
     DF_AGG_COUNT,
@@ -319,37 +460,76 @@ typedef enum {
 typedef struct {
     const char *col;
     df_agg_op   op;
-    const char *alias;
+    const char *alias;    /* the name of the result column */
 } df_agg;
 
-DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);
+/* df_count counts rows; df_count_col counts the values that are not null. The
+ * _int forms give exact int64_t results. */
+#define df_count(alias)          ((df_agg){ NULL,  DF_AGG_COUNT,   (alias) })
+#define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
+#define df_sum(col, alias)       ((df_agg){ (col), DF_AGG_SUM,     (alias) })
+#define df_mean(col, alias)      ((df_agg){ (col), DF_AGG_MEAN,    (alias) })
+#define df_min(col, alias)       ((df_agg){ (col), DF_AGG_MIN,     (alias) })
+#define df_max(col, alias)       ((df_agg){ (col), DF_AGG_MAX,     (alias) })
+#define df_median(col, alias)    ((df_agg){ (col), DF_AGG_MEDIAN,  (alias) })
+#define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
+#define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
+#define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
+
+/* Group by one or more columns into a new dataframe that you free; df does not
+ * change. NULL on failure. Groups keep the order of first appearance, and null
+ * keys form a group. */
+#define df_summarize(df, keys, ...) \
+    df__summarize((df), (keys), (const df_agg[]){ __VA_ARGS__ }, \
+                  sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
+
+/* The same with one key, but it REPLACES df with the result: the old columns
+ * and your pointers to them are gone. */
+#define df_groupby(df, key_col, ...) \
+    df__groupby((df), (key_col), (const df_agg[]){ __VA_ARGS__ }, \
+                sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
 
 typedef enum {
     DF_JOIN_INNER = 0,
     DF_JOIN_LEFT  = 1
 } df_join_how;
 
+/* A new dataframe that you free; NULL on failure. Null keys never match. A right
+ * column with a taken name gets "_right". */
 DF_API df_t  *df_join(const df_t *left, const df_t *right,
                       const char *key_col, df_join_how how);
-DF_API df_t  *df__join_on(const df_t *left, const df_t *right,
-                          const char *const *keys, df_join_how how);
-DF_API df_t  *df__summarize(const df_t *df, const char *const *keys,
-                            const df_agg *aggs, size_t naggs);
+#define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))
 
-typedef struct {
-    const char *col;
-    df_order    order;
-} df_sort_key;
+/* ==================== Dates ==================== */
 
-DF_API bool   df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys);
+/* A date column is an int64_t column of seconds since 1970, with no time zone. */
+
+/* "YYYY-MM-DD[ HH:MM[:SS]][Z or +HH:MM]" to seconds. False if it is not that. */
+DF_API bool   df_parse_time(const char *s, int64_t *out);
+
+/* Show an int64_t column of seconds as a date, or as a date and time. */
+DF_API bool   df_mark_date(void *col);
+DF_API bool   df_mark_datetime(void *col);
+
+/* Parts of a time in seconds. Weekday: Monday is 0, Sunday is 6. */
+DF_API int    df_year(int64_t secs);
+DF_API int    df_month(int64_t secs);
+DF_API int    df_day(int64_t secs);
+DF_API int    df_hour(int64_t secs);
+DF_API int    df_minute(int64_t secs);
+DF_API int    df_second(int64_t secs);
+DF_API int    df_weekday(int64_t secs);
+
+/* ============================================================================
+ *  Private. Nothing below is part of the API; it can change at any time.
+ * ============================================================================ */
+
+DF_API void   df__set_error(const char *fmt, ...);
+DF_API void   df__fail(df_t *df);
 static inline bool df__ok(bool ok) { return ok; }
 
+/* Types of values, found at compile time. */
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
-#define df_len(a)         ((a) ? df__hdr(a)->len : 0)
-#define df_cap(a)         ((a) ? df__hdr(a)->cap : 0)
-#define df_null_count(a)  ((a) ? df__hdr(a)->null_count : 0)
-#define df_col_name(a)    ((a) ? df__hdr(a)->name : NULL)
-#define df_is_null(a, i)  ((a) && df__hdr(a)->valid && !df__hdr(a)->valid[(i)])
 
 #define df__type(x) _Generic((x), \
     bool: DF_T_BOOL, char: DF_T_CHAR, signed char: DF_T_SCHAR, \
@@ -359,39 +539,17 @@ static inline bool df__ok(bool ok) { return ok; }
     unsigned long long: DF_T_ULLONG, float: DF_T_FLOAT, double: DF_T_DOUBLE, \
     char *: DF_T_STR, const char *: DF_T_STR, default: DF_T_OTHER)
 
-#define df_col(df, name, T) \
-    ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
-#define df_col_at(df, idx, T) \
-    ((T *)df__col_at((df), (idx), df__type(*(T *)0), sizeof(T)))
-
 #define df__is_flt(x)     _Generic((x), float: true, double: true, default: false)
 #define df__is_str(x)     _Generic((x), char *: true, const char *: true, default: false)
 #define df__is_uns(x)     _Generic((x), bool: true, unsigned char: true, unsigned short: true, \
                                   unsigned int: true, unsigned long: true, \
                                   unsigned long long: true, default: false)
 
-#define DF_NULL 00000000
-
+/* The value as text, after macro expansion, so DF_NULL can be recognised. */
 #define DF__STR_I(...) #__VA_ARGS__
 #define DF__STR(...)   DF__STR_I(__VA_ARGS__)
 
-#define df_push(a, val) \
-    df__ok(df__col_prepare(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a))) \
-        ? ((a)[df__hdr(a)->len] = (val), df__col_commit((a), df__is_str(*(a)), DF__STR(val))) \
-        : false)
-
-#define df_push_null(a) \
-    df__col_push_null_ptr(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
-
-#define df_col_free(a) df__col_release(&(a))
-
-/* Change one row that exists. DF_NULL makes it null; any other value clears the null. */
-#define df_set(col, row, val) \
-    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
-        ? ((col)[df__hdr(col)->pending_row] = (val), \
-           df__set_commit((col), df__is_str(*(col)), DF__STR(val))) \
-        : false)
-
+/* df_add accepts a typed column pointer or a void * one. */
 typedef struct { char unused; } df__untyped;
 
 #define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, \
@@ -399,102 +557,47 @@ typedef struct { char unused; } df__untyped;
 #define df__is_void(col) _Generic((col), void *: true, const void *: true, default: false)
 #define df__col_arg(col) _Generic((col), const void *: (void *)(col), default: (col))
 
-#define df_add(df, name, col) \
-    df__add_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
-                df__type(df__elem(col)))
-
-#define df_series(name, T, ...) \
-    ((T *)df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \
-                    sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T), sizeof(T), \
-                    df__type(*(const T *)0), df__is_str(*(const T *)0), df__is_flt(*(const T *)0), \
-                    df__is_uns(*(const T *)0)))
-
-#define df_add_series(df, name, T, ...) \
-    df__add_series((df), (name), df_series((name), T, __VA_ARGS__))
-
-#define df_from(...) \
-    df__from_cols((void *const[]){ __VA_ARGS__ }, \
-                  sizeof((void *const[]){ __VA_ARGS__ }) / sizeof(void *))
-
-#define df_filter(df, i, expr) \
-    do { \
-        size_t *_df_keep = NULL; \
-        bool _df_ok = true; \
-        size_t _df_n = df_nrows(df); /* before i exists: df may name a variable i */ \
-        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
-            if (expr) _df_ok = df_push(_df_keep, i); \
-        } \
-        if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
-        else df__fail(df); \
-        df_col_free(_df_keep); \
-    } while (0)
-
+/* Columns */
+DF_API void  *df__col_find(const df_t *df, const char *name, df_type type, size_t elem_size);
+DF_API void  *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_size);
+DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
 DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
+DF_API void  *df__col_push_null(void *col, size_t elem_size);
+DF_API char **df__col_push_str(char **col, const char *s);
+DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool is_flt, bool is_uns);
+DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
+                                    bool is_flt, bool is_uns);
+DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
+DF_API void   df__col_free(void *col);
+DF_API void   df__col_release(void *col_ptr);
+DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
+                              size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
 
-/* Add a column computed row by row. The row is null where cond is false. */
-#define df_derive_where(df, name, T, i, cond, expr) \
-    do { \
-        size_t _df_n = df_nrows(df); \
-        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
-        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
-        for (size_t i = 0; _df_ok && i < _df_n; i++) \
-            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
-        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
-        else df__fail(df); \
-        if (!_df_ok) df_col_free(_df_new); \
-    } while (0)
+/* Dataframes */
+DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
+DF_API bool   df__add_series(df_t *df, const char *name, void *col);
+DF_API df_t  *df__from_cols(void *const *cols, size_t ncols);
+DF_API void   df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
+DF_API bool   df__select(df_t *df, const char *const *names, size_t nnames);
+DF_API bool   df__drop(df_t *df, const char *const *names, size_t nnames);
+DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
+DF_API bool   df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys);
 
-#define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+/* df_set and df_fill_null */
+DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
+                            const char *val_text);
+DF_API bool   df__set_commit(void *col, bool is_str, const char *val_text);
+DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
+DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
+DF_API size_t df__first_null(const void *col);
+DF_API bool   df__fill_commit(void *col, const char *val_text);
 
-#define df_drop_nulls(df, ...) \
-    df__drop_nulls((df), (const char *const[]){ __VA_ARGS__ }, \
-                   sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
-
-#define df_fill_null(col, val) \
-    df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
-        ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
-        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)))
-
-#define df_select(df, ...) \
-    df__select((df), (const char *const[]){ __VA_ARGS__ }, \
-               sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
-
-#define df_drop(df, ...) \
-    df__drop((df), (const char *const[]){ __VA_ARGS__ }, \
-             sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
-
-
-#define df_count(alias)     ((df_agg){ NULL,  DF_AGG_COUNT, (alias) })
-#define df_sum(col, alias)  ((df_agg){ (col), DF_AGG_SUM,   (alias) })
-#define df_mean(col, alias) ((df_agg){ (col), DF_AGG_MEAN,  (alias) })
-#define df_min(col, alias)  ((df_agg){ (col), DF_AGG_MIN,   (alias) })
-#define df_max(col, alias)  ((df_agg){ (col), DF_AGG_MAX,   (alias) })
-
-#define df_median(col, alias)    ((df_agg){ (col), DF_AGG_MEDIAN,  (alias) })
-#define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
-#define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
-#define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
-#define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
-
-/* Group by one or more columns into a new dataframe. df does not change. */
-#define df_summarize(df, keys, ...) \
-    df__summarize((df), (keys), (const df_agg[]){ __VA_ARGS__ }, \
-                  sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
-
-#define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))
-
-#define df_asc(col)  ((df_sort_key){ (col), DF_ASC })
-#define df_desc(col) ((df_sort_key){ (col), DF_DESC })
-
-/* Sort by several columns. The first key is the most important. */
-#define df_sort_by(df, ...) \
-    df__sort_by((df), (const df_sort_key[]){ __VA_ARGS__ }, \
-                sizeof((const df_sort_key[]){ __VA_ARGS__ }) / sizeof(df_sort_key))
-
-#define df_groupby(df, key_col, ...) \
-    df__groupby((df), (key_col), (const df_agg[]){ __VA_ARGS__ }, \
-                sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
-
+/* Group and join */
+DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);
+DF_API df_t  *df__summarize(const df_t *df, const char *const *keys,
+                            const df_agg *aggs, size_t naggs);
+DF_API df_t  *df__join_on(const df_t *left, const df_t *right,
+                          const char *const *keys, df_join_how how);
 
 #endif /* DF_API_H */
 
