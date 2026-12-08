@@ -19,7 +19,8 @@ jobs:
         include:
           - { os: ubuntu-latest, cc: gcc }
           - { os: ubuntu-latest, cc: clang }
-          - { os: macos-latest,  cc: clang }
+          # A fixed version: jobs for macos-latest can wait a long time for a runner.
+          - { os: macos-15,      cc: clang }
 
     steps:
       - uses: actions/checkout@v4
