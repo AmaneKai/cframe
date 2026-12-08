@@ -242,6 +242,8 @@ typedef struct {
     int64_t data_off;
     int64_t dict_off;
     bool    has_dict;
+    uint8_t min[8], max[8];      /* the recorded bounds of the values, as stored */
+    uint8_t min_len, max_len;
 } df__pq_chunk;
 
 typedef struct {
@@ -359,6 +361,25 @@ static bool df__pq_element(df__tr *t, df__pq_el *e)
     return true;
 }
 
+/* Statistics: fields 5 and 6 are max_value and min_value. */
+static void df__pq_statistics(df__tr *t, df__pq_chunk *c)
+{
+    int last = 0, type, id;
+    while (df__tr_field(t, &last, &type, &id)) {
+        const uint8_t *s;
+        size_t n;
+        if ((id == 5 || id == 6) && type == DF__TR_BINARY) {
+            if (df__tr_binary(t, type, &s, &n) && (n == 4 || n == 8)) {
+                memcpy(id == 5 ? c->max : c->min, s, n);
+                if (id == 5) c->max_len = (uint8_t)n;
+                else         c->min_len = (uint8_t)n;
+            }
+        } else {
+            df__tr_skip(t, type);
+        }
+    }
+}
+
 static void df__pq_col_meta(df__tr *t, df__pq_chunk *c)
 {
     int last = 0, type, id;
@@ -371,6 +392,10 @@ static void df__pq_col_meta(df__tr *t, df__pq_chunk *c)
         case 7:  c->comp_size = df__tr_int(t, type); break;
         case 9:  c->data_off = df__tr_int(t, type); break;
         case 11: c->dict_off = df__tr_int(t, type); c->has_dict = true; break;
+        case 12:
+            if (type == DF__TR_STRUCT) df__pq_statistics(t, c);
+            else df__tr_skip(t, type);
+            break;
         default: df__tr_skip(t, type);
         }
     }
@@ -1363,7 +1388,8 @@ typedef struct {
     df__pq_meta     m;
     df__pq_col     *cols;
     size_t          nfields, nleaves;
-    size_t          ngroups;          /* the row groups to read */
+    size_t          ngroups;          /* the row groups to read end here */
+    size_t          first_group;      /* and start here (reading in parts) */
     uint64_t        nrows;
 } df__pq_file;
 
@@ -1459,6 +1485,34 @@ static bool df__pq_select(df__pq_file *f)
 }
 
 /* Count the rows of the row groups to read, and give each column its room. */
+/* Choose the CFrames type of every used column. */
+static bool df__pq_check_types(df__pq_file *f)
+{
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (!f->cols[i].use)
+            continue;
+        const char *why = df__pq_target(&f->cols[i]);
+        if (why) {
+            df__set_error("Parquet: column '%s' cannot be read: %s; leave it out with usecols",
+                          f->cols[i].name, why);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Give each used column room for f->nrows. */
+static bool df__pq_alloc_cols(df__pq_file *f)
+{
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (f->cols[i].use && !df__pq_alloc(&f->cols[i], (size_t)f->nrows)) {
+            df__set_error("out of memory");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool df__pq_prepare(df__pq_file *f)
 {
     for (; f->ngroups < f->m.ngroups && (!f->o.max_rows || f->nrows < f->o.max_rows); f->ngroups++) {
@@ -1474,21 +1528,52 @@ static bool df__pq_prepare(df__pq_file *f)
         return false;
     }
 
-    for (size_t i = 0; i < f->nfields; i++) {
-        if (!f->cols[i].use)
-            continue;
-        const char *why = df__pq_target(&f->cols[i]);
-        if (why) {
-            df__set_error("Parquet: column '%s' cannot be read: %s; leave it out with usecols",
-                          f->cols[i].name, why);
-            return false;
-        }
-        if (!df__pq_alloc(&f->cols[i], (size_t)f->nrows)) {
-            df__set_error("out of memory");
-            return false;
+    return df__pq_check_types(f) && df__pq_alloc_cols(f);
+}
+
+/* The smallest and largest value of a column chunk, as numbers that compare with
+ * the loaded column. False if the file does not record them in a usable form. */
+static bool df__pq_bounds(const df__pq_col *pc, const df__pq_chunk *c, double *lo, double *hi)
+{
+    int type = pc->el->type;
+    size_t width = type == DF__PQ_INT32 || type == DF__PQ_FLOAT ? 4
+                 : type == DF__PQ_INT64 || type == DF__PQ_DOUBLE ? 8 : 0;
+    if (!width || c->min_len != width || c->max_len != width)
+        return false;
+
+    double v[2];
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *p = k ? c->max : c->min;
+        int64_t i = width == 4 ? (int64_t)(int32_t)df__le32(p) : (int64_t)df__le64(p);
+
+        if (type == DF__PQ_FLOAT) {
+            uint32_t bits = df__le32(p);
+            float f;
+            memcpy(&f, &bits, 4);
+            v[k] = f;
+        } else if (type == DF__PQ_DOUBLE) {
+            uint64_t bits = df__le64(p);
+            memcpy(&v[k], &bits, 8);
+        } else if (pc->target == DF__PT_DATE) {
+            v[k] = (double)(i * 86400);
+        } else if (pc->target == DF__PT_TS) {
+            int64_t secs = i / pc->ts_div;
+            if (i % pc->ts_div < 0) secs--;
+            v[k] = (double)secs;
+        } else if (pc->target == DF__PT_U32) {
+            v[k] = (double)df__le32(p);
+        } else if (pc->target == DF__PT_U64) {
+            v[k] = (double)df__le64(p);
+        } else if (pc->target >= DF__PT_I8 && pc->target <= DF__PT_U16) {
+            v[k] = (double)i;
+        } else {
+            return false;                       /* decimals and the like */
         }
     }
-    return true;
+
+    *lo = v[0];
+    *hi = v[1];
+    return v[0] == v[0] && v[1] == v[1];
 }
 
 /* Check one column chunk's metadata, load its bytes and decode them. */
@@ -1610,7 +1695,7 @@ static bool df__pq_load_serial(df__pq_file *f)
     memset(&w, 0, sizeof(w));
     bool ok = true;
 
-    for (size_t g = 0; ok && g < f->ngroups; g++) {
+    for (size_t g = f->first_group; ok && g < f->ngroups; g++) {
         for (size_t i = 0; ok && i < f->nfields; i++) {
             if (f->cols[i].use)
                 ok = df__pq_load_chunk(f, &w, NULL, &f->cols[i], &f->m.groups[g]);
@@ -1635,7 +1720,7 @@ static void df__pq_column_task(void *ctx, size_t task, size_t worker)
     df__pq_jobs *j = (df__pq_jobs *)ctx;
     df__pq_col *pc = &j->f->cols[j->fields[task]];
 
-    for (size_t g = 0; g < j->f->ngroups; g++) {
+    for (size_t g = j->f->first_group; g < j->f->ngroups; g++) {
         if (!df__pq_load_chunk(j->f, &j->scratch[worker], &j->lock, pc, &j->f->m.groups[g])) {
             snprintf(j->errors[task], sizeof(j->errors[task]), "%s", df_error());
             return;
@@ -1694,8 +1779,13 @@ static bool df__pq_load(df__pq_file *f)
     return ok;
 }
 
+static df_t *df__pq_read_where(df__src *s, df_parquet_opts o);
+
 static df_t *df__pq_read(df__src *s, df_parquet_opts o)
 {
+    if (o.where && o.where[0].col)
+        return df__pq_read_where(s, o);
+
     df__pq_file f = { .s = s, .o = o };
     df_t *df = NULL;
 

@@ -325,6 +325,14 @@ decompresses each page (`df__snappy`), decodes the null levels and values,
 and stores them in a column that already has room for every row.
 Dictionary strings are made once and shared by every row that uses them.
 
+## Reading in parts
+
+`src/df_stream.c` holds `df_chunks`. For CSV it reads the file once to fix the column types,
+then fills one part at a time with the same row reader. For Parquet a part is a row group.
+`df__pq_bounds` turns the recorded min and max of a column chunk into numbers; a group is
+skipped only if those bounds prove that no row can pass. The `where` option of the whole-file
+readers collects the filtered parts with `df_append`.
+
 ## How to add a source file
 
 Use this procedure to add a new part of the library, for example CSV input.
@@ -365,8 +373,8 @@ These are the limits of version 0.0.1.
 
 ### Missing features
 
-- Joining tables end to end, and cross joins.
-- Pivot, melt, rolling and window functions.
+- Cross joins.
+- Pivot and melt.
 - Writing Parquet. The CSV writer writes commas only.
 - Zstd, Gzip, LZ4 and Brotli compression in Parquet, and nested Parquet columns.
 - Parquet page checksums are not checked. A damaged value in a page can load without an error.

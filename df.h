@@ -87,9 +87,11 @@
  *     function returns (df_read, df_clone, df_join, df_summarize) is yours.
  *
  *  6. WHAT IS HERE
- *     Make       df_new df_from df_series df_push df_add df_derive
+ *     Make       df_new df_from df_series df_push df_add df_derive df_append
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts] df_write_csv
- *     Rows       df_filter df_head df_tail df_slice df_sort df_sort_by
+ *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
+ *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
+ *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
  *     Nulls      df_is_null df_set_null df_fill_null df_drop_nulls
  *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
@@ -233,6 +235,27 @@ DF_API df_t  *df_clone(const df_t *df);
 /* Free a column that no dataframe owns, and set the pointer to NULL. */
 #define df_col_free(a) df__col_release(&(a))
 
+/* ==================== Conditions ==================== */
+
+/* A filter written as data, so that a reader can use it while it reads. A null
+ * (or NaN) passes no condition. A date column compares in seconds. */
+typedef enum { DF_EQ, DF_NE, DF_LT, DF_LE, DF_GT, DF_GE } df_cmp;
+
+typedef struct {
+    const char *col;
+    df_cmp      cmp;
+    double      value;     /* for a number column */
+    const char *text;      /* for a string column, else NULL */
+} df_cond;
+
+#define df_when(col, cmp, value)     ((df_cond){ (col), (cmp), (value), NULL })
+#define df_when_text(col, cmp, text) ((df_cond){ (col), (cmp), 0, (text) })
+/* All conditions must hold. */
+#define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL } })
+
+/* Keep the rows of df that pass. False on failure. */
+#define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
+
 /* ==================== Files ==================== */
 
 /* Every reader returns a new dataframe that you free, or NULL on failure. */
@@ -244,7 +267,10 @@ DF_API df_t  *df_read(const char *path);
  * path versions need a regular file; use the _mem versions for other input. */
 typedef enum {
     DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
-    DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME
+    DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME,
+    /* Smaller columns, to save memory: int8_t, int16_t, int32_t and float. A
+     * whole number that does not fit makes the read fail. */
+    DF_CSV_INT8, DF_CSV_INT16, DF_CSV_INT32, DF_CSV_FLOAT32
 } df_csv_type;
 
 typedef struct {
@@ -263,6 +289,7 @@ typedef struct {
     bool                   skip_space;   /* ignore spaces before a field */
     bool                   infer_quoted; /* find number types in quoted fields too */
     bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
+    const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
 } df_csv_opts;
 
 /* Lists for the options and for the multi-column functions. */
@@ -282,11 +309,36 @@ DF_API bool   df_write_csv(const df_t *df, const char *path);
 typedef struct {
     const char *const *usecols;   /* DF_COLS(...) */
     size_t             max_rows;  /* 0 reads all rows */
+    const df_cond     *where;     /* DF_WHERE(...): blocks that cannot match are skipped */
 } df_parquet_opts;
 
 DF_API df_t  *df_read_parquet(const char *path);
 DF_API df_t  *df_read_parquet_opts(const char *path, df_parquet_opts opts);
 DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts);
+
+/* ---------- A file in parts ---------- */
+
+/* For a file that should not be in memory all at once. Open it, take parts
+ * until NULL, then check df_chunks_ok and close:
+ *
+ *     df_chunks *it = df_chunks_csv("huge.csv", (df_csv_opts){0}, 100000);
+ *     for (df_t *part; (part = df_chunks_next(it)); df_free(part)) { ... }
+ *     if (!df_chunks_ok(it)) puts(df_error());
+ *     df_chunks_close(it);
+ *
+ * The condition columns must be among the loaded ones. max_rows counts the rows
+ * read from the file, before "where". */
+typedef struct df_chunks df_chunks;
+
+/* rows is the size of a part; 0 means 65536. The file is first read once, to
+ * give every part the same column types. NULL on failure. */
+DF_API df_chunks *df_chunks_csv(const char *path, df_csv_opts opts, size_t rows);
+/* A part is one row group of the file. */
+DF_API df_chunks *df_chunks_parquet(const char *path, df_parquet_opts opts);
+DF_API df_t      *df_chunks_next(df_chunks *it);          /* yours to free */
+DF_API bool       df_chunks_ok(const df_chunks *it);      /* false after a failure */
+DF_API size_t     df_chunks_skipped(const df_chunks *it); /* Parquet blocks not read */
+DF_API void       df_chunks_close(df_chunks *it);
 
 /* ==================== Read a column ==================== */
 
@@ -371,6 +423,16 @@ typedef struct {
 /* Sorting keeps the order of equal rows and puts nulls last. No row moves if it
  * fails. */
 DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
+
+/* Keep the n rows with the smallest (DF_ASC) or largest (DF_DESC) values, in
+ * that order. The result is the same as df_sort then df_head, without sorting
+ * every row. */
+DF_API bool   df_top(df_t *df, const char *col_name, size_t n, df_order order);
+
+/* Add the rows of `more` below the rows of df. Columns are matched by name; both
+ * must have the same names and types. An empty df (from df_new) takes them all.
+ * No row is added if it fails. */
+DF_API bool   df_append(df_t *df, const df_t *more);
 
 #define df_asc(col)  ((df_sort_key){ (col), DF_ASC })
 #define df_desc(col) ((df_sort_key){ (col), DF_DESC })
@@ -515,6 +577,37 @@ DF_API df_t  *df_join(const df_t *left, const df_t *right,
                       const char *key_col, df_join_how how);
 #define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))
 
+/* ==================== Window functions ==================== */
+
+/* One result for each row, from the rows of its group in their current order:
+ * sort first to choose the order. */
+typedef enum {
+    DF_WIN_SUM, DF_WIN_MIN, DF_WIN_MAX,
+    DF_WIN_ROW_NUMBER, DF_WIN_RANK, DF_WIN_LAG, DF_WIN_LEAD,
+    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN
+} df_window_op;
+
+typedef struct {
+    df_window_op op;
+    const char  *col;
+    size_t       n;       /* rows back, rows ahead, or the window size */
+    df_order     order;   /* for the rank */
+} df_window_spec;
+
+#define df_cumsum(col)         ((df_window_spec){ DF_WIN_SUM, (col), 0, DF_ASC })
+#define df_cummin(col)         ((df_window_spec){ DF_WIN_MIN, (col), 0, DF_ASC })
+#define df_cummax(col)         ((df_window_spec){ DF_WIN_MAX, (col), 0, DF_ASC })
+#define df_row_number()        ((df_window_spec){ DF_WIN_ROW_NUMBER, NULL, 0, DF_ASC })
+#define df_rank(col, order)    ((df_window_spec){ DF_WIN_RANK, (col), 0, (order) })
+#define df_lag(col, k)         ((df_window_spec){ DF_WIN_LAG, (col), (k), DF_ASC })
+#define df_lead(col, k)        ((df_window_spec){ DF_WIN_LEAD, (col), (k), DF_ASC })
+#define df_rolling_sum(col, w) ((df_window_spec){ DF_WIN_ROLLING_SUM, (col), (w), DF_ASC })
+#define df_rolling_mean(col, w) ((df_window_spec){ DF_WIN_ROLLING_MEAN, (col), (w), DF_ASC })
+
+/* Add the column `name`. `by` lists the group columns with DF_COLS, or is NULL
+ * for one group. Nulls and NaN give null and are not counted. False on failure. */
+DF_API bool   df_window(df_t *df, const char *name, df_window_spec spec, const char *const *by);
+
 /* ==================== Dates ==================== */
 
 /* A date column is an int64_t column of seconds since 1970, with no time zone. */
@@ -606,6 +699,9 @@ DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
 DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col, const char *val_text);
+
+/* Conditions */
+DF_API bool   df__keep_where(df_t *df, const df_cond *where);
 
 /* Group and join */
 DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);
@@ -3038,6 +3134,192 @@ DF_API bool df_str_trim(void *col)  { return df__str_apply(col, true, NULL); }
 DF_API bool df_str_lower(void *col) { return df__str_apply(col, false, tolower); }
 DF_API bool df_str_upper(void *col) { return df__str_apply(col, false, toupper); }
 
+/* ---------- the n smallest or largest rows ---------- */
+
+/* Which of two rows comes first after a sort: ties keep the row order. */
+static bool df__before(const void *col, size_t a, size_t b, df_order order)
+{
+    int c = df__cmp_elem(col, a, b, order);
+    return c ? c < 0 : a < b;
+}
+
+/* heap[0] is the row that comes last among those kept. */
+static void df__heap_down(const void *col, size_t *heap, size_t n, size_t i, df_order order)
+{
+    for (;;) {
+        size_t worst = i, l = 2 * i + 1, r = l + 1;
+        if (l < n && df__before(col, heap[worst], heap[l], order)) worst = l;
+        if (r < n && df__before(col, heap[worst], heap[r], order)) worst = r;
+        if (worst == i)
+            return;
+
+        size_t swap = heap[i]; heap[i] = heap[worst]; heap[worst] = swap;
+        i = worst;
+    }
+}
+
+DF_API bool df_top(df_t *df, const char *col_name, size_t n, df_order order)
+{
+    if (!df || df__find_col_idx(df, col_name) == SIZE_MAX) {
+        df__set_error("df_top: no column '%s'", col_name ? col_name : "(null)");
+        df__fail(df);
+        return false;
+    }
+
+    size_t nrows = df_nrows(df);
+    if (n >= nrows)
+        return df_sort(df, col_name, order);
+    if (n == 0)
+        return df_head(df, 0);
+
+    const void *col = df->cols[df__find_col_idx(df, col_name)];
+    size_t *heap = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    uint8_t *keep_flag = (uint8_t *)DF_CALLOC(nrows, 1);
+    if (!heap || !keep_flag) {
+        DF_FREE(heap);
+        DF_FREE(keep_flag);
+        df__set_error("df_top: out of memory");
+        df__fail(df);
+        return false;
+    }
+
+    for (size_t i = 0; i < n; i++)
+        heap[i] = i;
+    for (size_t i = n / 2; i-- > 0;)
+        df__heap_down(col, heap, n, i, order);
+
+    for (size_t r = n; r < nrows; r++) {
+        if (df__before(col, r, heap[0], order)) {
+            heap[0] = r;
+            df__heap_down(col, heap, n, 0, order);
+        }
+    }
+
+    /* Keep those rows in their old order, then sort the few that are left. */
+    for (size_t i = 0; i < n; i++)
+        keep_flag[heap[i]] = 1;
+    size_t k = 0;
+    for (size_t r = 0; r < nrows; r++) {
+        if (keep_flag[r])
+            heap[k++] = r;
+    }
+    df__keep_rows(df, heap, n);
+
+    DF_FREE(heap);
+    DF_FREE(keep_flag);
+    return df_sort(df, col_name, order);
+}
+
+/* ---------- rows of one dataframe below another ---------- */
+
+static void *df__col_clone(const void *src);
+
+DF_API bool df_append(df_t *df, const df_t *more)
+{
+    if (!df || !more || df == more) {
+        df__set_error(df && df == more ? "df_append: cannot add a dataframe to itself"
+                                       : "df_append: needs two dataframes");
+        df__fail(df);
+        return false;
+    }
+
+    /* An empty dataframe takes a copy of every column. */
+    if (df->ncols == 0) {
+        for (size_t c = 0; c < more->ncols; c++) {
+            const df_col_hdr *h = df__hdr(more->cols[c]);
+            void *copy = df__col_clone(more->cols[c]);
+            if (copy)
+                df__hdr(copy)->time_kind = h->time_kind;
+            if (!copy || !df__add_col(df, h->name ? h->name : "", copy, h->elem_size, h->type)) {
+                df__col_free(copy);
+                while (df->ncols)
+                    df__col_free(df->cols[--df->ncols]);
+                df__fail(df);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    size_t have = df_nrows(df), add = df_nrows(more);
+    size_t *from = (size_t *)DF_MALLOC((df->ncols ? df->ncols : 1) * sizeof(size_t));
+    if (!from) {
+        df__set_error("df_append: out of memory");
+        df__fail(df);
+        return false;
+    }
+
+    /* Check every column before any row is added. */
+    bool ok = df->ncols == more->ncols;
+    if (!ok)
+        df__set_error("df_append: the dataframes have %zu and %zu columns", df->ncols, more->ncols);
+    for (size_t c = 0; ok && c < df->ncols; c++) {
+        const df_col_hdr *h = df__hdr(df->cols[c]);
+        from[c] = df__find_col_idx(more, h->name);
+        if (from[c] == SIZE_MAX) {
+            df__set_error("df_append: the new rows have no column '%s'", h->name ? h->name : "");
+            ok = false;
+            break;
+        }
+        const df_col_hdr *m = df__hdr(more->cols[from[c]]);
+        if (h->type != m->type || h->elem_size != m->elem_size || h->time_kind != m->time_kind) {
+            df__set_error("df_append: column '%s' has a different type", h->name);
+            ok = false;
+        }
+    }
+
+    /* Take all the room first, so that the copy below cannot fail. */
+    for (size_t c = 0; ok && c < df->ncols; c++) {
+        const void *src = more->cols[from[c]];
+        df_col_hdr *h = df__hdr(df->cols[c]);
+        if (h->cap < have + add) {
+            size_t esz = h->elem_size;
+            void *grown = df__col_grow(df->cols[c], have + add, esz);
+            if (!grown) {
+                ok = false;
+                break;
+            }
+            df->cols[c] = grown;
+            h = df__hdr(grown);
+        }
+        if (!h->valid && df__hdr(src)->null_count > 0) {
+            h->valid = (uint8_t *)DF_MALLOC(h->cap);
+            if (!h->valid) {
+                df__set_error("df_append: out of memory");
+                ok = false;
+                break;
+            }
+            memset(h->valid, 1, h->cap);
+            h->valid_cap = h->cap;
+        }
+    }
+
+    for (size_t c = 0; ok && c < df->ncols; c++) {
+        const void *src = more->cols[from[c]];
+        df_col_hdr *h = df__hdr(df->cols[c]);
+        char *to = (char *)df->cols[c] + have * h->elem_size;
+
+        if (h->own_ptrs) {
+            char **out = (char **)(void *)to;
+            for (size_t r = 0; r < add; r++)
+                out[r] = df_is_null(src, r) ? NULL : df__str_retain(((char *const *)src)[r]);
+        } else if (add) {
+            memcpy(to, src, add * h->elem_size);
+        }
+        if (h->valid) {
+            for (size_t r = 0; r < add; r++)
+                h->valid[have + r] = !df_is_null(src, r);
+        }
+        h->null_count += df__hdr(src)->null_count;
+        h->len = have + add;
+    }
+
+    DF_FREE(from);
+    if (!ok)
+        df__fail(df);
+    return ok;
+}
+
 /* ==================== df_files.c ==================== */
 #include <errno.h>
 #include <limits.h>
@@ -4034,9 +4316,13 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     if (pc->kind == DF_CSV_AUTO)
         pc->kind = DF_CSV_STRING;
 
-    size_t esz = pc->kind == DF_CSV_STRING ? sizeof(char *)
-               : pc->kind == DF_CSV_FLOAT  ? sizeof(double)
-               : pc->kind == DF_CSV_BOOL   ? sizeof(bool)
+    size_t esz = pc->kind == DF_CSV_STRING  ? sizeof(char *)
+               : pc->kind == DF_CSV_FLOAT   ? sizeof(double)
+               : pc->kind == DF_CSV_BOOL    ? sizeof(bool)
+               : pc->kind == DF_CSV_INT8    ? sizeof(int8_t)
+               : pc->kind == DF_CSV_INT16   ? sizeof(int16_t)
+               : pc->kind == DF_CSV_INT32   ? sizeof(int32_t)
+               : pc->kind == DF_CSV_FLOAT32 ? sizeof(float)
                : sizeof(int64_t);
 
     pc->col = df__col_grow(NULL, nrows, esz);
@@ -4052,6 +4338,10 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     case DF_CSV_STRING: h->type = DF_T_STR;  h->own_ptrs = true; break;
     case DF_CSV_FLOAT:  h->type = df__type((double)0); h->is_flt = true; break;
     case DF_CSV_BOOL:   h->type = DF_T_BOOL; h->is_uns = true; break;
+    case DF_CSV_INT8:    h->type = df__type((int8_t)0);  break;
+    case DF_CSV_INT16:   h->type = df__type((int16_t)0); break;
+    case DF_CSV_INT32:   h->type = df__type((int32_t)0); break;
+    case DF_CSV_FLOAT32: h->type = DF_T_FLOAT; h->is_flt = true; break;
     default:
         h->type = df__type((int64_t)0);
         h->time_kind = pc->kind == DF_CSV_DATE ? 1 : pc->kind == DF_CSV_DATETIME ? 2 : 0;
@@ -4092,6 +4382,7 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     int64_t i = 0;
     double f = 0.0;
     bool b = false;
+    union { int8_t i8; int16_t i16; int32_t i32; float f32; } narrow = {0};
     const void *value = &i;
     bool ok;
 
@@ -4101,6 +4392,21 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     } else if (pc->kind == DF_CSV_BOOL) {
         ok = df__parse_bool_span(s, len, &b);
         value = &b;
+    } else if (pc->kind == DF_CSV_FLOAT32) {
+        ok = df__csv_parse_f64(s, len, &f);
+        narrow.f32 = (float)f;
+        /* A finite number too large for float would turn into infinity. */
+        if (ok && f - f == 0 && narrow.f32 - narrow.f32 != 0)
+            ok = false;
+        value = &narrow.f32;
+    } else if (pc->kind >= DF_CSV_INT8 && pc->kind <= DF_CSV_INT32) {
+        ok = df__csv_parse_i64(s, len, &i);
+        int64_t max = pc->kind == DF_CSV_INT8 ? INT8_MAX
+                    : pc->kind == DF_CSV_INT16 ? INT16_MAX : INT32_MAX;
+        ok = ok && i <= max && i >= -max - 1;
+        if (pc->kind == DF_CSV_INT8)       { narrow.i8 = (int8_t)i;   value = &narrow.i8; }
+        else if (pc->kind == DF_CSV_INT16) { narrow.i16 = (int16_t)i; value = &narrow.i16; }
+        else                               { narrow.i32 = (int32_t)i; value = &narrow.i32; }
     } else if (pc->kind == DF_CSV_INT) {
         ok = df__csv_parse_i64(s, len, &i);
         if (ok && i == 0 && memchr(s, '-', len))
@@ -4264,6 +4570,7 @@ typedef struct {
     size_t             row;
     const char        *why;        /* what is wrong with the text; NULL means out of memory */
     bool               reported;   /* the error message is already set */
+    size_t             base;       /* rows before this pass, for messages */
 } df__csv_pass;
 
 typedef enum {
@@ -4280,7 +4587,7 @@ static df__csv_step df__csv_push(df__csv_pass *p, df__csv_col *pc, size_t c, boo
 
     if (bad) {
         df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
-                      p->row + 1, p->headers[c], p->cell->data);
+                      p->base + p->row + 1, p->headers[c], p->cell->data);
         p->reported = true;
     }
     return DF__CSV_FAIL;       /* otherwise: out of memory */
@@ -4450,7 +4757,7 @@ static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
 
 fail:
     if (p->why)
-        df__set_error("CSV data row %zu: %s", p->row + 1, p->why);
+        df__set_error("CSV data row %zu: %s", p->base + p->row + 1, p->why);
     else if (!p->reported)
         df__set_error("CSV: out of memory");
 
@@ -4528,8 +4835,13 @@ static bool df__csv_load(df__csv_pass *p, bool *redo, size_t *limit, size_t *nro
     return true;
 }
 
+static df_t *df__csv_read_where(df__src *s, df_csv_opts o);
+
 static df_t *df__csv_read(df__src *s, df_csv_opts o)
 {
+    if (o.where && o.where[0].col)
+        return df__csv_read_where(s, o);
+
     if (!o.delim)
         o.delim = ',';
     if (o.delim == '"' || o.delim == '\n' || o.delim == '\r') {
@@ -4870,6 +5182,8 @@ typedef struct {
     int64_t data_off;
     int64_t dict_off;
     bool    has_dict;
+    uint8_t min[8], max[8];      /* the recorded bounds of the values, as stored */
+    uint8_t min_len, max_len;
 } df__pq_chunk;
 
 typedef struct {
@@ -4987,6 +5301,25 @@ static bool df__pq_element(df__tr *t, df__pq_el *e)
     return true;
 }
 
+/* Statistics: fields 5 and 6 are max_value and min_value. */
+static void df__pq_statistics(df__tr *t, df__pq_chunk *c)
+{
+    int last = 0, type, id;
+    while (df__tr_field(t, &last, &type, &id)) {
+        const uint8_t *s;
+        size_t n;
+        if ((id == 5 || id == 6) && type == DF__TR_BINARY) {
+            if (df__tr_binary(t, type, &s, &n) && (n == 4 || n == 8)) {
+                memcpy(id == 5 ? c->max : c->min, s, n);
+                if (id == 5) c->max_len = (uint8_t)n;
+                else         c->min_len = (uint8_t)n;
+            }
+        } else {
+            df__tr_skip(t, type);
+        }
+    }
+}
+
 static void df__pq_col_meta(df__tr *t, df__pq_chunk *c)
 {
     int last = 0, type, id;
@@ -4999,6 +5332,10 @@ static void df__pq_col_meta(df__tr *t, df__pq_chunk *c)
         case 7:  c->comp_size = df__tr_int(t, type); break;
         case 9:  c->data_off = df__tr_int(t, type); break;
         case 11: c->dict_off = df__tr_int(t, type); c->has_dict = true; break;
+        case 12:
+            if (type == DF__TR_STRUCT) df__pq_statistics(t, c);
+            else df__tr_skip(t, type);
+            break;
         default: df__tr_skip(t, type);
         }
     }
@@ -5991,7 +6328,8 @@ typedef struct {
     df__pq_meta     m;
     df__pq_col     *cols;
     size_t          nfields, nleaves;
-    size_t          ngroups;          /* the row groups to read */
+    size_t          ngroups;          /* the row groups to read end here */
+    size_t          first_group;      /* and start here (reading in parts) */
     uint64_t        nrows;
 } df__pq_file;
 
@@ -6087,6 +6425,34 @@ static bool df__pq_select(df__pq_file *f)
 }
 
 /* Count the rows of the row groups to read, and give each column its room. */
+/* Choose the CFrames type of every used column. */
+static bool df__pq_check_types(df__pq_file *f)
+{
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (!f->cols[i].use)
+            continue;
+        const char *why = df__pq_target(&f->cols[i]);
+        if (why) {
+            df__set_error("Parquet: column '%s' cannot be read: %s; leave it out with usecols",
+                          f->cols[i].name, why);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Give each used column room for f->nrows. */
+static bool df__pq_alloc_cols(df__pq_file *f)
+{
+    for (size_t i = 0; i < f->nfields; i++) {
+        if (f->cols[i].use && !df__pq_alloc(&f->cols[i], (size_t)f->nrows)) {
+            df__set_error("out of memory");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool df__pq_prepare(df__pq_file *f)
 {
     for (; f->ngroups < f->m.ngroups && (!f->o.max_rows || f->nrows < f->o.max_rows); f->ngroups++) {
@@ -6102,21 +6468,52 @@ static bool df__pq_prepare(df__pq_file *f)
         return false;
     }
 
-    for (size_t i = 0; i < f->nfields; i++) {
-        if (!f->cols[i].use)
-            continue;
-        const char *why = df__pq_target(&f->cols[i]);
-        if (why) {
-            df__set_error("Parquet: column '%s' cannot be read: %s; leave it out with usecols",
-                          f->cols[i].name, why);
-            return false;
-        }
-        if (!df__pq_alloc(&f->cols[i], (size_t)f->nrows)) {
-            df__set_error("out of memory");
-            return false;
+    return df__pq_check_types(f) && df__pq_alloc_cols(f);
+}
+
+/* The smallest and largest value of a column chunk, as numbers that compare with
+ * the loaded column. False if the file does not record them in a usable form. */
+static bool df__pq_bounds(const df__pq_col *pc, const df__pq_chunk *c, double *lo, double *hi)
+{
+    int type = pc->el->type;
+    size_t width = type == DF__PQ_INT32 || type == DF__PQ_FLOAT ? 4
+                 : type == DF__PQ_INT64 || type == DF__PQ_DOUBLE ? 8 : 0;
+    if (!width || c->min_len != width || c->max_len != width)
+        return false;
+
+    double v[2];
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *p = k ? c->max : c->min;
+        int64_t i = width == 4 ? (int64_t)(int32_t)df__le32(p) : (int64_t)df__le64(p);
+
+        if (type == DF__PQ_FLOAT) {
+            uint32_t bits = df__le32(p);
+            float f;
+            memcpy(&f, &bits, 4);
+            v[k] = f;
+        } else if (type == DF__PQ_DOUBLE) {
+            uint64_t bits = df__le64(p);
+            memcpy(&v[k], &bits, 8);
+        } else if (pc->target == DF__PT_DATE) {
+            v[k] = (double)(i * 86400);
+        } else if (pc->target == DF__PT_TS) {
+            int64_t secs = i / pc->ts_div;
+            if (i % pc->ts_div < 0) secs--;
+            v[k] = (double)secs;
+        } else if (pc->target == DF__PT_U32) {
+            v[k] = (double)df__le32(p);
+        } else if (pc->target == DF__PT_U64) {
+            v[k] = (double)df__le64(p);
+        } else if (pc->target >= DF__PT_I8 && pc->target <= DF__PT_U16) {
+            v[k] = (double)i;
+        } else {
+            return false;                       /* decimals and the like */
         }
     }
-    return true;
+
+    *lo = v[0];
+    *hi = v[1];
+    return v[0] == v[0] && v[1] == v[1];
 }
 
 /* Check one column chunk's metadata, load its bytes and decode them. */
@@ -6238,7 +6635,7 @@ static bool df__pq_load_serial(df__pq_file *f)
     memset(&w, 0, sizeof(w));
     bool ok = true;
 
-    for (size_t g = 0; ok && g < f->ngroups; g++) {
+    for (size_t g = f->first_group; ok && g < f->ngroups; g++) {
         for (size_t i = 0; ok && i < f->nfields; i++) {
             if (f->cols[i].use)
                 ok = df__pq_load_chunk(f, &w, NULL, &f->cols[i], &f->m.groups[g]);
@@ -6263,7 +6660,7 @@ static void df__pq_column_task(void *ctx, size_t task, size_t worker)
     df__pq_jobs *j = (df__pq_jobs *)ctx;
     df__pq_col *pc = &j->f->cols[j->fields[task]];
 
-    for (size_t g = 0; g < j->f->ngroups; g++) {
+    for (size_t g = j->f->first_group; g < j->f->ngroups; g++) {
         if (!df__pq_load_chunk(j->f, &j->scratch[worker], &j->lock, pc, &j->f->m.groups[g])) {
             snprintf(j->errors[task], sizeof(j->errors[task]), "%s", df_error());
             return;
@@ -6322,8 +6719,13 @@ static bool df__pq_load(df__pq_file *f)
     return ok;
 }
 
+static df_t *df__pq_read_where(df__src *s, df_parquet_opts o);
+
 static df_t *df__pq_read(df__src *s, df_parquet_opts o)
 {
+    if (o.where && o.where[0].col)
+        return df__pq_read_where(s, o);
+
     df__pq_file f = { .s = s, .o = o };
     df_t *df = NULL;
 
@@ -7855,6 +8257,933 @@ DF_API df_t *df_join(const df_t *left, const df_t *right,
 {
     const char *keys[] = { key_col, NULL };
     return df__join_on(left, right, keys, how);
+}
+
+/* ==================== df_window.c ==================== */
+#include <math.h>
+#include <string.h>
+
+/*
+ * Window functions: one result for each row, computed from the rows of its
+ * group in their current order. Sort first to choose that order.
+ */
+
+/* The rows of each group side by side: rows[start[g]] .. rows[start[g + 1] - 1],
+ * in their current order. */
+typedef struct {
+    size_t *rows;
+    size_t *start;
+    size_t  ngroups;
+} df__groups;
+
+static bool df__groups_make(const df_t *df, const char *const *by, df__groups *g)
+{
+    size_t nrows = df_nrows(df), nkeys = df__count_names(by);
+    size_t *gid = (size_t *)DF_CALLOC(nrows ? nrows : 1, sizeof(size_t));
+    size_t *rep = (size_t *)DF_MALLOC((nrows ? nrows : 1) * sizeof(size_t));
+    void **keys = (void **)DF_MALLOC((nkeys ? nkeys : 1) * sizeof(void *));
+    bool ok = gid && rep && keys;
+
+    g->ngroups = nrows ? 1 : 0;                /* without keys: one group */
+    for (size_t k = 0; ok && k < nkeys; k++) {
+        size_t at = df__agg_find_col(df, by[k]);
+        if (at == SIZE_MAX) {
+            df__set_error("df_window: no column '%s'", by[k]);
+            ok = false;
+        } else {
+            keys[k] = df->cols[at];
+        }
+    }
+    if (ok && nkeys && !df__group_rows(keys, nkeys, nrows, gid, rep, &g->ngroups))
+        ok = false;
+
+    g->rows = ok ? (size_t *)DF_MALLOC((nrows ? nrows : 1) * sizeof(size_t)) : NULL;
+    g->start = ok ? (size_t *)DF_CALLOC(g->ngroups + 2, sizeof(size_t)) : NULL;
+    ok = ok && g->rows && g->start;
+
+    if (ok) {
+        for (size_t r = 0; r < nrows; r++)
+            g->start[gid[r] + 2]++;
+        for (size_t i = 2; i < g->ngroups + 2; i++)
+            g->start[i] += g->start[i - 1];
+        for (size_t r = 0; r < nrows; r++)
+            g->rows[g->start[gid[r] + 1]++] = r;   /* start[g + 1] ends at the group's end */
+    }
+
+    DF_FREE(gid);
+    DF_FREE(rep);
+    DF_FREE(keys);
+    return ok;
+}
+
+static void df__groups_free(df__groups *g)
+{
+    DF_FREE(g->rows);
+    DF_FREE(g->start);
+}
+
+/* A result column with every row null, to be filled in. */
+static void *df__window_col(size_t n, size_t esz, df_type type, bool is_flt)
+{
+    void *col = df__col_grow(NULL, n, esz);
+    if (!col)
+        return NULL;
+
+    df_col_hdr *h = df__hdr(col);
+    h->type = type;
+    h->is_flt = is_flt;
+    h->valid = (uint8_t *)DF_CALLOC(h->cap, 1);
+    if (!h->valid) {
+        df__col_free(col);
+        return NULL;
+    }
+    h->valid_cap = h->cap;
+    h->len = n;
+    h->null_count = n;
+    memset(col, 0, n * esz);
+    return col;
+}
+
+static void df__window_set(void *col, size_t row, const void *value)
+{
+    df_col_hdr *h = df__hdr(col);
+    memcpy((char *)col + row * h->elem_size, value, h->elem_size);
+    h->valid[row] = 1;
+    h->null_count--;
+}
+
+/* A value that takes part: not null, and not NaN. */
+static bool df__window_value(const void *src, size_t r, double *out)
+{
+    if (df_is_null(src, r))
+        return false;
+    *out = df__col_val_f64(src, r);
+    return *out == *out;
+}
+
+/* Running sum, minimum or maximum. Integer columns give exact int64_t results. */
+static void *df__window_running(const void *src, df_window_op op, const df__groups *g, size_t n)
+{
+    bool exact = df__col_is_int(src);
+    void *col = exact ? df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false)
+                      : df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
+    if (!col)
+        return NULL;
+    if (op != DF_WIN_SUM)
+        df__hdr(col)->time_kind = df__hdr(src)->time_kind;   /* the first date stays a date */
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        int64_t iacc = 0;
+        double facc = 0.0;
+        bool any = false;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            size_t r = g->rows[i];
+            double x;
+            if (!df__window_value(src, r, &x))
+                continue;                       /* the result stays null */
+
+            if (exact) {
+                int64_t v = 0;
+                bool fits = df__col_val_i64(src, r, &v);
+                if (fits && op == DF_WIN_SUM)
+                    fits = df__add_i64(&iacc, v);
+                else if (fits && (!any || (op == DF_WIN_MIN ? v < iacc : v > iacc)))
+                    iacc = v;
+                if (!fits) {
+                    df__set_error("df_window: integer overflow");
+                    df__col_free(col);
+                    return NULL;
+                }
+                df__window_set(col, r, &iacc);
+            } else {
+                if (op == DF_WIN_SUM)
+                    facc += x;
+                else if (!any || (op == DF_WIN_MIN ? x < facc : x > facc))
+                    facc = x;
+                df__window_set(col, r, &facc);
+            }
+            any = true;
+        }
+    }
+    return col;
+}
+
+/* The sum or mean of the last `size` rows of the group. Null until that many
+ * values are present, as pandas does. */
+static void *df__window_rolling(const void *src, df_window_op op, size_t size,
+                                const df__groups *g, size_t n)
+{
+    void *col = df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
+    if (!col)
+        return NULL;
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        double sum = 0.0;
+        size_t count = 0;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            double x;
+            if (df__window_value(src, g->rows[i], &x)) {
+                sum += x;
+                count++;
+            }
+            if (i - g->start[gr] >= size && df__window_value(src, g->rows[i - size], &x)) {
+                sum -= x;
+                count--;
+            }
+            if (count == size) {
+                double result = op == DF_WIN_ROLLING_MEAN ? sum / (double)size : sum;
+                df__window_set(col, g->rows[i], &result);
+            }
+        }
+    }
+    return col;
+}
+
+/* 1 for the first value of the group in sorted order; equal values share a rank. */
+static void *df__window_rank(const void *src, df_order order, const df__groups *g, size_t n)
+{
+    void *col = df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false);
+    size_t *idx = (size_t *)DF_MALLOC((n ? n : 1) * sizeof(size_t));
+    size_t *tmp = (size_t *)DF_MALLOC((n ? n : 1) * sizeof(size_t));
+    if (!col || !idx || !tmp) {
+        df__col_free(col);
+        col = NULL;
+    }
+
+    for (size_t gr = 0; col && gr < g->ngroups; gr++) {
+        size_t len = g->start[gr + 1] - g->start[gr];
+        memcpy(idx, g->rows + g->start[gr], len * sizeof(size_t));
+        df__mergesort_idx(src, len, order, idx, tmp);
+
+        int64_t rank = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (df_is_null(src, idx[i]))
+                continue;                       /* nulls sort last and get no rank */
+            if (i == 0 || df__cmp_elem(src, idx[i - 1], idx[i], order) != 0)
+                rank = (int64_t)i + 1;
+            df__window_set(col, idx[i], &rank);
+        }
+    }
+
+    DF_FREE(idx);
+    DF_FREE(tmp);
+    return col;
+}
+
+static void *df__window_number(const df__groups *g, size_t n)
+{
+    void *col = df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false);
+    for (size_t gr = 0; col && gr < g->ngroups; gr++) {
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            int64_t number = (int64_t)(i - g->start[gr]) + 1;
+            df__window_set(col, g->rows[i], &number);
+        }
+    }
+    return col;
+}
+
+/* The value `back` rows earlier in the group, or later if back is false. */
+static void *df__window_shift(const void *src, size_t k, bool back, const df__groups *g, size_t n)
+{
+    size_t *from = (size_t *)DF_MALLOC((n ? n : 1) * sizeof(size_t));
+    if (!from)
+        return NULL;
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        size_t lo = g->start[gr], hi = g->start[gr + 1];
+        for (size_t i = lo; i < hi; i++) {
+            bool there = back ? i - lo >= k : hi - 1 - i >= k;
+            from[g->rows[i]] = there ? g->rows[back ? i - k : i + k] : SIZE_MAX;
+        }
+    }
+
+    void *col = df__gather_col(src, from, n, NULL);
+    DF_FREE(from);
+    return col;
+}
+
+DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const char *const *by)
+{
+    if (!df || !name) {
+        df__set_error("df_window: needs a dataframe and a name");
+        df__fail(df);
+        return false;
+    }
+
+    const void *src = NULL;
+    if (spec.op != DF_WIN_ROW_NUMBER) {
+        size_t at = df__agg_find_col(df, spec.col);
+        if (at == SIZE_MAX) {
+            df__set_error("df_window: no column '%s'", spec.col ? spec.col : "(null)");
+            df__fail(df);
+            return false;
+        }
+        src = df->cols[at];
+    }
+
+    bool needs_number = spec.op <= DF_WIN_MAX || spec.op == DF_WIN_ROLLING_SUM
+                     || spec.op == DF_WIN_ROLLING_MEAN;
+    bool adds = spec.op == DF_WIN_SUM || spec.op == DF_WIN_ROLLING_SUM
+             || spec.op == DF_WIN_ROLLING_MEAN;
+    if ((unsigned)spec.op > DF_WIN_ROLLING_MEAN
+        || (needs_number && !df__col_is_num(src))
+        || (adds && df__hdr(src)->time_kind)
+        || ((spec.op == DF_WIN_ROLLING_SUM || spec.op == DF_WIN_ROLLING_MEAN) && spec.n == 0)) {
+        df__set_error("df_window: this function cannot use column '%s' like that",
+                      spec.col ? spec.col : "");
+        df__fail(df);
+        return false;
+    }
+
+    df__set_error("%s", "");
+    size_t n = df_nrows(df);
+    df__groups g = {0};
+    void *col = NULL;
+
+    if (df__groups_make(df, by, &g)) {
+        switch (spec.op) {
+        case DF_WIN_SUM:
+        case DF_WIN_MIN:
+        case DF_WIN_MAX:
+            col = df__window_running(src, spec.op, &g, n);
+            break;
+        case DF_WIN_ROLLING_SUM:
+        case DF_WIN_ROLLING_MEAN:
+            col = df__window_rolling(src, spec.op, spec.n, &g, n);
+            break;
+        case DF_WIN_RANK:
+            col = df__window_rank(src, spec.order, &g, n);
+            break;
+        case DF_WIN_ROW_NUMBER:
+            col = df__window_number(&g, n);
+            break;
+        case DF_WIN_LAG:
+        case DF_WIN_LEAD:
+            col = df__window_shift(src, spec.n, spec.op == DF_WIN_LAG, &g, n);
+            break;
+        }
+    }
+    df__groups_free(&g);
+
+    if (!col) {
+        if (!df_error()[0])
+            df__set_error("df_window: out of memory");
+        df__fail(df);
+        return false;
+    }
+
+    /* df_add checks the name; the new column is freed if it is refused. */
+    if (!df__add_col(df, name, col, df__hdr(col)->elem_size, df__hdr(col)->type)) {
+        df__col_free(col);
+        return false;
+    }
+    return true;
+}
+
+/* ==================== df_stream.c ==================== */
+#include <string.h>
+
+/*
+ * Reading a file in parts, and keeping only the rows that pass conditions.
+ *
+ * - df_keep_where filters a dataframe by a list of conditions.
+ * - df_chunks_* hand out a file part by part, so it need not fit in memory.
+ * - The "where" option of the readers filters each part before it is kept, and
+ *   skips a Parquet block whose smallest and largest values rule it out.
+ */
+
+/* ==================== Conditions ==================== */
+
+static size_t df__count_conds(const df_cond *where)
+{
+    size_t n = 0;
+    while (where && where[n].col)
+        n++;
+    return n;
+}
+
+static bool df__compare(df_cmp cmp, int order)
+{
+    switch (cmp) {
+    case DF_EQ: return order == 0;
+    case DF_NE: return order != 0;
+    case DF_LT: return order < 0;
+    case DF_LE: return order <= 0;
+    case DF_GT: return order > 0;
+    case DF_GE: return order >= 0;
+    }
+    return false;
+}
+
+DF_API bool df__keep_where(df_t *df, const df_cond *where)
+{
+    if (!df) {
+        df__set_error("df_keep_where: no dataframe");
+        return false;
+    }
+
+    size_t nconds = df__count_conds(where), nrows = df_nrows(df);
+    uint8_t *pass = (uint8_t *)DF_MALLOC(nrows ? nrows : 1);
+    if (!pass) {
+        df__set_error("out of memory");
+        df__fail(df);
+        return false;
+    }
+    memset(pass, 1, nrows);
+
+    bool ok = true;
+    for (size_t k = 0; ok && k < nconds; k++) {
+        const df_cond *c = &where[k];
+        size_t at = df__agg_find_col(df, c->col);
+        const void *col = at == SIZE_MAX ? NULL : df->cols[at];
+        bool text = col && df__hdr(col)->own_ptrs;
+
+        if (!col) {
+            df__set_error("where: no column '%s' (it must be one that is loaded)", c->col);
+            ok = false;
+        } else if (text != (c->text != NULL) || (!text && !df__col_is_num(col))
+                   || (unsigned)c->cmp > DF_GE) {
+            df__set_error("where: column '%s' needs a %s condition", c->col,
+                          text ? "text (df_when_text)" : "number (df_when)");
+            ok = false;
+        }
+
+        for (size_t r = 0; ok && r < nrows; r++) {
+            if (!pass[r])
+                continue;
+            if (df_is_null(col, r)) {
+                pass[r] = 0;                    /* a null passes no condition */
+            } else if (text) {
+                int order = strcmp(((const char *const *)col)[r], c->text);
+                pass[r] = df__compare(c->cmp, (order > 0) - (order < 0));
+            } else {
+                double v = df__col_val_f64(col, r);
+                pass[r] = v == v && df__compare(c->cmp, (v > c->value) - (v < c->value));
+            }
+        }
+    }
+
+    size_t *keep = ok ? (size_t *)DF_MALLOC((nrows ? nrows : 1) * sizeof(size_t)) : NULL;
+    if (ok && !keep) {
+        df__set_error("out of memory");
+        ok = false;
+    }
+    if (ok) {
+        size_t n = 0;
+        for (size_t r = 0; r < nrows; r++) {
+            if (pass[r])
+                keep[n++] = r;
+        }
+        if (n < nrows)
+            df__keep_rows(df, keep, n);
+    } else {
+        df__fail(df);
+    }
+
+    DF_FREE(keep);
+    DF_FREE(pass);
+    return ok;
+}
+
+/* True if no row of the block can pass: lo and hi bound its values. */
+static bool df__block_ruled_out(const df_cond *c, double lo, double hi)
+{
+    switch (c->cmp) {
+    case DF_EQ: return c->value < lo || c->value > hi;
+    case DF_LT: return lo >= c->value;
+    case DF_LE: return lo > c->value;
+    case DF_GT: return hi <= c->value;
+    case DF_GE: return hi < c->value;
+    case DF_NE: break;
+    }
+    return false;
+}
+
+/* ==================== Parts of a file ==================== */
+
+struct df_chunks {
+    bool          parquet;
+    bool          failed;
+    bool          done;
+    df__src       src;
+    size_t        left;           /* rows still allowed by max_rows */
+    df_cond      *where;          /* our own copy */
+    size_t        nconds;
+
+    /* CSV */
+    df_csv_opts   o;
+    char        **na;             /* our own copy of na_values */
+    df__csv_buf   cell;
+    char        **headers;
+    df__csv_pass  pass;
+    size_t        chunk_rows;
+    size_t        rows_before;    /* for error messages */
+
+    /* Parquet */
+    df__pq_file   pq;
+    size_t        group;
+    size_t        skipped;        /* blocks that the conditions ruled out */
+};
+
+static bool df__copy_conds(struct df_chunks *it, const df_cond *where)
+{
+    size_t n = df__count_conds(where);
+    if (!n)
+        return true;
+
+    it->where = (df_cond *)DF_CALLOC(n + 1, sizeof(df_cond));
+    if (!it->where)
+        return false;
+
+    for (; it->nconds < n; it->nconds++) {
+        df_cond *to = &it->where[it->nconds];
+        *to = where[it->nconds];
+        to->col = df__strdup(to->col);
+        to->text = to->text ? df__strdup(to->text) : NULL;
+        if (!to->col || (where[it->nconds].text && !to->text)) {
+            it->nconds++;
+            return false;
+        }
+    }
+    return true;
+}
+
+DF_API void df_chunks_close(df_chunks *it)
+{
+    if (!it)
+        return;
+
+    for (size_t k = 0; k < it->nconds; k++) {
+        DF_FREE((char *)it->where[k].col);
+        DF_FREE((char *)it->where[k].text);
+    }
+    DF_FREE(it->where);
+
+    for (size_t i = 0; it->na && it->na[i]; i++)
+        DF_FREE(it->na[i]);
+    DF_FREE(it->na);
+
+    for (size_t c = 0; it->pass.plan && c < it->pass.ncols; c++) {
+        df__pool_free(&it->pass.plan[c].pool);
+        df__col_free(it->pass.plan[c].col);
+    }
+    DF_FREE(it->pass.plan);
+    df_col_free(it->headers);
+    DF_FREE(it->cell.data);
+
+    if (it->parquet)
+        df__pq_file_free(&it->pq);
+    df__src_close(&it->src);
+    DF_FREE(it);
+}
+
+/* Read every row once to find the column types, keeping no values. Each part
+ * then has the same types as a read of the whole file. */
+static bool df__chunks_types(df_chunks *it)
+{
+    df__csv_pass *p = &it->pass;
+    const char *why = NULL;
+    size_t row = 0;
+
+    while ((!it->o.max_rows || row < it->o.max_rows) && df__peek(p->s) != EOF) {
+        int first = df__peek(p->s);
+        if (p->ncols > 1 && (first == '\r' || first == '\n')) {
+            p->s->p++;
+            continue;
+        }
+
+        size_t c = 0;
+        bool eol = false;
+        do {
+            df__csv_col *pc = c < p->ncols ? &p->plan[c] : NULL;
+            bool look = pc && pc->use && !pc->forced && pc->kind != DF_CSV_STRING;
+            bool quoted = false;
+            if (!df__csv_next(p->s, p->cell, p->o, look || !pc, &quoted, &eol, &why))
+                goto fail;
+            if (!pc && (p->cell->len || quoted)) {
+                why = "more fields than the header";
+                goto fail;
+            }
+            if (look) {
+                if (quoted && p->o->infer_quoted && pc->kind == DF_CSV_AUTO
+                    && df__csv_is_null_with(p->cell->data, p->cell->len, false, p->o->na_values))
+                    pc->quoted_null = true;
+                pc->kind = df__csv_kind_after(p, pc->kind, quoted);
+                if (pc->kind == DF_CSV_STRING && pc->quoted_null)
+                    pc->quoted_null = false;
+            }
+            c++;
+        } while (!eol);
+        row++;
+    }
+
+    for (size_t c = 0; c < p->ncols; c++) {
+        if (p->plan[c].kind == DF_CSV_AUTO)
+            p->plan[c].kind = DF_CSV_STRING;
+        p->plan[c].forced = true;
+    }
+    return true;
+
+fail:
+    if (why)
+        df__set_error("CSV data row %zu: %s", row + 1, why);
+    else
+        df__set_error("CSV: out of memory");
+    return false;
+}
+
+/* it->src is open. Frees the iterator and returns NULL on failure. */
+static df_chunks *df__chunks_csv_start(df_chunks *it, df_csv_opts o, size_t rows)
+{
+    if (!o.delim)
+        o.delim = ',';
+    if (o.delim == '"' || o.delim == '\n' || o.delim == '\r') {
+        df__set_error("CSV: delim cannot be a quote or a line break");
+        goto fail;
+    }
+
+    /* The caller's lists may not outlive this call: copy what is used later. */
+    size_t nna = df__count_names(o.na_values);
+    if (o.na_values) {
+        it->na = (char **)DF_CALLOC(nna + 1, sizeof(char *));
+        if (!it->na)
+            goto oom;
+        for (size_t i = 0; i < nna; i++) {
+            it->na[i] = df__strdup(o.na_values[i]);
+            if (!it->na[i])
+                goto oom;
+        }
+        o.na_values = (const char *const *)it->na;
+    }
+    if (!df__copy_conds(it, o.where))
+        goto oom;
+    o.where = NULL;
+
+    it->o = o;
+    it->chunk_rows = rows ? rows : 65536;
+    it->left = o.max_rows ? o.max_rows : SIZE_MAX;
+    it->pass.s = &it->src;
+    it->pass.cell = &it->cell;
+    it->pass.o = &it->o;
+
+    if (!df__csv_preamble(&it->src, &it->o))
+        goto fail;
+    it->headers = df__csv_read_header(&it->src, &it->cell, &it->o);
+    if (!it->headers)
+        goto fail;
+
+    it->pass.headers = it->headers;
+    it->pass.ncols = df_len(it->headers);
+    it->pass.plan = (df__csv_col *)DF_CALLOC(it->pass.ncols, sizeof(df__csv_col));
+    if (!it->pass.plan)
+        goto oom;
+
+    /* usecols and types are only read here. */
+    if (!df__csv_plan(it->pass.plan, it->headers, it->pass.ncols, &it->o))
+        goto fail;
+    it->o.usecols = NULL;
+    it->o.types = NULL;
+
+    if (!df__chunks_types(it) || !df__csv_restart(&it->src, &it->cell, &it->o))
+        goto fail;
+    return it;
+
+oom:
+    df__set_error("out of memory");
+fail:
+    df_chunks_close(it);
+    return NULL;
+}
+
+/* The next rows of the file as they are, or NULL at the end or on failure. */
+static df_t *df__chunks_csv_rows(df_chunks *it)
+{
+    df__csv_pass *p = &it->pass;
+    size_t limit = it->chunk_rows < it->left ? it->chunk_rows : it->left;
+    size_t nrows = 0, nout = 0;
+    void **cols = (void **)DF_CALLOC(p->ncols, sizeof(void *));
+    df_t *df = NULL;
+    if (!cols)
+        goto oom;
+
+    for (size_t c = 0; c < p->ncols; c++) {
+        df__csv_col *pc = &p->plan[c];
+        if (pc->use && !df__csv_alloc_col(pc, p->headers[c], limit))
+            goto oom;
+    }
+
+    p->cap = limit;
+    p->base = it->rows_before;
+    if (!df__csv_rows(p, limit, &nrows)) {
+        it->failed = true;
+        goto done;
+    }
+    if (it->src.fp && ferror(it->src.fp)) {
+        df__set_error("CSV: read error");
+        it->failed = true;
+        goto done;
+    }
+    if (nrows == 0) {
+        it->done = true;
+        goto done;
+    }
+
+    for (size_t c = 0; c < p->ncols; c++) {
+        if (p->plan[c].use) {
+            cols[nout++] = p->plan[c].col;
+            p->plan[c].col = NULL;
+        }
+    }
+    df = df__from_cols(cols, nout);   /* frees the columns on failure */
+    if (!df)
+        it->failed = true;
+    it->rows_before += nrows;
+    it->left -= nrows;
+    goto done;
+
+oom:
+    df__set_error("out of memory");
+    it->failed = true;
+done:
+    for (size_t c = 0; p->plan && c < p->ncols; c++) {
+        df__pool_free(&p->plan[c].pool);
+        df__col_free(p->plan[c].col);
+        p->plan[c].col = NULL;
+    }
+    DF_FREE(cols);
+    return df;
+}
+
+/* Can any row of this block pass? Uses the smallest and largest value that the
+ * file records for each column. */
+static bool df__pq_block_may_pass(df_chunks *it, const df__pq_group *g)
+{
+    for (size_t k = 0; k < it->nconds; k++) {
+        const df_cond *c = &it->where[k];
+        if (c->text)
+            continue;
+        for (size_t i = 0; i < it->pq.nfields; i++) {
+            const df__pq_col *pc = &it->pq.cols[i];
+            double lo, hi;
+            if (pc->use && strcmp(pc->name, c->col) == 0
+                && df__pq_bounds(pc, &g->chunks[pc->leaf], &lo, &hi)
+                && df__block_ruled_out(c, lo, hi))
+                return false;
+        }
+    }
+    return true;
+}
+
+/* The next block of a Parquet file. */
+static df_t *df__chunks_pq_rows(df_chunks *it)
+{
+    df__pq_file *f = &it->pq;
+
+    for (; it->group < f->m.ngroups && it->left; it->group++) {
+        const df__pq_group *g = &f->m.groups[it->group];
+        if (g->nrows < 0 || g->nchunks != f->nleaves) {
+            df__set_error("Parquet: row group %zu does not match the schema", it->group);
+            it->failed = true;
+            return NULL;
+        }
+        if (g->nrows == 0)
+            continue;
+        if (!df__pq_block_may_pass(it, g)) {
+            it->skipped++;
+            continue;
+        }
+
+        f->first_group = it->group;
+        f->ngroups = it->group + 1;
+        f->nrows = (uint64_t)g->nrows;
+        f->o.max_rows = it->left == SIZE_MAX ? 0 : it->left;
+        df_t *df = NULL;
+        if (df__pq_alloc_cols(f) && df__pq_load(f))
+            df = df__pq_table(f);
+
+        for (size_t i = 0; i < f->nfields; i++) {
+            df__pool_free(&f->cols[i].pool);
+            df__col_free(f->cols[i].col);
+            f->cols[i].col = NULL;
+        }
+        if (!df) {
+            it->failed = true;
+            return NULL;
+        }
+        if (it->left != SIZE_MAX)
+            it->left -= df_nrows(df);
+        it->group++;
+        return df;
+    }
+
+    it->done = true;
+    return NULL;
+}
+
+DF_API df_t *df_chunks_next(df_chunks *it)
+{
+    while (it && !it->done && !it->failed && it->left) {
+        df_t *df = it->parquet ? df__chunks_pq_rows(it) : df__chunks_csv_rows(it);
+        if (!df)
+            return NULL;
+
+        if (it->nconds && !df__keep_where(df, it->where)) {
+            df_free(df);
+            it->failed = true;
+            return NULL;
+        }
+        if (df_nrows(df))
+            return df;
+        df_free(df);              /* no row passed: go on to the next part */
+    }
+    return NULL;
+}
+
+DF_API bool df_chunks_ok(const df_chunks *it)
+{
+    return it && !it->failed;
+}
+
+DF_API size_t df_chunks_skipped(const df_chunks *it)
+{
+    return it ? it->skipped : 0;
+}
+
+static df_chunks *df__chunks_new(void)
+{
+    df_chunks *it = (df_chunks *)DF_CALLOC(1, sizeof(df_chunks));
+    if (!it)
+        df__set_error("out of memory");
+    return it;
+}
+
+DF_API df_chunks *df_chunks_csv(const char *path, df_csv_opts opts, size_t rows)
+{
+    df_chunks *it = df__chunks_new();
+    if (!it)
+        return NULL;
+    if (!df__src_open(&it->src, path, "a regular file")) {
+        DF_FREE(it);
+        return NULL;
+    }
+    return df__chunks_csv_start(it, opts, rows);
+}
+
+/* it->src is set. Frees the iterator and returns NULL on failure. */
+static df_chunks *df__chunks_pq_start(df_chunks *it, df_parquet_opts o)
+{
+    it->parquet = true;
+    it->left = o.max_rows ? o.max_rows : SIZE_MAX;
+    it->pq.s = &it->src;
+    it->pq.o = o;
+
+    if (!df__copy_conds(it, o.where)) {
+        df__set_error("out of memory");
+        df_chunks_close(it);
+        return NULL;
+    }
+    if (!df__pq_open_footer(&it->pq) || !df__pq_schema(&it->pq) || !df__pq_select(&it->pq)
+        || !df__pq_check_types(&it->pq)) {
+        df_chunks_close(it);
+        return NULL;
+    }
+    it->pq.o.usecols = NULL;      /* used above only */
+    it->pq.o.where = NULL;
+    return it;
+}
+
+DF_API df_chunks *df_chunks_parquet(const char *path, df_parquet_opts opts)
+{
+    df_chunks *it = df__chunks_new();
+    if (!it)
+        return NULL;
+    if (!df__src_open(&it->src, path, "a regular file")) {
+        DF_FREE(it);
+        return NULL;
+    }
+    return df__chunks_pq_start(it, opts);
+}
+
+/* Add the file's columns to df, with no rows. */
+static bool df__chunks_empty(df_chunks *it, df_t *df)
+{
+    size_t n = it->parquet ? it->pq.nfields : it->pass.ncols;
+
+    if (it->parquet) {
+        it->pq.nrows = 0;
+        if (!df__pq_alloc_cols(&it->pq))
+            return false;
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        bool use = it->parquet ? it->pq.cols[i].use : it->pass.plan[i].use;
+        if (!use)
+            continue;
+        if (!it->parquet && !df__csv_alloc_col(&it->pass.plan[i], it->headers[i], 0))
+            return false;
+
+        void **slot = it->parquet ? &it->pq.cols[i].col : &it->pass.plan[i].col;
+        const df_col_hdr *h = df__hdr(*slot);
+        if (!df__add_col(df, h->name, *slot, h->elem_size, h->type))
+            return false;
+        *slot = NULL;                 /* df owns it now */
+    }
+    return true;
+}
+
+/* Take every part and put them together. Closes the iterator. */
+static df_t *df__chunks_collect(df_chunks *it)
+{
+    if (!it)
+        return NULL;
+
+    df_t *all = df_new();
+    df_t *part;
+    while (all && (part = df_chunks_next(it))) {
+        if (!df_append(all, part)) {
+            df_free(all);
+            all = NULL;
+        }
+        df_free(part);
+    }
+    if (!df_chunks_ok(it)) {
+        df_free(all);
+        all = NULL;
+    }
+
+    /* No row passed: return the columns with no rows. */
+    if (all && all->ncols == 0 && !df__chunks_empty(it, all)) {
+        df_free(all);
+        all = NULL;
+    }
+
+    df_chunks_close(it);
+    return all;
+}
+
+/* The readers use these when "where" is set. They take over the open source. */
+static df_t *df__csv_read_where(df__src *s, df_csv_opts o)
+{
+    df_chunks *it = df__chunks_new();
+    if (!it)
+        return NULL;
+
+    it->src = *s;
+    memset(s, 0, sizeof(*s));
+    return df__chunks_collect(df__chunks_csv_start(it, o, 65536));
+}
+
+static df_t *df__pq_read_where(df__src *s, df_parquet_opts o)
+{
+    df_chunks *it = df__chunks_new();
+    if (!it)
+        return NULL;
+
+    it->src = *s;
+    memset(s, 0, sizeof(*s));
+    return df__chunks_collect(df__chunks_pq_start(it, o));
 }
 
 #undef DF__PRIV

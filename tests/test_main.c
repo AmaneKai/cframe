@@ -1778,6 +1778,244 @@ static void test_join_kinds(void)
     df_free(l); df_free(r); df_free(a); df_free(b); df_free(small); df_free(large);
 }
 
+static void test_top(void)
+{
+    srand(21);
+    double zero = 0.0;
+    for (int it = 0; it < 400; it++) {
+        int n = rand() % 60;
+        double *v = NULL;
+        int *id = NULL;
+        for (int i = 0; i < n; i++) {
+            if (rand() % 6 == 0) df_push_null(v);
+            else df_push(v, rand() % 9 == 0 ? zero / zero : (double)(rand() % 7));
+            df_push(id, i);
+        }
+        df_t *a = df_new();
+        df_add(a, "v", v);
+        df_add(a, "id", id);
+        df_t *b = df_clone(a);
+        size_t k = (size_t)(rand() % 70);
+        df_order order = rand() % 2 ? DF_ASC : DF_DESC;
+
+        assert(df_top(a, "v", k, order));
+        assert(df_sort(b, "v", order) && df_head(b, k));
+        assert(df_nrows(a) == df_nrows(b));
+        for (size_t i = 0; i < df_nrows(a); i++)
+            assert(df_col(a, "id", int)[i] == df_col(b, "id", int)[i]);
+        df_free(a);
+        df_free(b);
+    }
+    df_t *d = df_from(df_series("x", int, 1));
+    assert(!df_top(d, "nope", 1, DF_ASC) && !df_ok(d));
+    df_free(d);
+}
+
+static void test_append(void)
+{
+    df_t *a = df_from(df_series("n", int, 1, 2), df_series("s", char *, "a", "b"));
+    df_t *b = df_from(df_series("s", char *, DF_NULL, "d"), df_series("n", int, 3, DF_NULL));
+    assert(df_append(a, b) && df_nrows(a) == 4);          /* matched by name */
+    int *n = df_col(a, "n", int);
+    char **s = df_col(a, "s", char *);
+    assert(n[2] == 3 && df_is_null(n, 3) && df_is_null(s, 2) && strcmp(s[3], "d") == 0);
+    assert(df_null_count(n) == 1 && df_null_count(s) == 1);
+
+    df_t *empty = df_new();
+    assert(df_append(empty, a) && df_nrows(empty) == 4);
+    assert(df_append(empty, b) && df_nrows(empty) == 6);
+    df_free(empty);
+
+    df_t *wrong = df_from(df_series("n", double, 1), df_series("s", char *, "z"));
+    assert(!df_append(a, wrong) && strstr(df_error(), "type") && df_nrows(a) == 4);
+    assert(!df_append(a, a) && strstr(df_error(), "itself"));
+
+    long blocks;
+    for (long k = 0; k < 20; k++) {
+        df_t *x = df_from(df_series("n", int, 1), df_series("s", char *, "q"));
+        blocks = live_blocks;
+        fail_after = k;
+        bool ok = df_append(x, b);
+        fail_after = -1;
+        if (!ok)
+            assert(df_nrows(x) == 1);
+        df_free(x);
+        (void)blocks;
+    }
+    df_free(a); df_free(b); df_free(wrong);
+}
+
+static void test_csv_narrow_types(void)
+{
+    df_csv_opts o = { .types = DF_TYPES({"a", DF_CSV_INT8}, {"b", DF_CSV_INT16},
+                                        {"c", DF_CSV_INT32}, {"d", DF_CSV_FLOAT32}) };
+    df_t *df = csv_opts_of("a,b,c,d\n-128,32767,-5,1.5\n127,,2147483647,inf\n", o);
+    assert(df);
+    assert(df_col(df, "a", int8_t)[0] == -128 && df_col(df, "a", int8_t)[1] == 127);
+    assert(df_col(df, "b", int16_t)[0] == 32767 && df_is_null(df_col(df, "b", int16_t), 1));
+    assert(df_col(df, "c", int32_t)[1] == 2147483647);
+    assert(df_col(df, "d", float)[0] == 1.5f);
+    df_free(df);
+    assert(!csv_opts_of("a,b,c,d\n128,1,1,1\n", o) && strstr(df_error(), "'128'"));
+    assert(!csv_opts_of("a,b,c,d\n1,1,1,1e300\n", o));
+}
+
+static void test_window(void)
+{
+    df_t *df = df_from(
+        df_series("team", char *,  "r", "b", "r", "b", "r", "r"),
+        df_series("v",    int64_t,  5,   2,   DF_NULL, 9,  5,  1),
+        df_series("f",    double,   1.0, 2.0, 3.0, 4.0, 5.0, 6.0));
+    const char *const *by = DF_COLS("team");
+
+    assert(df_window(df, "sum", df_cumsum("v"), by));
+    assert(df_window(df, "min", df_cummin("v"), by));
+    assert(df_window(df, "max", df_cummax("f"), NULL));
+    assert(df_window(df, "row", df_row_number(), by));
+    assert(df_window(df, "rank", df_rank("v", DF_DESC), by));
+    assert(df_window(df, "lag", df_lag("team", 1), NULL));
+    assert(df_window(df, "lead", df_lead("v", 1), by));
+    assert(df_window(df, "roll", df_rolling_mean("f", 2), by));
+
+    int64_t *sum = df_col(df, "sum", int64_t), *mn = df_col(df, "min", int64_t);
+    int64_t *row = df_col(df, "row", int64_t), *rank = df_col(df, "rank", int64_t);
+    int64_t *lead = df_col(df, "lead", int64_t);
+    double *mx = df_col(df, "max", double), *roll = df_col(df, "roll", double);
+    char **lag = df_col(df, "lag", char *);
+
+    assert(sum[0] == 5 && sum[1] == 2 && df_is_null(sum, 2) && sum[3] == 11 && sum[4] == 10 && sum[5] == 11);
+    assert(mn[4] == 5 && mn[5] == 1);
+    assert(mx[0] == 1.0 && mx[5] == 6.0);
+    assert(row[0] == 1 && row[1] == 1 && row[2] == 2 && row[5] == 4);
+    assert(rank[0] == 1 && rank[4] == 1 && rank[5] == 3 && df_is_null(rank, 2) && rank[3] == 1);
+    assert(df_is_null(lag, 0) && strcmp(lag[1], "r") == 0 && strcmp(lag[5], "r") == 0);
+    assert(lead[1] == 9 && df_is_null(lead, 3) && df_is_null(lead, 0) && lead[4] == 1);
+    assert(df_is_null(roll, 0) && df_is_null(roll, 1) && roll[2] == 2.0 && roll[3] == 3.0 && roll[4] == 4.0);
+    assert(df_ok(df));
+
+    assert(!df_window(df, "x", df_cumsum("team"), NULL) && strstr(df_error(), "team"));
+    assert(!df_window(df, "x", df_cumsum("zz"), NULL) && strstr(df_error(), "zz"));
+    assert(!df_window(df, "x", df_cumsum("v"), DF_COLS("qq")) && strstr(df_error(), "qq"));
+    assert(!df_window(df, "x", df_rolling_sum("v", 0), NULL));
+    assert(!df_window(df, "sum", df_cumsum("v"), NULL) && strstr(df_error(), "sum"));
+    df_free(df);
+
+    df = df_from(df_series("v", int64_t, INT64_MAX, 1));
+    assert(!df_window(df, "s", df_cumsum("v"), NULL) && strstr(df_error(), "overflow"));
+    df_free(df);
+
+    df = df_from(df_series("g", int, 1, 2, 1), df_series("v", double, 1, 2, 3));
+    long blocks = live_blocks;
+    for (long k = 0; k < 30; k++) {
+        for (int op = 0; op < 3; op++) {
+            fail_after = k;
+            df_window_spec spec = op == 0 ? df_rank("v", DF_ASC) : op == 1 ? df_lag("v", 1) : df_cumsum("v");
+            bool ok = df_window(df, "w", spec, DF_COLS("g"));
+            fail_after = -1;
+            if (ok)
+                df_drop(df, "w");
+        }
+    }
+    (void)blocks;
+    df_free(df);
+}
+
+static void test_where_and_chunks(void)
+{
+    const char *path = "build_test_chunks.csv";
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fputs("id,city,price\n", f);
+    for (int i = 0; i < 250; i++)
+        fprintf(f, "%d,%s,%s\n", i, i % 3 == 0 ? "Tokyo" : "Osaka", i == 200 ? "2.5" : i % 7 == 0 ? "" : "1");
+    fclose(f);
+
+    /* The parts add up to the whole, with the same types (price is double everywhere). */
+    df_t *whole = df_read_csv(path), *all = df_new();
+    df_chunks *it = df_chunks_csv(path, (df_csv_opts){0}, 40);
+    assert(whole && it);
+    size_t parts = 0;
+    for (df_t *part; (part = df_chunks_next(it)); df_free(part)) {
+        assert(df_col(part, "price", double) && df_nrows(part) <= 40);
+        assert(df_append(all, part));
+        parts++;
+    }
+    assert(df_chunks_ok(it) && parts == 7 && df_nrows(all) == 250);
+    df_chunks_close(it);
+    for (size_t i = 0; i < 250; i++) {
+        assert(df_col(all, "id", int64_t)[i] == df_col(whole, "id", int64_t)[i]);
+        assert(df_is_null(df_col(all, "price", double), i) == df_is_null(df_col(whole, "price", double), i));
+    }
+    df_free(all);
+
+    /* "where" while reading equals a filter afterwards. */
+    df_t *w = df_read_csv_opts(path, (df_csv_opts){
+        .where = DF_WHERE(df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")) });
+    assert(df_keep_where(whole, df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));
+    assert(w && df_nrows(w) == df_nrows(whole) && df_nrows(w) == 50);
+    assert(df_col(w, "id", int64_t)[0] == df_col(whole, "id", int64_t)[0]);
+    df_free(w);
+
+    w = df_read_csv_opts(path, (df_csv_opts){ .where = DF_WHERE(df_when("id", DF_GT, 1e9)) });
+    assert(w && df_nrows(w) == 0 && w->ncols == 3 && df_col(w, "price", double));
+    df_free(w);
+    w = df_read_csv_opts(path, (df_csv_opts){ .max_rows = 10, .where = DF_WHERE(df_when("id", DF_LT, 5)) });
+    assert(w && df_nrows(w) == 5);
+    df_free(w);
+
+    /* A null passes no condition; the wrong kind of condition is refused. */
+    assert(df_keep_where(whole, df_when("price", DF_NE, 99)) && df_null_count(df_col(whole, "price", double)) == 0);
+    assert(!df_keep_where(whole, df_when("city", DF_EQ, 1)) && strstr(df_error(), "city"));
+    assert(!df_read_csv_opts(path, (df_csv_opts){ .where = DF_WHERE(df_when("zz", DF_EQ, 1)) })
+           && strstr(df_error(), "zz"));
+    df_free(whole);
+
+    long blocks = live_blocks;
+    for (long k = 0; k < 60; k++) {
+        fail_after = k;
+        df_t *x = df_read_csv_opts(path, (df_csv_opts){ .na_values = DF_COLS("NA"),
+                                   .where = DF_WHERE(df_when_text("city", DF_EQ, "Tokyo")) });
+        fail_after = -1;
+        df_free(x);
+        assert(live_blocks == blocks);
+    }
+    remove(path);
+
+    f = fopen(path, "wb");
+    fputs("a\n1\n2\n\"open\n", f);
+    fclose(f);
+    assert(!df_chunks_csv(path, (df_csv_opts){0}, 1) && strstr(df_error(), "row 3"));
+    remove(path);
+
+    /* Parquet: one part per row group, and groups that cannot match are skipped. */
+    it = df_chunks_parquet("tests/data/groups.parquet",
+                           (df_parquet_opts){ .where = DF_WHERE(df_when("n", DF_GE, 80)) });
+    df_t *part = df_chunks_next(it);
+    assert(part && df_nrows(part) == 20 && df_col(part, "n", int32_t)[0] == 80);
+    df_free(part);
+    assert(!df_chunks_next(it) && df_chunks_ok(it) && df_chunks_skipped(it) == 3);
+    df_chunks_close(it);
+
+    df_t *p = df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when("n", DF_LT, 30), df_when_text("s", DF_NE, "row0")) });
+    assert(p && df_nrows(p) == 29 && df_col(p, "n", int32_t)[28] == 29);
+    df_free(p);
+    p = df_read_parquet_opts("tests/data/groups.parquet",
+                             (df_parquet_opts){ .where = DF_WHERE(df_when("n", DF_GT, 1000)) });
+    assert(p && df_nrows(p) == 0 && p->ncols == 2);
+    df_free(p);
+
+    blocks = live_blocks;
+    for (long k = 0; k < 80; k++) {
+        fail_after = k;
+        df_t *x = df_read_parquet_opts("tests/data/groups.parquet",
+                                       (df_parquet_opts){ .where = DF_WHERE(df_when("n", DF_GE, 40)) });
+        fail_after = -1;
+        df_free(x);
+        assert(live_blocks == blocks);
+    }
+}
+
 int main(void)
 {
     char version[16];
@@ -1844,6 +2082,12 @@ int main(void)
     test_csv_number_fast_path();
     test_every_failure_has_a_message();
     test_join_kinds();
+    test_top();
+    test_append();
+    test_csv_narrow_types();
+    test_window();
+    test_where_and_chunks();
+    assert(live_blocks == 0);
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

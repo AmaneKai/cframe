@@ -737,6 +737,35 @@ A semi or anti join keeps left columns only.
 Integer keys of different widths match by value.
 A right column with a taken name gets `_right`, then `_right2`, and so on.
 
+## Top rows, appending and windows
+
+```c
+df_top(df, "price", 10, DF_DESC);          /* the 10 largest, in order */
+df_append(df, more);                       /* same names and types */
+df_window(df, "running", df_cumsum("qty"), DF_COLS("city"));
+```
+
+Window functions: `df_cumsum`, `df_cummin`, `df_cummax`, `df_row_number`, `df_rank`, `df_lag`,
+`df_lead`, `df_rolling_sum` and `df_rolling_mean`. They use the current row order.
+
+## Conditions and large files
+
+```c
+df_t *df = df_read_csv_opts("sales.csv", (df_csv_opts){
+    .where = DF_WHERE(df_when("amount", DF_GT, 100), df_when_text("city", DF_EQ, "Tokyo")),
+});
+
+df_chunks *it = df_chunks_csv("huge.csv", (df_csv_opts){0}, 100000);
+for (df_t *part; (part = df_chunks_next(it)); df_free(part)) {
+    /* work on one part */
+}
+if (!df_chunks_ok(it)) puts(df_error());
+df_chunks_close(it);
+```
+
+A null passes no condition. `df_keep_where` applies conditions to a dataframe.
+`df_chunks_parquet` returns one row group at a time, and skips groups that cannot match.
+
 ## Memory and ownership
 
 | Object | Who frees it |

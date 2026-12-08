@@ -15,4 +15,6 @@ On failure they return `false`, and `df_ok` returns `false` after that.
 | [`df_desc`](man/df_desc.md) | makes a sort key for descending order, for `df_sort_by` |
 | [`df_drop_nulls`](man/df_drop_nulls.md) | removes rows that have a null in the named columns |
 | [`df_drop_any_null`](man/df_drop_any_null.md) | removes rows that have a null in any column |
+| [`df_top`](man/df_top.md) | keeps the rows with the smallest or largest values |
+| [`df_append`](man/df_append.md) | adds the rows of one dataframe below another |
 | [`df_shrink`](man/df_shrink.md) | frees the memory that removed rows left behind |

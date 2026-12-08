@@ -26,6 +26,7 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | `na_values` | Words that mean null. They replace the default words. |
 | `skip_space` | Ignore spaces before each field. |
 | `infer_quoted` | Find number types in quoted fields too. |
+| `where` | Keep only rows that pass. Write it with `DF_WHERE`. |
 | `drop_fraction` | Accept `12:00:00.123` and drop the fraction. |
 
 | Type | Column type | Accepts |
@@ -36,4 +37,6 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | `DF_CSV_BOOL` | `bool` | `true`, `false`, `1`, `0`. |
 | `DF_CSV_DATE` | `int64_t` | `2026-01-05` |
 | `DF_CSV_DATETIME` | `int64_t` | `2026-01-05 10:30:00` |
+| `DF_CSV_INT8`, `DF_CSV_INT16`, `DF_CSV_INT32` | `int8_t`, `int16_t`, `int32_t` | Whole numbers that fit. |
+| `DF_CSV_FLOAT32` | `float` | Numbers, with less precision. |
 | `DF_CSV_AUTO` | Found from the values. | Anything. |

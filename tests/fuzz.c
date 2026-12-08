@@ -39,7 +39,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     df_t *df;
 
     if (mode & 1) {
-        df_parquet_opts o = { .max_rows = (mode & 2) ? 7u : 0u };
+        df_parquet_opts o = { .max_rows = (mode & 2) ? 7u : 0u,
+                              .where = (mode & 4) ? DF_WHERE(df_when("n", DF_GE, 40)) : NULL };
         df = df_read_parquet_mem(body, n, o);
     } else {
         df_csv_opts o = {
@@ -50,6 +51,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             .usecols = (mode & 32) ? DF_COLS("a") : NULL,
             .types = (mode & 64) ? DF_TYPES({"a", DF_CSV_DATETIME}) : NULL,
             .skip_rows = (mode & 128) ? 1u : 0u,
+            .where = (mode & 6) == 6 ? DF_WHERE(df_when("b", DF_GT, 0)) : NULL,
         };
         df = df_read_csv_mem_opts((const char *)body, n, o);
     }
@@ -108,6 +110,7 @@ int main(int argc, char **argv)
         seed_file("tests/data/int96.parquet"),
         seed_file("tests/data/wide_decimal.parquet"),
         seed_file("tests/data/nested.parquet"),
+        seed_file("tests/data/groups.parquet"),
         seed_text("a,b,c\n1,2.5,x\n-0,,\"q\"\"q\"\r\nfoo,1e3,\"\"\n"),
         seed_text("\xEF\xBB\xBF" "a;b\n2026-01-02 03:04:05;NA\n\n9223372036854775808;inf\n"),
         seed_text("a\n1\n2\n\n\"line\nbreak\"\n  4  \n12345678901234567.5\n"),
@@ -126,8 +129,8 @@ int main(int argc, char **argv)
 
         if (copy[0] == 0)
             copy[0] = (unsigned char)(pick(128) * 2);        /* CSV options */
-        else if (pick(4) == 0)
-            copy[0] = 3;                                     /* Parquet with max_rows */
+        else
+            copy[0] = (unsigned char)(1 + 2 * pick(4));      /* Parquet: max_rows, where */
 
         for (size_t m = pick(8); m > 0 && len > 1; m--) {
             size_t at = 1 + pick(len - 1);

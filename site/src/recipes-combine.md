@@ -4,7 +4,7 @@ These recipes join tables and split work between them.
 
 ## Stack two tables
 
-CFrames has no function for this. Copy the values into new columns.
+Use `df_append`. The names and types must match.
 
 ```c
 {{#include ../examples/recipes-combine-Stack-two-tables.c}}

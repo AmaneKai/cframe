@@ -836,9 +836,13 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     if (pc->kind == DF_CSV_AUTO)
         pc->kind = DF_CSV_STRING;
 
-    size_t esz = pc->kind == DF_CSV_STRING ? sizeof(char *)
-               : pc->kind == DF_CSV_FLOAT  ? sizeof(double)
-               : pc->kind == DF_CSV_BOOL   ? sizeof(bool)
+    size_t esz = pc->kind == DF_CSV_STRING  ? sizeof(char *)
+               : pc->kind == DF_CSV_FLOAT   ? sizeof(double)
+               : pc->kind == DF_CSV_BOOL    ? sizeof(bool)
+               : pc->kind == DF_CSV_INT8    ? sizeof(int8_t)
+               : pc->kind == DF_CSV_INT16   ? sizeof(int16_t)
+               : pc->kind == DF_CSV_INT32   ? sizeof(int32_t)
+               : pc->kind == DF_CSV_FLOAT32 ? sizeof(float)
                : sizeof(int64_t);
 
     pc->col = df__col_grow(NULL, nrows, esz);
@@ -854,6 +858,10 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     case DF_CSV_STRING: h->type = DF_T_STR;  h->own_ptrs = true; break;
     case DF_CSV_FLOAT:  h->type = df__type((double)0); h->is_flt = true; break;
     case DF_CSV_BOOL:   h->type = DF_T_BOOL; h->is_uns = true; break;
+    case DF_CSV_INT8:    h->type = df__type((int8_t)0);  break;
+    case DF_CSV_INT16:   h->type = df__type((int16_t)0); break;
+    case DF_CSV_INT32:   h->type = df__type((int32_t)0); break;
+    case DF_CSV_FLOAT32: h->type = DF_T_FLOAT; h->is_flt = true; break;
     default:
         h->type = df__type((int64_t)0);
         h->time_kind = pc->kind == DF_CSV_DATE ? 1 : pc->kind == DF_CSV_DATETIME ? 2 : 0;
@@ -894,6 +902,7 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     int64_t i = 0;
     double f = 0.0;
     bool b = false;
+    union { int8_t i8; int16_t i16; int32_t i32; float f32; } narrow = {0};
     const void *value = &i;
     bool ok;
 
@@ -903,6 +912,21 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     } else if (pc->kind == DF_CSV_BOOL) {
         ok = df__parse_bool_span(s, len, &b);
         value = &b;
+    } else if (pc->kind == DF_CSV_FLOAT32) {
+        ok = df__csv_parse_f64(s, len, &f);
+        narrow.f32 = (float)f;
+        /* A finite number too large for float would turn into infinity. */
+        if (ok && f - f == 0 && narrow.f32 - narrow.f32 != 0)
+            ok = false;
+        value = &narrow.f32;
+    } else if (pc->kind >= DF_CSV_INT8 && pc->kind <= DF_CSV_INT32) {
+        ok = df__csv_parse_i64(s, len, &i);
+        int64_t max = pc->kind == DF_CSV_INT8 ? INT8_MAX
+                    : pc->kind == DF_CSV_INT16 ? INT16_MAX : INT32_MAX;
+        ok = ok && i <= max && i >= -max - 1;
+        if (pc->kind == DF_CSV_INT8)       { narrow.i8 = (int8_t)i;   value = &narrow.i8; }
+        else if (pc->kind == DF_CSV_INT16) { narrow.i16 = (int16_t)i; value = &narrow.i16; }
+        else                               { narrow.i32 = (int32_t)i; value = &narrow.i32; }
     } else if (pc->kind == DF_CSV_INT) {
         ok = df__csv_parse_i64(s, len, &i);
         if (ok && i == 0 && memchr(s, '-', len))
@@ -1066,6 +1090,7 @@ typedef struct {
     size_t             row;
     const char        *why;        /* what is wrong with the text; NULL means out of memory */
     bool               reported;   /* the error message is already set */
+    size_t             base;       /* rows before this pass, for messages */
 } df__csv_pass;
 
 typedef enum {
@@ -1082,7 +1107,7 @@ static df__csv_step df__csv_push(df__csv_pass *p, df__csv_col *pc, size_t c, boo
 
     if (bad) {
         df__set_error("CSV data row %zu, column '%s': '%.40s' does not fit the type",
-                      p->row + 1, p->headers[c], p->cell->data);
+                      p->base + p->row + 1, p->headers[c], p->cell->data);
         p->reported = true;
     }
     return DF__CSV_FAIL;       /* otherwise: out of memory */
@@ -1252,7 +1277,7 @@ static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
 
 fail:
     if (p->why)
-        df__set_error("CSV data row %zu: %s", p->row + 1, p->why);
+        df__set_error("CSV data row %zu: %s", p->base + p->row + 1, p->why);
     else if (!p->reported)
         df__set_error("CSV: out of memory");
 
@@ -1330,8 +1355,13 @@ static bool df__csv_load(df__csv_pass *p, bool *redo, size_t *limit, size_t *nro
     return true;
 }
 
+static df_t *df__csv_read_where(df__src *s, df_csv_opts o);
+
 static df_t *df__csv_read(df__src *s, df_csv_opts o)
 {
+    if (o.where && o.where[0].col)
+        return df__csv_read_where(s, o);
+
     if (!o.delim)
         o.delim = ',';
     if (o.delim == '"' || o.delim == '\n' || o.delim == '\r') {

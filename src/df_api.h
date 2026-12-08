@@ -53,9 +53,11 @@
  *     function returns (df_read, df_clone, df_join, df_summarize) is yours.
  *
  *  6. WHAT IS HERE
- *     Make       df_new df_from df_series df_push df_add df_derive
+ *     Make       df_new df_from df_series df_push df_add df_derive df_append
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts] df_write_csv
- *     Rows       df_filter df_head df_tail df_slice df_sort df_sort_by
+ *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
+ *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
+ *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
  *     Nulls      df_is_null df_set_null df_fill_null df_drop_nulls
  *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
@@ -199,6 +201,27 @@ DF_API df_t  *df_clone(const df_t *df);
 /* Free a column that no dataframe owns, and set the pointer to NULL. */
 #define df_col_free(a) df__col_release(&(a))
 
+/* ==================== Conditions ==================== */
+
+/* A filter written as data, so that a reader can use it while it reads. A null
+ * (or NaN) passes no condition. A date column compares in seconds. */
+typedef enum { DF_EQ, DF_NE, DF_LT, DF_LE, DF_GT, DF_GE } df_cmp;
+
+typedef struct {
+    const char *col;
+    df_cmp      cmp;
+    double      value;     /* for a number column */
+    const char *text;      /* for a string column, else NULL */
+} df_cond;
+
+#define df_when(col, cmp, value)     ((df_cond){ (col), (cmp), (value), NULL })
+#define df_when_text(col, cmp, text) ((df_cond){ (col), (cmp), 0, (text) })
+/* All conditions must hold. */
+#define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL } })
+
+/* Keep the rows of df that pass. False on failure. */
+#define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
+
 /* ==================== Files ==================== */
 
 /* Every reader returns a new dataframe that you free, or NULL on failure. */
@@ -210,7 +233,10 @@ DF_API df_t  *df_read(const char *path);
  * path versions need a regular file; use the _mem versions for other input. */
 typedef enum {
     DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
-    DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME
+    DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME,
+    /* Smaller columns, to save memory: int8_t, int16_t, int32_t and float. A
+     * whole number that does not fit makes the read fail. */
+    DF_CSV_INT8, DF_CSV_INT16, DF_CSV_INT32, DF_CSV_FLOAT32
 } df_csv_type;
 
 typedef struct {
@@ -229,6 +255,7 @@ typedef struct {
     bool                   skip_space;   /* ignore spaces before a field */
     bool                   infer_quoted; /* find number types in quoted fields too */
     bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
+    const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
 } df_csv_opts;
 
 /* Lists for the options and for the multi-column functions. */
@@ -248,11 +275,36 @@ DF_API bool   df_write_csv(const df_t *df, const char *path);
 typedef struct {
     const char *const *usecols;   /* DF_COLS(...) */
     size_t             max_rows;  /* 0 reads all rows */
+    const df_cond     *where;     /* DF_WHERE(...): blocks that cannot match are skipped */
 } df_parquet_opts;
 
 DF_API df_t  *df_read_parquet(const char *path);
 DF_API df_t  *df_read_parquet_opts(const char *path, df_parquet_opts opts);
 DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts);
+
+/* ---------- A file in parts ---------- */
+
+/* For a file that should not be in memory all at once. Open it, take parts
+ * until NULL, then check df_chunks_ok and close:
+ *
+ *     df_chunks *it = df_chunks_csv("huge.csv", (df_csv_opts){0}, 100000);
+ *     for (df_t *part; (part = df_chunks_next(it)); df_free(part)) { ... }
+ *     if (!df_chunks_ok(it)) puts(df_error());
+ *     df_chunks_close(it);
+ *
+ * The condition columns must be among the loaded ones. max_rows counts the rows
+ * read from the file, before "where". */
+typedef struct df_chunks df_chunks;
+
+/* rows is the size of a part; 0 means 65536. The file is first read once, to
+ * give every part the same column types. NULL on failure. */
+DF_API df_chunks *df_chunks_csv(const char *path, df_csv_opts opts, size_t rows);
+/* A part is one row group of the file. */
+DF_API df_chunks *df_chunks_parquet(const char *path, df_parquet_opts opts);
+DF_API df_t      *df_chunks_next(df_chunks *it);          /* yours to free */
+DF_API bool       df_chunks_ok(const df_chunks *it);      /* false after a failure */
+DF_API size_t     df_chunks_skipped(const df_chunks *it); /* Parquet blocks not read */
+DF_API void       df_chunks_close(df_chunks *it);
 
 /* ==================== Read a column ==================== */
 
@@ -337,6 +389,16 @@ typedef struct {
 /* Sorting keeps the order of equal rows and puts nulls last. No row moves if it
  * fails. */
 DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
+
+/* Keep the n rows with the smallest (DF_ASC) or largest (DF_DESC) values, in
+ * that order. The result is the same as df_sort then df_head, without sorting
+ * every row. */
+DF_API bool   df_top(df_t *df, const char *col_name, size_t n, df_order order);
+
+/* Add the rows of `more` below the rows of df. Columns are matched by name; both
+ * must have the same names and types. An empty df (from df_new) takes them all.
+ * No row is added if it fails. */
+DF_API bool   df_append(df_t *df, const df_t *more);
 
 #define df_asc(col)  ((df_sort_key){ (col), DF_ASC })
 #define df_desc(col) ((df_sort_key){ (col), DF_DESC })
@@ -481,6 +543,37 @@ DF_API df_t  *df_join(const df_t *left, const df_t *right,
                       const char *key_col, df_join_how how);
 #define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))
 
+/* ==================== Window functions ==================== */
+
+/* One result for each row, from the rows of its group in their current order:
+ * sort first to choose the order. */
+typedef enum {
+    DF_WIN_SUM, DF_WIN_MIN, DF_WIN_MAX,
+    DF_WIN_ROW_NUMBER, DF_WIN_RANK, DF_WIN_LAG, DF_WIN_LEAD,
+    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN
+} df_window_op;
+
+typedef struct {
+    df_window_op op;
+    const char  *col;
+    size_t       n;       /* rows back, rows ahead, or the window size */
+    df_order     order;   /* for the rank */
+} df_window_spec;
+
+#define df_cumsum(col)         ((df_window_spec){ DF_WIN_SUM, (col), 0, DF_ASC })
+#define df_cummin(col)         ((df_window_spec){ DF_WIN_MIN, (col), 0, DF_ASC })
+#define df_cummax(col)         ((df_window_spec){ DF_WIN_MAX, (col), 0, DF_ASC })
+#define df_row_number()        ((df_window_spec){ DF_WIN_ROW_NUMBER, NULL, 0, DF_ASC })
+#define df_rank(col, order)    ((df_window_spec){ DF_WIN_RANK, (col), 0, (order) })
+#define df_lag(col, k)         ((df_window_spec){ DF_WIN_LAG, (col), (k), DF_ASC })
+#define df_lead(col, k)        ((df_window_spec){ DF_WIN_LEAD, (col), (k), DF_ASC })
+#define df_rolling_sum(col, w) ((df_window_spec){ DF_WIN_ROLLING_SUM, (col), (w), DF_ASC })
+#define df_rolling_mean(col, w) ((df_window_spec){ DF_WIN_ROLLING_MEAN, (col), (w), DF_ASC })
+
+/* Add the column `name`. `by` lists the group columns with DF_COLS, or is NULL
+ * for one group. Nulls and NaN give null and are not counted. False on failure. */
+DF_API bool   df_window(df_t *df, const char *name, df_window_spec spec, const char *const *by);
+
 /* ==================== Dates ==================== */
 
 /* A date column is an int64_t column of seconds since 1970, with no time zone. */
@@ -572,6 +665,9 @@ DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
 DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col, const char *val_text);
+
+/* Conditions */
+DF_API bool   df__keep_where(df_t *df, const df_cond *where);
 
 /* Group and join */
 DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);

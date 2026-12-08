@@ -18,6 +18,8 @@ IMPL_FILES = (
     "df_csv.c",
     "df_parquet.c",
     "df_agg.c",
+    "df_window.c",
+    "df_stream.c",
 )
 
 LOCAL_INCLUDE = re.compile(r'^\s*#include\s+"df_[^"]+"\s*\n?', re.MULTILINE)

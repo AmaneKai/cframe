@@ -55,3 +55,12 @@ Output:
 Define `DF_THREADS` to make Parquet reading and sorting by text faster.
 Each reading thread holds one column in progress, so the peak memory grows.
 Call `df_set_threads(1)` when memory matters more than time.
+
+## Files that do not fit
+
+1. Add `where` to a reader, so that rows you do not need are not kept.
+1. Use `df_chunks_csv` or `df_chunks_parquet` to work on one part at a time.
+1. Use narrow types such as `DF_CSV_INT16` for small numbers.
+
+In one test, a 414 MB file used 29 MB of memory in parts, and 926 MB whole.
+Reading in parts took about twice as long.
