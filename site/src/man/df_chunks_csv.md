@@ -18,6 +18,8 @@ df_chunks *df_chunks_csv(const char *path, df_csv_opts opts, size_t rows)
 Use it for a file that does not fit in memory.
 It first reads the file once to find the column types.
 So every part has the same types.
+Set `types` for every loaded column to skip that first read.
+Reading is then about twice as fast.
 
 | Argument | Meaning |
 |---|---|

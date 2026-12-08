@@ -764,6 +764,8 @@ df_chunks_close(it);
 ```
 
 A null passes no condition. `df_keep_where` applies conditions to a dataframe.
+With `where` or `df_chunks_csv`, CFrames first reads a CSV file once to find the column types.
+Give every loaded column a type in `types` to skip that read.
 `df_chunks_parquet` returns one row group at a time, and skips groups that cannot match.
 
 ## Memory and ownership

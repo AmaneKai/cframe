@@ -18,6 +18,7 @@ DF_WHERE(condition, ...)
 The reader then keeps only rows that pass.
 Rows that fail do not stay in memory.
 The condition columns must be loaded columns.
+Set `types` for every loaded column to make a CSV read faster.
 
 | Argument | Meaning |
 |---|---|

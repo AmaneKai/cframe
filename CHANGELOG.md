@@ -6,7 +6,7 @@ The first release. The API can still change.
 
 - Dataframes with typed columns and nulls, in one header, `df.h`.
 - CSV reading and writing, with options for columns, types, delimiter and null words.
-  The reader makes one pass over the file and never holds the whole file in memory.
+  The reader never holds the whole file text in memory.
 - Parquet reading without libraries: uncompressed and Snappy files, flat columns.
 - `df_read` reads a CSV or a Parquet file.
 - Number, string, true/false, date and datetime columns. Equal strings share memory.
@@ -16,7 +16,7 @@ The first release. The API can still change.
 - Top-N rows, appending, and window functions.
 - Reading files in parts, and filtering while reading.
 - Smaller CSV column types: int8, int16, int32 and float.
-- Optional threads (`DF_THREADS`) for Parquet reading and sorting.
+- One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.
 

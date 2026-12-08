@@ -365,8 +365,9 @@ These are the limits of version 0.0.1.
 
 - CFrames uses one thread unless `DF_THREADS` is defined. Even then, only Parquet reading and sorting
   by text use threads. CSV reading, grouping and joins use one thread.
-- Reading a CSV file costs about 5 times as much time as reading the same data from Parquet.
-- A CSV integer column always uses 8 bytes for each value.
+- Reading a CSV file takes about twice as long as reading the same data from Parquet on one thread.
+- `df_chunks_csv`, and a CSV read with `where`, read the file twice unless every loaded column has a type.
+- A CSV integer column uses 8 bytes for each value, unless you ask for a narrower type.
 - Each row of a string column holds an 8-byte pointer. There is no category type with small codes.
 - `df_shrink` and `df__keep_rows` do not shrink memory by themselves: a filter keeps the old capacity.
   Shrinking moves the columns, and `df_filter` promises that column pointers stay valid.

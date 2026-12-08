@@ -204,6 +204,12 @@ static bool df__chunks_types(df_chunks *it)
     const char *why = NULL;
     size_t row = 0;
 
+    bool known = true;
+    for (size_t c = 0; c < p->ncols; c++)
+        known = known && (!p->plan[c].use || p->plan[c].forced);
+    if (known)
+        return true;               /* every type is given: nothing to find out */
+
     while ((!it->o.max_rows || row < it->o.max_rows) && df__peek(p->s) != EOF) {
         int first = df__peek(p->s);
         if (p->ncols > 1 && (first == '\r' || first == '\n')) {

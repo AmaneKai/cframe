@@ -187,7 +187,10 @@ static void *df__window_rank(const void *src, df_order order, const df__groups *
     void *col = df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false);
     size_t *idx = (size_t *)DF_MALLOC((n ? n : 1) * sizeof(size_t));
     size_t *tmp = (size_t *)DF_MALLOC((n ? n : 1) * sizeof(size_t));
-    if (!col || !idx || !tmp) {
+    const df_col_hdr *h = df__hdr(src);
+    bool number = !h->own_ptrs && h->type != DF_T_OTHER && df__is_int_size(h->elem_size);
+    uint64_t *keys = number ? (uint64_t *)DF_MALLOC((n ? n : 1) * sizeof(uint64_t)) : NULL;
+    if (!col || !idx || !tmp || (number && !keys)) {
         df__col_free(col);
         col = NULL;
     }
@@ -195,7 +198,11 @@ static void *df__window_rank(const void *src, df_order order, const df__groups *
     for (size_t gr = 0; col && gr < g->ngroups; gr++) {
         size_t len = g->start[gr + 1] - g->start[gr];
         memcpy(idx, g->rows + g->start[gr], len * sizeof(size_t));
-        df__mergesort_idx(src, len, order, idx, tmp);
+        /* The radix sort is much faster, but not for a handful of rows. */
+        if (number && len > 128)
+            df__radix_idx(src, len, order, idx, tmp, keys);
+        else
+            df__mergesort_idx(src, len, order, idx, tmp);
 
         int64_t rank = 0;
         for (size_t i = 0; i < len; i++) {
@@ -209,6 +216,7 @@ static void *df__window_rank(const void *src, df_order order, const df__groups *
 
     DF_FREE(idx);
     DF_FREE(tmp);
+    DF_FREE(keys);
     return col;
 }
 

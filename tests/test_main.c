@@ -1949,6 +1949,21 @@ static void test_where_and_chunks(void)
     df_free(all);
 
     /* "where" while reading equals a filter afterwards. */
+    /* With every type given, there is no first pass, and the result is the same. */
+    df_csv_opts typed = { .types = DF_TYPES({"id", DF_CSV_INT}, {"city", DF_CSV_STRING},
+                                            {"price", DF_CSV_FLOAT}) };
+    df_chunks *quick = df_chunks_csv(path, typed, 64);
+    size_t rows = 0;
+    for (df_t *part; (part = df_chunks_next(quick)); df_free(part)) {
+        for (size_t i = 0; i < df_nrows(part); i++, rows++) {
+            assert(df_col(part, "id", int64_t)[i] == df_col(whole, "id", int64_t)[rows]);
+            assert(df_is_null(df_col(part, "price", double), i)
+                   == df_is_null(df_col(whole, "price", double), rows));
+        }
+    }
+    assert(df_chunks_ok(quick) && rows == 250);
+    df_chunks_close(quick);
+
     df_t *w = df_read_csv_opts(path, (df_csv_opts){
         .where = DF_WHERE(df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")) });
     assert(df_keep_where(whole, df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));

@@ -297,7 +297,9 @@ DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts o
 typedef struct df_chunks df_chunks;
 
 /* rows is the size of a part; 0 means 65536. The file is first read once, to
- * give every part the same column types. NULL on failure. */
+ * give every part the same column types. Give the type of every loaded column in
+ * opts.types to skip that first read, which makes it about twice as fast. NULL
+ * on failure. */
 DF_API df_chunks *df_chunks_csv(const char *path, df_csv_opts opts, size_t rows);
 /* A part is one row group of the file. */
 DF_API df_chunks *df_chunks_parquet(const char *path, df_parquet_opts opts);

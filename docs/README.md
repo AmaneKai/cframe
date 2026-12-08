@@ -9,6 +9,9 @@ You copy one file, `df.h`, into your project.
 The library needs only C11 and the standard library.
 It reads CSV and Parquet files, and writes CSV files.
 
+**Website, with a manual page and an example for every function:**
+<https://amanekai.github.io/cframe/>
+
 ## Contents
 
 - [Quick start](#quick-start)
@@ -199,6 +202,7 @@ The test passes when the last line is `All tests passed!`.
 | `df.h` | The single-header library. The build makes this file. |
 | `src/df_api.h` | The public types, functions and macros. |
 | `src/df_internal.h` | Private helpers and the allocator macros. |
+| `src/df_threads.c` | The threads that `DF_THREADS` turns on. |
 | `src/df_col.c` | Columns, dataframes, series and row filters. |
 | `src/df_print.c` | The table printer. |
 | `src/df_ops.c` | Row and column operations, and sorting. |
@@ -208,8 +212,12 @@ The test passes when the last line is `All tests passed!`.
 | `site/` | The website: mdBook pages and their example programs. |
 | `tests/data/` | Parquet files for the tests, and the script that makes them. |
 | `src/df_agg.c` | Statistics, group-by and joins. |
+| `src/df_window.c` | Window functions. |
+| `src/df_stream.c` | Conditions, and reading a file in parts. |
 | `tools/amalgamate.py` | The script that joins the `src/` files into `df.h`. |
 | `tests/test_main.c` | The test program. |
+| `tests/test_threads.c` | Compares threaded and single-threaded results. |
+| `tests/fuzz.c` | Feeds damaged input to the file readers. |
 | `examples/basic.c` | An example program. It shows series, hand-built columns, nulls and filters. |
 | `examples/titanic/` | A program that reads a small CSV file. |
 | `LICENSE` | The MIT license. |
