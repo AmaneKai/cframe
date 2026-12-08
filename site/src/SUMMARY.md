@@ -128,5 +128,7 @@
 # More
 
 - [Build options](options.md)
+  - [df_set_threads](man/df_set_threads.md)
+  - [df_threads](man/df_threads.md)
 - [Limits](limits.md)
 - [Questions](faq.md)

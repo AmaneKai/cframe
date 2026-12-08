@@ -152,6 +152,7 @@ Define these macros before you include `df.h`.
 |---|---|
 | `DF_IMPLEMENTATION` | Adds the function bodies to this file. |
 | `DF_STATIC` | Makes every public function `static`. Use it when only one file uses CFrames. |
+| `DF_THREADS` | Lets sorting and Parquet reading use several threads. Add `-pthread` on Linux. |
 | `DF_ASSERT` | Replaces `assert` for a refused push or `df_col_free`. See [`df_push`](api.md#df_pushcol-val). |
 | `DF_MALLOC`, `DF_REALLOC`, `DF_CALLOC`, `DF_FREE` | Replace the memory allocator. Define all four together. |
 
@@ -216,7 +217,7 @@ The test passes when the last line is `All tests passed!`.
 ## Status
 
 The version is 0.0.1. CFrames is at an early stage, and the API can change between versions.
-It is made for low memory use and plain C code. It uses one thread.
+It is made for low memory use and plain C code. It uses one thread unless you define `DF_THREADS`.
 [Internals: known issues](internals.md#known-issues) lists the limits,
 and the [changelog](../CHANGELOG.md) lists what each version holds.
 

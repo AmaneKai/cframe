@@ -80,6 +80,7 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_set`](man/df_set.md) | changes one row |
 | [`df_set_null`](man/df_set_null.md) | makes one row null |
 | [`df_shrink`](man/df_shrink.md) | frees the memory that removed rows left behind |
+| [`df_set_threads`](man/df_set_threads.md) | sets how many threads CFrames may use |
 | [`df_slice`](man/df_slice.md) | keeps `count` rows, starting at row `offset` |
 | [`df_sort`](man/df_sort.md) | sorts rows by one column |
 | [`df_sort_by`](man/df_sort_by.md) | sorts rows by several columns |
@@ -91,6 +92,7 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_summarize`](man/df_summarize.md) | groups by one or more columns |
 | [`df_tail`](man/df_tail.md) | keeps the last `n` rows |
 | [`DF_TYPES`](man/DF_TYPES.md) | sets the type of some columns |
+| [`df_threads`](man/df_threads.md) | returns how many threads CFrames will use |
 | [`df_weekday`](man/df_weekday.md) | returns the day of the week |
 | [`df_write_csv`](man/df_write_csv.md) | writes a dataframe to a CSV file |
 | [`df_year`](man/df_year.md) | returns the year |

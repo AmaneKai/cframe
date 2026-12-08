@@ -12,6 +12,7 @@ The first release. The API can still change.
 - Number, string, true/false, date and datetime columns. Equal strings share memory.
 - Filter, sort, select, rename and computed columns.
 - Statistics, median, group-by and joins on one or more keys.
+- Optional threads (`DF_THREADS`) for Parquet reading and sorting.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.
 

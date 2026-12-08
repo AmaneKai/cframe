@@ -17,4 +17,5 @@ Know these limits before you depend on CFrames. The version is 0.0.1, and the AP
 - The text of a string column is read-only. Change a row with `df_set`.
 - `df_print` does not shorten wide tables.
 - String functions change ASCII letters only.
-- CFrames uses one thread.
+- CFrames uses one thread unless you define `DF_THREADS`.
+- With threads, only Parquet reading and sorting by text get faster.

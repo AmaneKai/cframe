@@ -1365,8 +1365,6 @@ typedef struct {
     size_t          nfields, nleaves;
     size_t          ngroups;          /* the row groups to read */
     uint64_t        nrows;
-    df__pq_buf      chunk;
-    df__pq_dec      d;
 } df__pq_file;
 
 static bool df__pq_open_footer(df__pq_file *f)
@@ -1494,7 +1492,25 @@ static bool df__pq_prepare(df__pq_file *f)
 }
 
 /* Check one column chunk's metadata, load its bytes and decode them. */
-static bool df__pq_load_chunk(df__pq_file *f, df__pq_col *pc, const df__pq_group *g)
+/* The buffers that one worker uses to decode. */
+typedef struct {
+    df__pq_buf chunk;
+    df__pq_dec d;
+} df__pq_scratch;
+
+static void df__pq_scratch_free(df__pq_scratch *w)
+{
+    df__pq_drop_dict(&w->d);
+    DF_FREE(w->d.page.data);
+    DF_FREE(w->d.vals.data);
+    DF_FREE(w->d.levels.data);
+    DF_FREE(w->d.text.data);
+    DF_FREE(w->chunk.data);
+}
+
+/* lock, if not NULL, guards the file: workers share one read position. */
+static bool df__pq_load_chunk(df__pq_file *f, df__pq_scratch *w, df__mutex *lock,
+                              df__pq_col *pc, const df__pq_group *g)
 {
     const df__pq_chunk *c = &g->chunks[pc->leaf];
     if (c->external || !c->has_meta || c->type != pc->el->type) {
@@ -1516,32 +1532,35 @@ static bool df__pq_load_chunk(df__pq_file *f, df__pq_col *pc, const df__pq_group
         df__set_error("Parquet: column '%s': its offsets are damaged", pc->name);
         return false;
     }
-    if (!df__pq_reserve(&f->chunk, (size_t)c->comp_size + 1)) {
+    if (!df__pq_reserve(&w->chunk, (size_t)c->comp_size + 1)) {
         df__set_error("out of memory");
         return false;
     }
-    if (!df__src_read_at(f->s, (uint64_t)start, (size_t)c->comp_size, f->chunk.data)) {
+    if (lock) DF__MUTEX_LOCK(lock);
+    bool got = df__src_read_at(f->s, (uint64_t)start, (size_t)c->comp_size, w->chunk.data);
+    if (lock) DF__MUTEX_UNLOCK(lock);
+    if (!got) {
         df__set_error("Parquet: cannot read column '%s'", pc->name);
         return false;
     }
 
     size_t before = df_len(pc->col);
-    f->d.pc = pc;
-    f->d.codec = c->codec;
-    f->d.ptype = c->type;
-    f->d.fixed_len = pc->el->type_length > 0 ? (size_t)pc->el->type_length : 0;
-    f->d.dec_bytes = pc->target == DF__PT_DEC_BYTES;
-    f->d.why = NULL;
+    w->d.pc = pc;
+    w->d.codec = c->codec;
+    w->d.ptype = c->type;
+    w->d.fixed_len = pc->el->type_length > 0 ? (size_t)pc->el->type_length : 0;
+    w->d.dec_bytes = pc->target == DF__PT_DEC_BYTES;
+    w->d.why = NULL;
 
-    bool ok = df__pq_chunk_read(&f->d, f->chunk.data, (size_t)c->comp_size, c->num_values);
-    df__pq_drop_dict(&f->d);
+    bool ok = df__pq_chunk_read(&w->d, w->chunk.data, (size_t)c->comp_size, c->num_values);
+    df__pq_drop_dict(&w->d);
     if (ok && df_len(pc->col) - before != (size_t)g->nrows) {
         ok = false;
-        f->d.why = "its row count does not match the row group";
+        w->d.why = "its row count does not match the row group";
     }
     if (!ok) {
-        if (f->d.why)
-            df__set_error("Parquet: column '%s': %s", pc->name, f->d.why);
+        if (w->d.why)
+            df__set_error("Parquet: column '%s': %s", pc->name, w->d.why);
         else
             df__set_error("out of memory");
     }
@@ -1579,15 +1598,100 @@ static void df__pq_file_free(df__pq_file *f)
         df__pool_free(&f->cols[i].pool);
         df__col_free(f->cols[i].col);
     }
-    df__pq_drop_dict(&f->d);
-    DF_FREE(f->d.page.data);
-    DF_FREE(f->d.vals.data);
-    DF_FREE(f->d.levels.data);
-    DF_FREE(f->d.text.data);
-    DF_FREE(f->chunk.data);
     DF_FREE(f->cols);
     DF_FREE(f->footer);
     df__pq_meta_free(&f->m);
+}
+
+/* All row groups of one column after another, on the caller's thread. */
+static bool df__pq_load_serial(df__pq_file *f)
+{
+    df__pq_scratch w;
+    memset(&w, 0, sizeof(w));
+    bool ok = true;
+
+    for (size_t g = 0; ok && g < f->ngroups; g++) {
+        for (size_t i = 0; ok && i < f->nfields; i++) {
+            if (f->cols[i].use)
+                ok = df__pq_load_chunk(f, &w, NULL, &f->cols[i], &f->m.groups[g]);
+        }
+    }
+
+    df__pq_scratch_free(&w);
+    return ok;
+}
+
+/* One task reads one column. Each worker has its own buffers. */
+typedef struct {
+    df__pq_file    *f;
+    size_t         *fields;      /* the columns to read */
+    df__pq_scratch *scratch;     /* one for each worker */
+    char          (*errors)[200];/* one for each task; empty if it worked */
+    df__mutex       lock;
+} df__pq_jobs;
+
+static void df__pq_column_task(void *ctx, size_t task, size_t worker)
+{
+    df__pq_jobs *j = (df__pq_jobs *)ctx;
+    df__pq_col *pc = &j->f->cols[j->fields[task]];
+
+    for (size_t g = 0; g < j->f->ngroups; g++) {
+        if (!df__pq_load_chunk(j->f, &j->scratch[worker], &j->lock, pc, &j->f->m.groups[g])) {
+            snprintf(j->errors[task], sizeof(j->errors[task]), "%s", df_error());
+            return;
+        }
+    }
+}
+
+static bool df__pq_load(df__pq_file *f)
+{
+    size_t ncols = 0;
+    for (size_t i = 0; i < f->nfields; i++)
+        ncols += f->cols[i].use;
+
+    /* Each worker holds a column chunk and its decoded values. Past four, reading
+     * gets no faster, and the memory keeps growing. */
+    size_t workers = (size_t)df_threads();
+    if (workers > 4) workers = 4;
+    if (workers > ncols) workers = ncols;
+    if (workers < 2 || f->nrows < DF_PARALLEL_MIN_ROWS)
+        return df__pq_load_serial(f);
+
+    df__pq_jobs j;
+    memset(&j, 0, sizeof(j));
+    j.f = f;
+    j.fields = (size_t *)DF_MALLOC(ncols * sizeof(size_t));
+    j.scratch = (df__pq_scratch *)DF_CALLOC(workers, sizeof(df__pq_scratch));
+    j.errors = (char (*)[200])DF_CALLOC(ncols, sizeof(*j.errors));
+
+    bool ok = j.fields && j.scratch && j.errors;
+    if (!ok) {
+        df__set_error("out of memory");
+    } else {
+        size_t n = 0;
+        for (size_t i = 0; i < f->nfields; i++) {
+            if (f->cols[i].use)
+                j.fields[n++] = i;
+        }
+
+        DF__MUTEX_INIT(&j.lock);
+        df__parallel(ncols, workers, df__pq_column_task, &j);
+        DF__MUTEX_FREE(&j.lock);
+
+        for (size_t t = 0; ok && t < ncols; t++) {
+            if (j.errors[t][0]) {
+                df__set_error("%s", j.errors[t]);    /* the first column that failed */
+                ok = false;
+            }
+        }
+    }
+
+    for (size_t i = 0; j.scratch && i < workers; i++)
+        df__pq_scratch_free(&j.scratch[i]);
+    DF_FREE(j.scratch);
+    DF_FREE(j.fields);
+    DF_FREE(j.errors);
+    return ok;
 }
 
 static df_t *df__pq_read(df__src *s, df_parquet_opts o)
@@ -1595,18 +1699,10 @@ static df_t *df__pq_read(df__src *s, df_parquet_opts o)
     df__pq_file f = { .s = s, .o = o };
     df_t *df = NULL;
 
-    if (!df__pq_open_footer(&f) || !df__pq_schema(&f) || !df__pq_select(&f) || !df__pq_prepare(&f))
-        goto done;
+    if (df__pq_open_footer(&f) && df__pq_schema(&f) && df__pq_select(&f) && df__pq_prepare(&f)
+        && df__pq_load(&f))
+        df = df__pq_table(&f);
 
-    for (size_t g = 0; g < f.ngroups; g++) {
-        for (size_t i = 0; i < f.nfields; i++) {
-            if (f.cols[i].use && !df__pq_load_chunk(&f, &f.cols[i], &f.m.groups[g]))
-                goto done;
-        }
-    }
-    df = df__pq_table(&f);
-
-done:
     df__pq_file_free(&f);
     return df;
 }

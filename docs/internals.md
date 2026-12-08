@@ -355,7 +355,8 @@ These are the limits of version 0.0.1.
 
 ### Speed and memory
 
-- CFrames uses one thread. polars reads files several times faster on a computer with many cores.
+- CFrames uses one thread unless `DF_THREADS` is defined. Even then, only Parquet reading and sorting
+  by text use threads. CSV reading, grouping and joins use one thread.
 - Reading a CSV file costs about 5 times as much time as reading the same data from Parquet.
 - A CSV integer column always uses 8 bytes for each value.
 - Each row of a string column holds an 8-byte pointer. There is no category type with small codes.
