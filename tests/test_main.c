@@ -722,6 +722,143 @@ static void test_csv(void)
     assert(live_blocks == 0);
 }
 
+static void test_stats_and_describe(void)
+{
+    df_t *df = df_from(
+        df_series("name", char *,  "a", "b", "c", "d", "e", "f", "g", "h", "i"),
+        df_series("x",    int64_t, 2,   4,   4,   4,   5,   5,   7,   9,   DF_NULL)
+    );
+    assert(df);
+
+    int64_t *x = df_col(df, "x", int64_t);
+    assert(df_col_sum(x)  == 40.0);
+    assert(df_col_mean(x) == 5.0);
+    assert(df_col_min(x)  == 2.0);
+    assert(df_col_max(x)  == 9.0);
+    double sd = df_col_std(x);
+    assert(sd > 1.999999 && sd < 2.000001);   /* exact population std = 2.0 */
+
+    printf("\n--- df_describe ---\n");
+    df_describe(df);
+
+    /* Non-numeric column returns NaN for mean/min/max/std */
+    char **n = df_col(df, "name", char *);
+    double nm = df_col_mean(n);
+    assert(nm != nm);
+
+    /* OOM during df_describe leaks zero blocks */
+    for (long k = 0; k < 15; k++) {
+        fail_after = k;
+        df_describe(df);
+        fail_after = -1;
+    }
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+static void test_groupby(void)
+{
+    df_t *df = df_from(
+        df_series("city",  char *,  "Tokyo", "Osaka", "Tokyo", "Osaka", "Tokyo", DF_NULL),
+        df_series("price", double,  100.0,   50.0,    200.0,   DF_NULL, 300.0,   40.0)
+    );
+    assert(df);
+
+    assert(df_groupby(df, "city",
+        df_count("orders"),
+        df_sum("price",  "revenue"),
+        df_mean("price", "avg_price"),
+        df_min("price",  "min_price"),
+        df_max("price",  "max_price")
+    ));
+
+    assert(df_nrows(df) == 3 && df->ncols == 6);
+    printf("\n--- df_groupby ---\n");
+    df_print(df, 0);
+
+    char    **city = df_col(df, "city",      char *);
+    int64_t  *ord  = df_col(df, "orders",    int64_t);
+    double   *rev  = df_col(df, "revenue",   double);
+    double   *avg  = df_col(df, "avg_price", double);
+    double   *lo   = df_col(df, "min_price", double);
+    double   *hi   = df_col(df, "max_price", double);
+    assert(city && ord && rev && avg && lo && hi);
+
+    /* Groups appear in first-seen order: Tokyo, Osaka, NULL */
+    assert(strcmp(city[0], "Tokyo") == 0 && ord[0] == 3 && rev[0] == 600.0 && avg[0] == 200.0 && lo[0] == 100.0 && hi[0] == 300.0);
+    assert(strcmp(city[1], "Osaka") == 0 && ord[1] == 2 && rev[1] == 50.0  && avg[1] == 50.0);
+    assert(df_is_null(city, 2)           && ord[2] == 1 && rev[2] == 40.0);
+
+    df_free(df);
+
+    /* OOM stress test on df_groupby: df stays untouched and 0 blocks leak */
+    for (long k = 0; k < 20; k++) {
+        df_t *t = df_from(
+            df_series("k", char *, "a", "b", "a"),
+            df_series("v", double, 1.0, 2.0, 3.0)
+        );
+        fail_after = k;
+        bool ok = df_groupby(t, "k", df_count("n"), df_sum("v", "s"));
+        fail_after = -1;
+        if (!ok) assert(!df_ok(t) && df_nrows(t) == 3);
+        df_free(t);
+    }
+
+    assert(live_blocks == 0);
+}
+
+static void test_join(void)
+{
+    df_t *users = df_from(
+        df_series("id",   int64_t, 1,       2,     3,         DF_NULL),
+        df_series("name", char *,  "alice", "bob", "charlie", "ghost")
+    );
+    df_t *orders = df_from(
+        df_series("id",     int64_t, 1,     1,     3,     99,    DF_NULL),
+        df_series("amount", double,  50.0,  75.0,  20.0,  999.0, 10.0),
+        df_series("name",   char *,  "o1",  "o2",  "o3",  "o4",  "o5")   /* collides -> name_right */
+    );
+    assert(users && orders);
+
+    /* INNER JOIN: id=1 matches twice (50, 75), id=3 matches once (20), NULL never matches NULL */
+    df_t *inner = df_join(users, orders, "id", DF_JOIN_INNER);
+    assert(inner && df_nrows(inner) == 3 && inner->ncols == 4);
+    int64_t *iid = df_col(inner, "id",         int64_t);
+    double  *iam = df_col(inner, "amount",     double);
+    char   **irn = df_col(inner, "name_right", char *);
+    assert(iid && iam && irn);
+    assert(iid[0] == 1 && iam[0] == 50.0 && strcmp(irn[0], "o1") == 0);
+    assert(iid[1] == 1 && iam[1] == 75.0 && strcmp(irn[1], "o2") == 0);
+    assert(iid[2] == 3 && iam[2] == 20.0 && strcmp(irn[2], "o3") == 0);
+
+    /* LEFT JOIN: keeps bob (id=2 -> NULL amount) and ghost (NULL id -> NULL amount) */
+    df_t *left = df_join(users, orders, "id", DF_JOIN_LEFT);
+    assert(left && df_nrows(left) == 5 && left->ncols == 4);
+    printf("\n--- df_join (LEFT) ---\n");
+    df_print(left, 0);
+
+    double *lam = df_col(left, "amount", double);
+    char  **lnm = df_col(left, "name",   char *);
+    assert(strcmp(lnm[2], "bob") == 0   && df_is_null(lam, 2));
+    assert(strcmp(lnm[4], "ghost") == 0 && df_is_null(lam, 4));
+
+    df_free(inner);
+    df_free(left);
+
+    /* OOM stress test on df_join */
+    for (long k = 0; k < 25; k++) {
+        fail_after = k;
+        df_t *oom = df_join(users, orders, "id", DF_JOIN_LEFT);
+        fail_after = -1;
+        if (oom) df_free(oom);
+    }
+
+    df_free(users);
+    df_free(orders);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -747,7 +884,9 @@ int main(void)
     test_select_drop_clone();
     test_sort();
     test_csv();
-
+    test_stats_and_describe();
+    test_groupby();
+    test_join();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

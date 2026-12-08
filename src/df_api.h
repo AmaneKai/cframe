@@ -103,6 +103,36 @@ DF_API bool   df_write_csv(const df_t *df, const char *path);
 DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
 DF_API df_t  *df_read_csv(const char *path);
 
+DF_API double df_col_sum(const void *col);
+DF_API double df_col_mean(const void *col);
+DF_API double df_col_min(const void *col);
+DF_API double df_col_max(const void *col);
+DF_API double df_col_std(const void *col);
+DF_API void   df_describe(const df_t *df);
+
+typedef enum {
+    DF_AGG_COUNT,
+    DF_AGG_SUM,
+    DF_AGG_MEAN,
+    DF_AGG_MIN,
+    DF_AGG_MAX
+} df_agg_op;
+
+typedef struct {
+    const char *col;
+    df_agg_op   op;
+    const char *alias;
+} df_agg;
+
+DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);
+
+typedef enum {
+    DF_JOIN_INNER = 0,
+    DF_JOIN_LEFT  = 1
+} df_join_how;
+
+DF_API df_t  *df_join(const df_t *left, const df_t *right,
+                      const char *key_col, df_join_how how);
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
@@ -198,6 +228,18 @@ typedef struct { char unused; } df__untyped;
 #define df_drop(df, ...) \
     df__drop((df), (const char *const[]){ __VA_ARGS__ }, \
              sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+
+#define df_count(alias)     ((df_agg){ NULL,  DF_AGG_COUNT, (alias) })
+#define df_sum(col, alias)  ((df_agg){ (col), DF_AGG_SUM,   (alias) })
+#define df_mean(col, alias) ((df_agg){ (col), DF_AGG_MEAN,  (alias) })
+#define df_min(col, alias)  ((df_agg){ (col), DF_AGG_MIN,   (alias) })
+#define df_max(col, alias)  ((df_agg){ (col), DF_AGG_MAX,   (alias) })
+
+#define df_groupby(df, key_col, ...) \
+    df__groupby((df), (key_col), (const df_agg[]){ __VA_ARGS__ }, \
+                sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
+
 
 #endif /* DF_API_H */
 

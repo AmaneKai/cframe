@@ -14,6 +14,7 @@ IMPL_FILES = (
     "df_print.c",
     "df_ops.c",
     "df_csv.c",
+    "df_agg.c",
 )
 
 LOCAL_INCLUDE = re.compile(r'^\s*#include\s+"df_[^"]+"\s*\n?', re.MULTILINE)
