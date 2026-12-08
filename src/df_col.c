@@ -191,6 +191,9 @@ DF_API bool df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
     df__hdr(grown)->type = type;
     df__hdr(grown)->is_flt = is_flt;
     df__hdr(grown)->is_uns = is_uns;
+    if (type == DF_T_STR)
+        df__hdr(grown)->own_ptrs = true;
+
     memcpy(col_ptr, &grown, sizeof(void *));
 
     return true;
@@ -319,15 +322,6 @@ DF_API bool df_set_null(void *col, size_t row)
     return true;
 }
 
-/* A dataframe frees its own columns. */
-DF_API bool df__can_free(const void *col)
-{
-    bool owned = df__hdr(col)->in_frame;
-    DF_ASSERT(!owned && "df_col_free on a column that a dataframe owns");
-
-    return !owned;
-}
-
 DF_API void df__col_free(void *col)
 {
     if (!col) 
@@ -345,6 +339,24 @@ DF_API void df__col_free(void *col)
     DF_FREE(hdr->name);
     DF_FREE(hdr->valid);
     DF_FREE(hdr);
+}
+
+/* Free a column that no dataframe owns, and set the caller's pointer to NULL. */
+DF_API void df__col_release(void *col_ptr)
+{
+    void *col = NULL;
+    memcpy(&col, col_ptr, sizeof(void *));
+    if (!col)
+        return;
+
+    bool owned = df__hdr(col)->in_frame;
+    DF_ASSERT(!owned && "df_col_free on a column that a dataframe owns");
+    if (owned)
+        return;
+
+    df__col_free(col);
+    col = NULL;
+    memcpy(col_ptr, &col, sizeof(void *));
 }
 
 DF_API df_t *df_new(void)
@@ -427,6 +439,7 @@ static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_
         return false;
 
     df__hdr(empty)->type = type;
+    df__hdr(empty)->own_ptrs = type == DF_T_STR;
     if (df__attach_col(df, name, empty, elem_size, type))
         return true;
 

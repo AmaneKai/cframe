@@ -476,6 +476,33 @@ static void test_failure_leaks(void)
     assert(live_blocks == 0);
 }
 
+/* Bug: df_col_free used its argument several times. */
+static void test_col_free_once(void)
+{
+    int *v[2] = { df_series("a", int, 1), df_series("b", int, 2) };
+    int n = 2;
+    df_col_free(v[--n]);
+    assert(n == 1 && !v[1] && v[0] && v[0][0] == 1);
+    df_col_free(v[--n]);
+    assert(n == 0 && !v[0] && live_blocks == 0);
+}
+
+/* Bug: df_add refused a const void * column, and a column of only
+ * pushed nulls did not count as a string column. */
+static void test_const_void_and_null_strings(void)
+{
+    const void *c = df_series("c", int, 1);
+    char **s = NULL;
+    assert(df_push_null(s));
+
+    df_t *df = df_new();
+    assert(df_add(df, "c", c) && df_add(df, "s", s));
+    assert(df_col(df, "c", int)[0] == 1);
+    assert(strstr(print_to_string(df), "| s    |"));   /* Left-aligned. */
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -494,6 +521,8 @@ int main(void)
     test_push_refused();
     test_add_void_pointer();
     test_failure_leaks();
+    test_col_free_once();
+    test_const_void_and_null_strings();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

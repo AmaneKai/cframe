@@ -69,7 +69,7 @@ DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type typ
                                     bool is_flt, bool is_uns);
 DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
 DF_API void   df__col_free(void *col);
-DF_API bool   df__can_free(const void *col);
+DF_API void   df__col_release(void *col_ptr);
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
                               size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
@@ -119,20 +119,20 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_push_null(a) \
     df__col_push_null_ptr(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
 
-#define df_col_free(a) \
-    do { \
-        if ((a) && df__can_free(a)) { df__col_free(a); (a) = NULL; } \
-    } while (0)
+/* The macro uses `a` once, so an argument such as v[--n] is safe. */
+#define df_col_free(a) df__col_release(&(a))
 
 /* A void * column has no pointer type. df_add then passes size 0,
  * and uses the size and type that the column header stores. */
 typedef struct { char unused; } df__untyped;
 
-#define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, default: (col)))
-#define df__is_void(col) _Generic((col), void *: true, default: false)
+#define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, \
+                                    const void *: (df__untyped *)0, default: (col)))
+#define df__is_void(col) _Generic((col), void *: true, const void *: true, default: false)
+#define df__col_arg(col) _Generic((col), const void *: (void *)(col), default: (col))
 
 #define df_add(df, name, col) \
-    df__add_col((df), (name), (col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+    df__add_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
                 df__type(df__elem(col)))
 
 #define df_series(name, T, ...) \

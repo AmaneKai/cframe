@@ -108,6 +108,8 @@ df_t *df = df_from(
 - A column is `NULL`, for example because `df_series` could not allocate memory.
 - The columns do not all have the same length.
 - A column appears twice, or a dataframe already owns it.
+- A column has no name. A column that you build with `df_push` has no name:
+  add it with `df_add` instead.
 - Memory allocation fails.
 
 When `df_from` returns `NULL`, it frees the columns that you gave it.
@@ -188,6 +190,9 @@ if (!score) {
     /* No column "score", or it does not hold doubles. */
 }
 ```
+
+The type on the left is for the compiler.
+The type in `df_col` is checked against the column when the program runs.
 
 Always check the result. CFrames cannot check the type when the program compiles,
 because it finds the column by name when the program runs.
