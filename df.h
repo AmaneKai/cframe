@@ -92,6 +92,10 @@ DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col);
 
+DF_API bool df__select(df_t *df, const char *const *names, size_t nnames); 
+DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames);
+DF_API df_t *df_clone(const df_t *df);
+
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
@@ -179,6 +183,14 @@ typedef struct { char unused; } df__untyped;
     df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
         ? ((col)[df__first_null(col)] = (val), df__fill_commit(col)) \
         : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
+
+#define df_select(df, ...) \
+    df__select((df), (const char *const[]){ __VA_ARGS__ }, \
+               sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+#define df_drop(df, ...) \
+    df__drop((df), (const char *const[]){ __VA_ARGS__ }, \
+             sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
 
 #endif /* DF_API_H */
 
@@ -1078,7 +1090,9 @@ DF_API void df_print(const df_t *df, size_t max_rows)
 }
 
 /* ==================== df_ops.c ==================== */
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 static void df__col_drop_range(void *col, size_t from, size_t to) 
@@ -1333,6 +1347,173 @@ DF_API bool df__fill_commit(void *col)
     memset(hdr->valid, 1, hdr->len);
     hdr->null_count = 0;
     return true;
+}
+
+static size_t df__find_col_idx(const df_t *df, const char *name) 
+{
+    if (!df || !name)
+        return SIZE_MAX;
+    
+    for (size_t c = 0; c < df->ncols; ++c) {
+        const char *cname = df_col_name(df->cols[c]);
+        if (cname && strcmp(cname, name) == 0) 
+            return c;
+    }
+
+    return SIZE_MAX;
+}
+
+DF_API bool df__select(df_t *df, const char *const *names, size_t nnames)
+{
+    if (!df || !names || nnames == 0 || df->cols == 0) {
+        df__fail(df);
+        return false;
+    }
+
+    void **next = (void **)DF_MALLOC(nnames * sizeof(void *));
+    bool *kept = (bool *)DF_CALLOC(df->ncols, sizeof(bool));
+    if (!next || !kept) {
+        DF_FREE(next);
+        DF_FREE(kept);
+        df__fail(df);
+        return false;
+    }
+
+    for (size_t i = 0; i < nnames; ++i) {
+        size_t idx = df__find_col_idx(df, names[i]);
+        if (idx == SIZE_MAX || kept[idx]) {
+            DF_FREE(next);
+            DF_FREE(kept);
+            df__fail(df);
+            return false;
+        }
+
+        kept[idx] = true;
+        next[i] = df->cols[idx];
+    }
+
+    for (size_t c = 0; c < df->ncols; ++c) {
+        if (!kept[c]) df__col_free(df->cols[c]);
+    }
+
+    DF_FREE(df->cols);
+    DF_FREE(kept);
+    df->cols = next;
+    df->ncols = nnames;
+    df->cols_cap = nnames;
+    return true;
+}
+
+DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames)
+{
+    if (!df || !names || nnames == 0 || df->cols == 0) {
+        df__fail(df);
+        return false;
+    }
+
+    bool *drop = (bool *)DF_CALLOC(df->ncols, sizeof(bool));
+    if (!drop) {
+        df__fail(df);
+        return false;
+    }
+
+    for (size_t i = 0; i < nnames; ++i) {
+        size_t idx = df__find_col_idx(df, names[i]);
+        if (idx == SIZE_MAX) {
+            DF_FREE(drop);
+            df__fail(df);
+            return false;
+        }
+
+        drop[idx] = true;
+    }
+
+    size_t k = 0;
+    for (size_t c = 0; c < df->ncols; ++c) {
+        if (drop[c]) 
+            df__col_free(df->cols[c]);
+        else 
+            df->cols[k++] = df->cols[c];
+    }
+
+    df->ncols = k;
+    DF_FREE(drop);
+
+    return true;
+}
+
+static void *df__col_clone(const void *src) 
+{
+    const df_col_hdr *sh = df__hdr(src);
+    void *dst = df__col_grow(NULL, sh->len, sh->elem_size);
+    if (!dst) return NULL;
+
+    df_col_hdr *dh = df__hdr(dst);
+    *dh = (df_col_hdr){
+        .cap       = dh->cap,
+        .elem_size = sh->elem_size,
+        .type      = sh->type,
+        .own_ptrs  = sh->own_ptrs,
+        .is_flt    = sh->is_flt,
+        .is_uns    = sh->is_uns,
+    };
+
+    if (sh->own_ptrs) {
+        for (size_t r = 0; r < sh->len; r++) {
+            const char *s = df_is_null(src, r) ? NULL : ((const char *const *)src)[r];
+            void *next = df__col_push_str((char **)dst, s);
+            if (!next) { 
+                df__col_free(dst); 
+                return NULL; 
+            }
+
+            dst = next;
+        }
+
+        return dst;
+    }
+
+    if (sh->valid) {
+        dh->valid = (uint8_t *)DF_MALLOC(dh->cap);
+        if (!dh->valid) { 
+            df__col_free(dst); 
+            return NULL; 
+        }
+
+        memset(dh->valid, 1, dh->cap);
+        if (sh->len) 
+            memcpy(dh->valid, sh->valid, sh->len);
+
+        dh->valid_cap  = dh->cap;
+        dh->null_count = sh->null_count;
+    }
+
+    if (sh->len) 
+        memcpy(dst, src, sh->len * sh->elem_size);
+
+    dh->len = sh->len;
+
+    return dst;
+}
+
+DF_API df_t *df_clone(const df_t *df)
+{
+    if (!df) return NULL;
+    df_t *copy = df_new();
+    if (!copy) return NULL;
+
+    for (size_t c = 0; c < df->ncols; ++c) {
+        void *col = df__col_clone(df->cols[c]);
+        df_col_hdr *sh = df__hdr(df->cols[c]);
+
+        if (!col || !df__add_col(copy, sh->name, col, sh->elem_size, sh->type)) {
+            df__col_free(col);
+            df_free(copy);
+            return NULL;
+        }
+    }
+
+    return copy;
 }
 
 #undef DF__PRIV

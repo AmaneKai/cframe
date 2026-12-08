@@ -579,6 +579,51 @@ static void test_null_ops(void)
     assert(live_blocks == 0);
 }
 
+static void test_select_drop_clone(void)
+{
+    df_t *df = df_from(
+        df_series("name",  char *,  "alice", DF_NULL, "charlie"),
+        df_series("age",   int64_t, 25,      30,      DF_NULL),
+        df_series("score", double,  95.5,    88.0,    91.2)
+    );
+    assert(df);
+
+    /* Deep clone is completely independent */
+    df_t *copy = df_clone(df);
+    assert(copy && copy->ncols == 3 && df_nrows(copy) == 3);
+    assert(strcmp(df_col(copy, "name", char *)[0], "alice") == 0);
+    assert(df_is_null(df_col(copy, "name", char *), 1));
+    assert(df_is_null(df_col(copy, "age", int64_t), 2));
+
+    /* Mutating copy does not affect df */
+    assert(df_select(copy, "score", "name"));
+    assert(copy->ncols == 2);
+    assert(strcmp(df_col_name(copy->cols[0]), "score") == 0);
+    assert(strcmp(df_col_name(copy->cols[1]), "name") == 0);
+    assert(df->ncols == 3);
+
+    /* Reject missing or duplicate column names in df_select without mutating */
+    assert(!df_select(copy, "score", "score") && copy->ncols == 2);
+    assert(!df_select(copy, "missing") && !df_ok(copy));
+
+    /* Drop column */
+    assert(df_drop(df, "age"));
+    assert(df->ncols == 2 && !df_col(df, "age", int64_t));
+    assert(df_col(df, "name", char *) && df_col(df, "score", double));
+
+    /* OOM during df_clone leaks zero blocks */
+    for (long k = 0; k < 12; k++) {
+        fail_after = k;
+        df_t *oom = df_clone(df);
+        fail_after = -1;
+        if (oom) df_free(oom);
+    }
+
+    df_free(copy);
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -601,6 +646,7 @@ int main(void)
     test_const_void_and_null_strings();
     test_slice_and_rename();
     test_null_ops();
+    test_select_drop_clone();
 
     assert(live_blocks == 0);
 

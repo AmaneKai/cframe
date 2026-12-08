@@ -88,6 +88,10 @@ DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col);
 
+DF_API bool df__select(df_t *df, const char *const *names, size_t nnames); 
+DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames);
+DF_API df_t *df_clone(const df_t *df);
+
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
@@ -176,4 +180,14 @@ typedef struct { char unused; } df__untyped;
         ? ((col)[df__first_null(col)] = (val), df__fill_commit(col)) \
         : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
 
+#define df_select(df, ...) \
+    df__select((df), (const char *const[]){ __VA_ARGS__ }, \
+               sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+#define df_drop(df, ...) \
+    df__drop((df), (const char *const[]){ __VA_ARGS__ }, \
+             sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
 #endif /* DF_API_H */
+
+
