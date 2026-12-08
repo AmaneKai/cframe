@@ -503,6 +503,82 @@ static void test_const_void_and_null_strings(void)
     assert(live_blocks == 0);
 }
 
+static void test_slice_and_rename(void)
+{
+    df_t *df = df_from(
+        df_series("name", char *,  "a", "b", "c", "d", "e"),
+        df_series("val",  int64_t, 1, DF_NULL, 3, DF_NULL, 5)
+    );
+    assert(df);
+
+    /* Slice middle 3 rows: b(NULL), c(3), d(NULL) */
+    assert(df_slice(df, 1, 3));
+    assert(df_nrows(df) == 3);
+    char   **n = df_col(df, "name", char *);
+    int64_t *v = df_col(df, "val",  int64_t);
+    assert(strcmp(n[0], "b") == 0 && strcmp(n[2], "d") == 0);
+    assert(df_null_count(v) == 2 && df_is_null(v, 0) && !df_is_null(v, 1) && df_is_null(v, 2));
+
+    /* Tail 2 rows: c(3), d(NULL) -> head 1 row: c(3) */
+    assert(df_tail(df, 2) && df_nrows(df) == 2 && df_null_count(v) == 1);
+    assert(df_head(df, 1) && df_nrows(df) == 1 && df_null_count(v) == 0 && v[0] == 3);
+
+    /* Rename */
+    assert(df_rename(df, "val", "score"));
+    assert(!df_col(df, "val", int64_t) && df_col(df, "score", int64_t)[0] == 3);
+    assert(!df_rename(df, "missing", "x") && !df_ok(df));
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+static void test_null_ops(void)
+{
+    df_t *df = df_from(
+        df_series("name",  char *,  "alice", DF_NULL, "charlie", "diana"),
+        df_series("age",   int64_t, 25,      30,      DF_NULL,   28),
+        df_series("score", double,  95.5,    88.0,    91.2,      DF_NULL)
+    );
+    assert(df);
+
+    /* Fill string nulls in-place (works on columns owned by df!) */
+    char **name = df_col(df, "name", char *);
+    assert(df_fill_null(name, "unknown"));
+    assert(df_null_count(name) == 0 && strcmp(name[1], "unknown") == 0);
+
+    /* Filling a column with 0 nulls is a no-op returning true */
+    assert(df_fill_null(name, "ignored"));
+
+    /* Drop rows with nulls ONLY in "age" (drops row 2: charlie; keeps row 3: diana) */
+    assert(df_drop_nulls(df, "age"));
+    assert(df_nrows(df) == 3);
+
+    /* Fill numeric nulls in-place (diana's score becomes 50.0) */
+    double *score = df_col(df, "score", double);
+    assert(df_fill_null(score, 50.0));
+    assert(df_null_count(score) == 0 && score[2] == 50.0);
+
+    /* Test df_drop_any_null */
+    df_t *df2 = df_from(
+        df_series("a", int64_t, 1, DF_NULL, 3),
+        df_series("b", char *,  "x", "y", DF_NULL)
+    );
+    assert(df_drop_any_null(df2) && df_nrows(df2) == 1);
+    assert(df_col(df2, "a", int64_t)[0] == 1);
+
+    /* OOM rollback on string df_fill_null leaves column untouched */
+    char **s = df_series("s", char *, DF_NULL, DF_NULL);
+    fail_after = 1; /* 1st strdup succeeds, 2nd fails -> must roll back 1st! */
+    assert(!df_fill_null(s, "hello"));
+    fail_after = -1;
+    assert(df_null_count(s) == 2 && df_is_null(s, 0) && df_is_null(s, 1));
+
+    df_col_free(s);
+    df_free(df2);
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -523,6 +599,9 @@ int main(void)
     test_failure_leaks();
     test_col_free_once();
     test_const_void_and_null_strings();
+    test_slice_and_rename();
+    test_null_ops();
+
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

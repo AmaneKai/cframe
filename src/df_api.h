@@ -76,6 +76,18 @@ DF_API void  *df__make_series(const char *name, const char *vals_text, const voi
 DF_API df_t  *df__from_cols(void *const *cols, size_t ncols);
 DF_API void   df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
 
+DF_API bool df_slice(df_t *df, size_t offset, size_t count);
+DF_API bool df_head(df_t *df, size_t n);
+DF_API bool df_tail(df_t *df, size_t n);
+DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name);
+
+DF_API bool   df_drop_any_null(df_t *df);
+DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
+DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
+DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
+DF_API size_t df__first_null(const void *col);
+DF_API bool   df__fill_commit(void *col);
+
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
@@ -93,8 +105,6 @@ static inline bool df__ok(bool ok) { return ok; }
     unsigned long long: DF_T_ULLONG, float: DF_T_FLOAT, double: DF_T_DOUBLE, \
     char *: DF_T_STR, const char *: DF_T_STR, default: DF_T_OTHER)
 
-/* Column lookup. The result is NULL if no column has the name,
- * or if the first column with that name does not have the type. */
 #define df_col(df, name, T) \
     ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
 #define df_col_at(df, idx, T) \
@@ -119,11 +129,8 @@ static inline bool df__ok(bool ok) { return ok; }
 #define df_push_null(a) \
     df__col_push_null_ptr(&(a), sizeof(*(a)), df__type(*(a)), df__is_flt(*(a)), df__is_uns(*(a)))
 
-/* The macro uses `a` once, so an argument such as v[--n] is safe. */
 #define df_col_free(a) df__col_release(&(a))
 
-/* A void * column has no pointer type. df_add then passes size 0,
- * and uses the size and type that the column header stores. */
 typedef struct { char unused; } df__untyped;
 
 #define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, \
@@ -159,5 +166,14 @@ typedef struct { char unused; } df__untyped;
         else df__fail(df); \
         df_col_free(_df_keep); \
     } while (0)
+
+#define df_drop_nulls(df, ...) \
+    df__drop_nulls((df), (const char *const[]){ __VA_ARGS__ }, \
+                   sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
+
+#define df_fill_null(col, val) \
+    df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
+        ? ((col)[df__first_null(col)] = (val), df__fill_commit(col)) \
+        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
 
 #endif /* DF_API_H */
