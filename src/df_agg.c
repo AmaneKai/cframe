@@ -166,6 +166,70 @@ DF_API double df_col_std(const void *col)
     return n > 1 ? df__sqrt(m2 / (double)(n - 1)) : (double)NAN;
 }
 
+static bool df__col_is_int(const void *col)
+{
+    return df__col_is_num(col) && !df__hdr(col)->is_flt && df__hdr(col)->type != DF_T_OTHER;
+}
+
+/* The value of one row as int64. False if an unsigned value does not fit. */
+static bool df__col_val_i64(const void *col, size_t r, int64_t *out)
+{
+    const df_col_hdr *h = df__hdr(col);
+    const char *p = (const char *)col + r * h->elem_size;
+    if (h->is_uns) {
+        uint64_t u = df__load_u64(p, h->elem_size);
+        if (u > INT64_MAX)
+            return false;
+        *out = (int64_t)u;
+    } else {
+        *out = df__load_i64(p, h->elem_size);
+    }
+    return true;
+}
+
+static bool df__add_i64(int64_t *sum, int64_t v)
+{
+    if (v > 0 ? *sum > INT64_MAX - v : *sum < INT64_MIN - v)
+        return false;
+    *sum += v;
+    return true;
+}
+
+/* op is DF_AGG_SUM_INT, DF_AGG_MIN_INT or DF_AGG_MAX_INT. */
+static bool df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
+{
+    if (!df__col_is_int(col) || !out) {
+        df__set_error("this function needs an integer column");
+        return false;
+    }
+
+    int64_t acc = 0, v = 0;
+    size_t n = 0;
+    for (size_t r = 0; r < df_len(col); r++) {
+        if (df_is_null(col, r))
+            continue;
+        if (!df__col_val_i64(col, r, &v) || (op == DF_AGG_SUM_INT && !df__add_i64(&acc, v))) {
+            df__set_error("integer overflow");
+            return false;
+        }
+        if (op != DF_AGG_SUM_INT && (n == 0 || (op == DF_AGG_MIN_INT ? v < acc : v > acc)))
+            acc = v;
+        n++;
+    }
+
+    if (n == 0 && op != DF_AGG_SUM_INT) {
+        df__set_error("the column has no values");
+        return false;
+    }
+
+    *out = acc;
+    return true;
+}
+
+DF_API bool df_col_sum_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_SUM_INT, out); }
+DF_API bool df_col_min_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MIN_INT, out); }
+DF_API bool df_col_max_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MAX_INT, out); }
+
 DF_API void df_describe(const df_t *df)
 {
     if (!df || df->ncols == 0) {
@@ -188,7 +252,7 @@ DF_API void df_describe(const df_t *df)
           && df_push(count, (int64_t)vc)
           && df_push(nulls, (int64_t)nc);
 
-        if (ok && df__col_is_num(col) && vc > 0) {
+        if (ok && df__col_is_num(col) && !df__hdr(col)->time_kind && vc > 0) {
             double sd = df_col_std(col);
             ok = df_push(mean, df_col_mean(col))
               && (sd == sd ? df_push(std, sd) : df_push_null(std))
@@ -334,7 +398,7 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
     *dh = (df_col_hdr){
         .cap = dh->cap, .elem_size = sh->elem_size,
         .type = sh->type, .own_ptrs = sh->own_ptrs,
-        .is_flt = sh->is_flt, .is_uns = sh->is_uns,
+        .is_flt = sh->is_flt, .is_uns = sh->is_uns, .time_kind = sh->time_kind,
     };
 
     for (size_t i = 0; i < count; i++) {
@@ -365,20 +429,49 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
     return dst;
 }
 
+/* ---------- keys of one or more columns ---------- */
+
+static uint64_t df__keys_hash(void *const *keys, size_t nkeys, size_t r)
+{
+    uint64_t h = df__key_hash(keys[0], r);
+    for (size_t k = 1; k < nkeys; k++)
+        h = (h * 1099511628211ULL) ^ df__key_hash(keys[k], r);
+
+    return h;
+}
+
+static bool df__keys_eq(void *const *a, size_t ra, void *const *b, size_t rb, size_t nkeys)
+{
+    for (size_t k = 0; k < nkeys; k++) {
+        if (!df__key_eq(a[k], ra, b[k], rb))
+            return false;
+    }
+    return true;
+}
+
+static size_t df__count_names(const char *const *names)
+{
+    size_t n = 0;
+    while (names && names[n])
+        n++;
+    return n;
+}
+
 typedef struct {
-    size_t count;
-    double sum;
-    double min_v;
-    double max_v;
+    size_t  count;
+    double  sum;
+    double  min_v;
+    double  max_v;
+    int64_t exact;     /* the *_INT operations */
 } df__acc;
 
-static size_t df__ht_group(size_t *slots, size_t mask, size_t *rep_row,
-                           size_t *ngroups, const void *key_col, size_t row)
+static size_t df__ht_group(size_t *slots, size_t mask, size_t *rep_row, size_t *ngroups,
+                           void *const *keys, size_t nkeys, size_t row)
 {
-    size_t pos = (size_t)df__key_hash(key_col, row) & mask;
+    size_t pos = (size_t)df__keys_hash(keys, nkeys, row) & mask;
     while (slots[pos] != SIZE_MAX) {
         size_t gid = slots[pos];
-        if (df__key_eq(key_col, rep_row[gid], key_col, row))
+        if (df__keys_eq(keys, rep_row[gid], keys, row, nkeys))
             return gid;
 
         pos = (pos + 1) & mask;
@@ -391,8 +484,13 @@ static size_t df__ht_group(size_t *slots, size_t mask, size_t *rep_row,
     return gid;
 }
 
-static void df__acc_column(df__acc *accs, size_t ngroups, const df_agg *agg,
-                           const void *src, const size_t *row_gid, size_t nrows)
+static bool df__agg_is_int(df_agg_op op)
+{
+    return op == DF_AGG_SUM_INT || op == DF_AGG_MIN_INT || op == DF_AGG_MAX_INT;
+}
+
+static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
+                           const size_t *row_gid, size_t nrows)
 {
     for (size_t r = 0; r < nrows; r++) {
         df__acc *a = &accs[row_gid[r]];
@@ -406,6 +504,20 @@ static void df__acc_column(df__acc *accs, size_t ngroups, const df_agg *agg,
         if (df_is_null(src, r)) 
             continue;
 
+        if (df__agg_is_int(agg->op)) {
+            int64_t v = 0;
+            if (!df__col_val_i64(src, r, &v)
+                || (agg->op == DF_AGG_SUM_INT && !df__add_i64(&a->exact, v))) {
+                df__set_error("integer overflow in '%s'", agg->alias);
+                return false;
+            }
+            if (agg->op != DF_AGG_SUM_INT
+                && (a->count == 0 || (agg->op == DF_AGG_MIN_INT ? v < a->exact : v > a->exact)))
+                a->exact = v;
+            a->count++;
+            continue;
+        }
+
         double v = df__col_val_f64(src, r);
         if (v != v) 
             continue;
@@ -418,151 +530,173 @@ static void df__acc_column(df__acc *accs, size_t ngroups, const df_agg *agg,
         a->count++;
     }
 
-    (void)ngroups;
+    return true;
 }
 
-static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups)
+static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups,
+                               const void *src)
 {
-    if (agg->op == DF_AGG_COUNT) {
-        int64_t *col = (int64_t *)df__col_grow(NULL, ngroups, sizeof(int64_t));
-        if (!col) 
-            return NULL;
+    bool is_i64 = agg->op == DF_AGG_COUNT || df__agg_is_int(agg->op);
+    size_t esz = is_i64 ? sizeof(int64_t) : sizeof(double);
 
-        df__hdr(col)->type = df__type((int64_t)0);
-        for (size_t g = 0; g < ngroups; g++) 
-            col[g] = (int64_t)accs[g].count;
+    void *col = df__col_grow(NULL, ngroups, esz);
+    if (!col)
+        return NULL;
 
-        df__hdr(col)->len  = ngroups;
-        df__hdr(col)->name = df__strdup(agg->alias);
-        if (!df__hdr(col)->name) { 
-            df__col_free(col); 
-            return NULL; 
-        }
-
-        return col;
-    }
-
-    double *col = (double *)df__col_grow(NULL, ngroups, sizeof(double));
-    if (!col) return NULL;
-
-    df__hdr(col)->type   = df__type((double)0);
-    df__hdr(col)->is_flt = true;
+    df_col_hdr *h = df__hdr(col);
+    h->type = is_i64 ? df__type((int64_t)0) : df__type((double)0);
+    h->is_flt = !is_i64;
+    if (agg->op == DF_AGG_MIN_INT || agg->op == DF_AGG_MAX_INT)
+        h->time_kind = df__hdr(src)->time_kind;
 
     for (size_t g = 0; g < ngroups; g++) {
-        if (agg->op != DF_AGG_SUM && accs[g].count == 0) {
-            double *next = (double *)df__col_push_null(col, sizeof(double));
-            if (!next) { 
-                df__col_free(col); 
-                return NULL; 
+        bool empty = accs[g].count == 0 && agg->op != DF_AGG_COUNT
+                  && agg->op != DF_AGG_SUM && agg->op != DF_AGG_SUM_INT;
+        if (empty) {
+            void *next = df__col_push_null(col, esz);
+            if (!next) {
+                df__col_free(col);
+                return NULL;
             }
-
             col = next;
             continue;
         }
 
-        double val = agg->op == DF_AGG_SUM  ? accs[g].sum
-                   : agg->op == DF_AGG_MEAN ? accs[g].sum / (double)accs[g].count
-                   : agg->op == DF_AGG_MIN  ? accs[g].min_v
-                                            : accs[g].max_v;
-        col = (double *)df__col_grow(col, df_len(col) + 1, sizeof(double));
-        col[df__hdr(col)->len++] = val;
+        /* The column has room for every group, so it does not move here. */
+        size_t at = df__hdr(col)->len++;
+        if (agg->op == DF_AGG_COUNT)
+            ((int64_t *)col)[at] = (int64_t)accs[g].count;
+        else if (is_i64)
+            ((int64_t *)col)[at] = accs[g].exact;
+        else
+            ((double *)col)[at] = agg->op == DF_AGG_SUM  ? accs[g].sum
+                                : agg->op == DF_AGG_MEAN ? accs[g].sum / (double)accs[g].count
+                                : agg->op == DF_AGG_MIN  ? accs[g].min_v
+                                                         : accs[g].max_v;
     }
 
     df__hdr(col)->name = df__strdup(agg->alias);
-    if (!df__hdr(col)->name) { 
-        df__col_free(col); 
-        return NULL; 
+    if (!df__hdr(col)->name) {
+        df__col_free(col);
+        return NULL;
     }
 
     return col;
 }
 
-static bool df__groupby_validate(const df_t *df, const char *key_col,
-                                 const df_agg *aggs, size_t naggs, size_t *key_idx)
+static bool df__group_validate(const df_t *df, const char *const *keys, size_t nkeys,
+                               const df_agg *aggs, size_t naggs)
 {
-    if (!df || !key_col || !aggs || naggs == 0) 
-        return false;
-
-    *key_idx = df__agg_find_col(df, key_col);
-    if (*key_idx == SIZE_MAX) {
-        df__set_error("df_groupby: no column '%s'", key_col);
+    if (!df || nkeys == 0 || !aggs || naggs == 0) {
+        df__set_error("group by: needs a dataframe, a key and an aggregation");
         return false;
     }
 
-    for (size_t a = 0; a < naggs; a++) {
-        if (!aggs[a].alias) 
+    for (size_t k = 0; k < nkeys; k++) {
+        if (df__agg_find_col(df, keys[k]) == SIZE_MAX) {
+            df__set_error("group by: no column '%s'", keys[k]);
             return false;
+        }
+    }
 
-        if (aggs[a].op == DF_AGG_COUNT && !aggs[a].col) 
+    for (size_t a = 0; a < naggs; a++) {
+        if (!aggs[a].alias) {
+            df__set_error("group by: an aggregation has no name");
+            return false;
+        }
+        if (aggs[a].op == DF_AGG_COUNT && !aggs[a].col)
             continue;
 
         size_t ci = df__agg_find_col(df, aggs[a].col);
         if (ci == SIZE_MAX) {
-            df__set_error("df_groupby: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
+            df__set_error("group by: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
             return false;
         }
-
         if (aggs[a].op != DF_AGG_COUNT && !df__col_is_num(df->cols[ci])) {
-            df__set_error("df_groupby: column '%s' is not numeric", aggs[a].col);
+            df__set_error("group by: column '%s' is not numeric", aggs[a].col);
+            return false;
+        }
+        if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
+            df__set_error("group by: column '%s' is not an integer column", aggs[a].col);
             return false;
         }
     }
     return true;
 }
 
-DF_API bool df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs)
+DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
+                           const df_agg *aggs, size_t naggs)
 {
-    size_t key_idx = SIZE_MAX;
-    if (!df__groupby_validate(df, key_col, aggs, naggs, &key_idx)) {
-        df__fail(df);
-        return false;
-    }
+    size_t nkeys = df__count_names(keys);
+    if (!df__group_validate(df, keys, nkeys, aggs, naggs))
+        return NULL;
 
     size_t nrows = df_nrows(df);
     size_t ht_cap = df__next_pow2(nrows * 2);
+    size_t nout = nkeys + naggs;
     size_t *slots   = (size_t *)DF_MALLOC(ht_cap * sizeof(size_t));
     size_t *rep_row = nrows ? (size_t *)DF_MALLOC(nrows * sizeof(size_t)) : NULL;
     size_t *row_gid = nrows ? (size_t *)DF_MALLOC(nrows * sizeof(size_t)) : NULL;
-    void  **out     = (void **)DF_CALLOC(1 + naggs, sizeof(void *));
+    void  **keycols = (void **)DF_MALLOC(nkeys * sizeof(void *));
+    void  **out     = (void **)DF_CALLOC(nout, sizeof(void *));
     df__acc *accs   = NULL;
+    df_t *result    = NULL;
+    size_t ngroups  = 0;
 
-    if (!slots || (nrows && (!rep_row || !row_gid)) || !out)
-        goto fail;
+    if (!slots || (nrows && (!rep_row || !row_gid)) || !keycols || !out)
+        goto done;
 
+    for (size_t k = 0; k < nkeys; k++)
+        keycols[k] = df->cols[df__agg_find_col(df, keys[k])];
     for (size_t i = 0; i < ht_cap; i++) 
         slots[i] = SIZE_MAX;
-
-    size_t ngroups = 0;
     for (size_t r = 0; r < nrows; r++)
-        row_gid[r] = df__ht_group(slots, ht_cap - 1, rep_row, &ngroups, df->cols[key_idx], r);
+        row_gid[r] = df__ht_group(slots, ht_cap - 1, rep_row, &ngroups, keycols, nkeys, r);
 
     if (ngroups > 0) {
         accs = (df__acc *)DF_CALLOC(ngroups * naggs, sizeof(df__acc));
         if (!accs) 
-            goto fail;
+            goto done;
     }
 
-    out[0] = df__gather_col(df->cols[key_idx], rep_row, ngroups, key_col);
-    if (!out[0]) 
-        goto fail;
+    for (size_t k = 0; k < nkeys; k++) {
+        out[k] = df__gather_col(keycols[k], rep_row, ngroups, keys[k]);
+        if (!out[k])
+            goto done;
+    }
 
     for (size_t a = 0; a < naggs; a++) {
         const void *src = aggs[a].col ? df->cols[df__agg_find_col(df, aggs[a].col)] : NULL;
         df__acc *cur = accs ? &accs[a * ngroups] : NULL;
-        if (ngroups > 0)
-            df__acc_column(cur, ngroups, &aggs[a], src, row_gid, nrows);
+        if (ngroups > 0 && !df__acc_column(cur, &aggs[a], src, row_gid, nrows))
+            goto done;
 
-        out[1 + a] = df__agg_build_col(&aggs[a], cur, ngroups);
-        if (!out[1 + a]) 
-            goto fail;
+        out[nkeys + a] = df__agg_build_col(&aggs[a], cur, ngroups, src);
+        if (!out[nkeys + a]) 
+            goto done;
     }
 
-    df_t *next = df__from_cols(out, 1 + naggs);
-    if (!next) { 
-        DF_FREE(out);
-        out = NULL; 
-        goto fail; 
-    } /* df__from_cols already freed out[i] on error */
+    result = df__from_cols(out, nout);   /* frees the columns on failure */
+    DF_FREE(out);
+    out = NULL;
+
+done:
+    for (size_t i = 0; out && i < nout; i++)
+        df__col_free(out[i]);
+    DF_FREE(out); DF_FREE(keycols); DF_FREE(accs);
+    DF_FREE(row_gid); DF_FREE(rep_row); DF_FREE(slots);
+
+    return result;
+}
+
+DF_API bool df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs)
+{
+    const char *keys[] = { key_col, NULL };
+    df_t *next = df__summarize(df, keys, aggs, naggs);
+    if (!next) {
+        df__fail(df);
+        return false;
+    }
 
     for (size_t c = 0; c < df->ncols; c++) 
         df__col_free(df->cols[c]);
@@ -573,35 +707,29 @@ DF_API bool df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_
     df->cols_cap = next->cols_cap;
     DF_FREE(next);
 
-    DF_FREE(out); DF_FREE(accs); DF_FREE(row_gid); DF_FREE(rep_row); DF_FREE(slots);
-
     return true;
-
-fail:
-    if (out) {
-        for (size_t i = 0; i < 1 + naggs; i++) df__col_free(out[i]);
-        DF_FREE(out);
-    }
-
-    DF_FREE(accs); DF_FREE(row_gid); DF_FREE(rep_row); DF_FREE(slots);
-    df__fail(df);
-
-    return false;
 }
 
 
-static bool df__join_probe(const void *lkey, const void *rkey,
+static bool df__keys_have_null(void *const *keys, size_t nkeys, size_t r)
+{
+    for (size_t k = 0; k < nkeys; k++) {
+        if (df_is_null(keys[k], r))
+            return true;
+    }
+    return false;
+}
+
+static bool df__join_probe(void *const *lkeys, void *const *rkeys, size_t nkeys, size_t lnrows,
                            const size_t *head, const size_t *next_row, size_t mask,
                            df_join_how how, size_t **l_idx, size_t **r_idx)
 {
-    size_t lnrows = df_len(lkey);
-
     for (size_t l = 0; l < lnrows; l++) {
         bool matched = false;
-        if (!df_is_null(lkey, l)) {
-            size_t b = (size_t)df__key_hash(lkey, l) & mask;
+        if (!df__keys_have_null(lkeys, nkeys, l)) {
+            size_t b = (size_t)df__keys_hash(lkeys, nkeys, l) & mask;
             for (size_t r = head[b]; r != SIZE_MAX; r = next_row[r]) {
-                if (df_is_null(rkey, r) || !df__key_eq(lkey, l, rkey, r))
+                if (!df__keys_eq(lkeys, l, rkeys, r, nkeys))
                     continue;
                 if (!df_push(*l_idx, l) || !df_push(*r_idx, r))
                     return false;
@@ -645,82 +773,101 @@ static char *df__join_right_name(void *const *done, size_t ndone, const char *rn
     return s;
 }
 
-DF_API df_t *df_join(const df_t *left, const df_t *right,
-                     const char *key_col, df_join_how how)
+DF_API df_t *df__join_on(const df_t *left, const df_t *right,
+                         const char *const *keys, df_join_how how)
 {
-    size_t lkey_i = df__agg_find_col(left, key_col);
-    size_t rkey_i = df__agg_find_col(right, key_col);
-    if (lkey_i == SIZE_MAX || rkey_i == SIZE_MAX) {
-        df__set_error("df_join: both dataframes need a column '%s'",
-                      key_col ? key_col : "(null)");
+    size_t nkeys = df__count_names(keys);
+    if (!left || !right || nkeys == 0) {
+        df__set_error("df_join: needs two dataframes and a key");
         return NULL;
     }
 
-    const df_col_hdr *lh = df__hdr(left->cols[lkey_i]);
-    const df_col_hdr *rh = df__hdr(right->cols[rkey_i]);
-    bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
-    if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
-        df__set_error("df_join: key '%s' has a different type on each side", key_col);
-        return NULL;
-    }
+    size_t rnrows = df_nrows(right);
+    size_t ht_cap = df__next_pow2(rnrows * 2);
+    size_t out_cols = left->ncols + right->ncols;
 
-    size_t rnrows   = df_nrows(right);
-    size_t ht_cap   = df__next_pow2(rnrows * 2);
-    size_t out_cols = left->ncols + (right->ncols - 1);
-
+    void  **lkeys    = (void **)DF_MALLOC(nkeys * sizeof(void *));
+    void  **rkeys    = (void **)DF_MALLOC(nkeys * sizeof(void *));
+    bool   *is_key   = (bool *)DF_CALLOC(right->ncols ? right->ncols : 1, sizeof(bool));
     size_t *head     = (size_t *)DF_MALLOC(ht_cap * sizeof(size_t));
     size_t *next_row = rnrows ? (size_t *)DF_MALLOC(rnrows * sizeof(size_t)) : NULL;
-    void  **out      = (void **)DF_CALLOC(out_cols, sizeof(void *));
+    void  **out      = (void **)DF_CALLOC(out_cols ? out_cols : 1, sizeof(void *));
     size_t *l_idx    = NULL;
     size_t *r_idx    = NULL;
+    df_t   *res      = NULL;
+    size_t  k        = 0;
 
-    if (!head || (rnrows && !next_row) || !out)
-        goto fail;
+    if (!lkeys || !rkeys || !is_key || !head || (rnrows && !next_row) || !out)
+        goto done;
+
+    for (size_t i = 0; i < nkeys; i++) {
+        size_t li = df__agg_find_col(left, keys[i]);
+        size_t ri = df__agg_find_col(right, keys[i]);
+        if (li == SIZE_MAX || ri == SIZE_MAX) {
+            df__set_error("df_join: both dataframes need a column '%s'", keys[i]);
+            goto done;
+        }
+
+        const df_col_hdr *lh = df__hdr(left->cols[li]);
+        const df_col_hdr *rh = df__hdr(right->cols[ri]);
+        bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
+        if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
+            df__set_error("df_join: key '%s' has a different type on each side", keys[i]);
+            goto done;
+        }
+
+        lkeys[i] = left->cols[li];
+        rkeys[i] = right->cols[ri];
+        is_key[ri] = true;
+    }
 
     for (size_t i = 0; i < ht_cap; i++) head[i] = SIZE_MAX;
 
     /* Insert right rows in reverse so chains preserve original ascending order */
     for (size_t r = rnrows; r-- > 0;) {
-        if (df_is_null(right->cols[rkey_i], r)) continue;
-        size_t b = (size_t)df__key_hash(right->cols[rkey_i], r) & (ht_cap - 1);
+        if (df__keys_have_null(rkeys, nkeys, r)) continue;
+        size_t b = (size_t)df__keys_hash(rkeys, nkeys, r) & (ht_cap - 1);
         next_row[r] = head[b];
         head[b] = r;
     }
 
-    if (!df__join_probe(left->cols[lkey_i], right->cols[rkey_i],
+    if (!df__join_probe(lkeys, rkeys, nkeys, df_nrows(left),
                         head, next_row, ht_cap - 1, how, &l_idx, &r_idx))
-        goto fail;
+        goto done;
 
     size_t nout = df_len(l_idx);
-    size_t k = 0;
 
     for (size_t c = 0; c < left->ncols; c++) {
         out[k] = df__gather_col(left->cols[c], l_idx, nout, NULL);
-        if (!out[k++]) goto fail;
+        if (!out[k++]) goto done;
     }
 
     for (size_t c = 0; c < right->ncols; c++) {
-        if (c == rkey_i) continue;
+        if (is_key[c]) continue;
         char *rname = df__join_right_name(out, k, df_col_name(right->cols[c]));
-        if (!rname) goto fail;
+        if (!rname) goto done;
         out[k] = df__gather_col(right->cols[c], r_idx, nout, rname);
         DF_FREE(rname);
-        if (!out[k++]) goto fail;
+        if (!out[k++]) goto done;
     }
 
-    df_t *res = df__from_cols(out, out_cols);
-    if (!res) { DF_FREE(out); out = NULL; goto fail; }
+    res = df__from_cols(out, k);   /* frees the columns on failure */
+    DF_FREE(out);
+    out = NULL;
 
-    DF_FREE(out); df_col_free(l_idx); df_col_free(r_idx);
-    DF_FREE(next_row); DF_FREE(head);
-    return res;
-
-fail:
-    if (out) {
-        for (size_t i = 0; i < out_cols; i++) df__col_free(out[i]);
-        DF_FREE(out);
-    }
+done:
+    for (size_t i = 0; out && i < out_cols; i++) df__col_free(out[i]);
+    DF_FREE(out);
     df_col_free(l_idx); df_col_free(r_idx);
     DF_FREE(next_row); DF_FREE(head);
-    return NULL;
+    DF_FREE(is_key); DF_FREE(lkeys); DF_FREE(rkeys);
+
+    return res;
+}
+
+DF_API df_t *df_join(const df_t *left, const df_t *right,
+                     const char *key_col, df_join_how how)
+{
+    const char *keys[] = { key_col, NULL };
+    return df__join_on(left, right, keys, how);
 }

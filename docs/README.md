@@ -151,7 +151,7 @@ The test passes when the last line is `All tests passed!`.
 CFrames is at an early stage.
 The API can change between commits.
 The library has CSV input and output, column selection, sorting, statistics, group-by and joins.
-It has no date type, categorical type or CSV read options yet.
+It has CSV read options and date columns. It has no categorical type yet.
 [Internals: known issues](internals.md#known-issues) lists the current bugs and limits.
 
 ## License

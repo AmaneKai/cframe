@@ -5,7 +5,7 @@
 
 int main() 
 {
-    const char *file_path = "build_titanic.csv";
+    const char *file_path = "titanic.csv";
     df_t *df = df_read_csv(file_path);
     if (!df) {
         printf("Failed to read %s\n", file_path);

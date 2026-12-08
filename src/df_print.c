@@ -61,6 +61,7 @@ static size_t df__u8_width(const char *s)
     for (size_t i = 0; i < n;) {
         uint32_t cp;
         i += (size_t)df__u8_dec(s + i, n - i, &cp);
+        if (cp == '\n' || cp == '\r' || cp == '\t') { w += 2; continue; }
         w += (size_t)df__u8_cp_width(cp);
     }
     return w;
@@ -77,6 +78,11 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
     if (h->own_ptrs) {
         const char *s = *(const char *const *)p;
         return s ? s : "";
+    }
+
+    if (h->time_kind) {
+        df__format_time(num_buf, cap, df__load_i64(p, h->elem_size), h->time_kind);
+        return num_buf;
     }
 
     if (h->is_flt) {
@@ -128,7 +134,12 @@ static void df__print_cell(const char *s, size_t width, bool right)
 
     putchar(' ');
     if (right)  for (size_t i = 0; i < pad; i++) putchar(' ');
-    fputs(s, stdout);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n')      fputs("\\n", stdout);
+        else if (*p == '\r') fputs("\\r", stdout);
+        else if (*p == '\t') fputs("\\t", stdout);
+        else                 putchar(*p);
+    }
     if (!right) for (size_t i = 0; i < pad; i++) putchar(' ');
     fputs(" |", stdout);
 }
@@ -162,7 +173,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
     df__sep(m, df->ncols);
     putchar('|');
     for (size_t c = 0; c < df->ncols; c++)
-        df__print_cell(df_col_name(df->cols[c]), m[c].width, m[c].right);
+        df__print_cell(df_col_name(df->cols[c]) ? df_col_name(df->cols[c]) : "", m[c].width, m[c].right);
     putchar('\n');
     df__sep(m, df->ncols);
 

@@ -254,7 +254,7 @@ static const char *df__text_item_end(const char *p)
     return p;
 }
 
-static bool df__text_is_null(const char *start, const char *end)
+DF__PRIV bool df__text_is_null(const char *start, const char *end)
 {
     for (;;) {
         while (start < end && *start == ' ')
@@ -328,7 +328,7 @@ static bool df__text_hides_null(const char *start, const char *end)
     return false;
 }
 
-static bool df__refuse_hidden_null(const char *start, const char *end)
+DF__PRIV bool df__refuse_hidden_null(const char *start, const char *end)
 {
     if (!df__text_hides_null(start, end))
         return false;

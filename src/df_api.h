@@ -39,6 +39,7 @@ typedef struct {
     bool     is_uns;
     bool     in_frame;
     df_type  type;
+    uint8_t  time_kind; /* 0: a number; 1: a date; 2: a date and time (seconds) */
     void    *pending;   /* df_set: the string that the new value replaces */
     alignas(max_align_t) char data[];
 } df_col_hdr;
@@ -96,7 +97,7 @@ DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
 DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
 DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
 DF_API size_t df__first_null(const void *col);
-DF_API bool   df__fill_commit(void *col);
+DF_API bool   df__fill_commit(void *col, const char *val_text);
 
 DF_API bool df__select(df_t *df, const char *const *names, size_t nnames); 
 DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames);
@@ -107,6 +108,47 @@ DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
 DF_API bool   df_write_csv(const df_t *df, const char *path);
 DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
 DF_API df_t  *df_read_csv(const char *path);
+
+typedef enum {
+    DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
+    DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME
+} df_csv_type;
+
+typedef struct {
+    const char *col;
+    df_csv_type type;
+} df_csv_col_type;
+
+/* Every field is optional: zero means the default. */
+typedef struct {
+    char                   delim;        /* default ',' */
+    size_t                 skip_rows;    /* lines before the header */
+    size_t                 max_rows;     /* 0 reads all rows */
+    const char *const     *usecols;      /* DF_COLS(...) */
+    const df_csv_col_type *types;        /* DF_TYPES(...) */
+    const char *const     *na_values;    /* DF_COLS(...): replaces the default words */
+    bool                   skip_space;   /* ignore spaces before a field */
+    bool                   infer_quoted; /* find number types in quoted fields too */
+} df_csv_opts;
+
+#define DF_COLS(...)  ((const char *const[]){ __VA_ARGS__, NULL })
+#define DF_TYPES(...) ((const df_csv_col_type[]){ __VA_ARGS__, { NULL, DF_CSV_AUTO } })
+
+DF_API df_t  *df_read_csv_opts(const char *path, df_csv_opts opts);
+DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts);
+
+/* "YYYY-MM-DD[ HH:MM[:SS]]" to seconds since 1970, as date columns store it. */
+DF_API bool   df_parse_time(const char *s, int64_t *out);
+
+/* Exact results for integer columns. False if there is no value or on overflow. */
+DF_API bool   df_col_sum_int(const void *col, int64_t *out);
+DF_API bool   df_col_min_int(const void *col, int64_t *out);
+DF_API bool   df_col_max_int(const void *col, int64_t *out);
+
+/* ASCII only. They change a string column in place. */
+DF_API bool   df_str_trim(void *col);
+DF_API bool   df_str_lower(void *col);
+DF_API bool   df_str_upper(void *col);
 
 DF_API double df_col_sum(const void *col);
 DF_API double df_col_mean(const void *col);
@@ -120,7 +162,10 @@ typedef enum {
     DF_AGG_SUM,
     DF_AGG_MEAN,
     DF_AGG_MIN,
-    DF_AGG_MAX
+    DF_AGG_MAX,
+    DF_AGG_SUM_INT,
+    DF_AGG_MIN_INT,
+    DF_AGG_MAX_INT
 } df_agg_op;
 
 typedef struct {
@@ -138,6 +183,17 @@ typedef enum {
 
 DF_API df_t  *df_join(const df_t *left, const df_t *right,
                       const char *key_col, df_join_how how);
+DF_API df_t  *df__join_on(const df_t *left, const df_t *right,
+                          const char *const *keys, df_join_how how);
+DF_API df_t  *df__summarize(const df_t *df, const char *const *keys,
+                            const df_agg *aggs, size_t naggs);
+
+typedef struct {
+    const char *col;
+    df_order    order;
+} df_sort_key;
+
+DF_API bool   df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys);
 static inline bool df__ok(bool ok) { return ok; }
 
 #define df__hdr(a)        ((df_col_hdr *)((char *)(a) - offsetof(df_col_hdr, data)))
@@ -229,7 +285,7 @@ typedef struct { char unused; } df__untyped;
 
 #define df_fill_null(col, val) \
     df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
-        ? ((col)[df__first_null(col)] = (val), df__fill_commit(col)) \
+        ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
         : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
 
 #define df_select(df, ...) \
@@ -246,6 +302,26 @@ typedef struct { char unused; } df__untyped;
 #define df_mean(col, alias) ((df_agg){ (col), DF_AGG_MEAN,  (alias) })
 #define df_min(col, alias)  ((df_agg){ (col), DF_AGG_MIN,   (alias) })
 #define df_max(col, alias)  ((df_agg){ (col), DF_AGG_MAX,   (alias) })
+
+#define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
+#define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
+#define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
+#define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
+
+/* Group by one or more columns into a new dataframe. df does not change. */
+#define df_summarize(df, keys, ...) \
+    df__summarize((df), (keys), (const df_agg[]){ __VA_ARGS__ }, \
+                  sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
+
+#define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))
+
+#define df_asc(col)  ((df_sort_key){ (col), DF_ASC })
+#define df_desc(col) ((df_sort_key){ (col), DF_DESC })
+
+/* Sort by several columns. The first key is the most important. */
+#define df_sort_by(df, ...) \
+    df__sort_by((df), (const df_sort_key[]){ __VA_ARGS__ }, \
+                sizeof((const df_sort_key[]){ __VA_ARGS__ }) / sizeof(df_sort_key))
 
 #define df_groupby(df, key_col, ...) \
     df__groupby((df), (key_col), (const df_agg[]){ __VA_ARGS__ }, \

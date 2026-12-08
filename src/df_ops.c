@@ -1,5 +1,6 @@
 #include "df_api.h"
 #include "df_internal.h"
+#include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -249,10 +250,21 @@ static bool df__fill_strs(char **col, df_col_hdr *hdr, size_t first)
 
 }
 
-DF_API bool df__fill_commit(void *col)
+DF_API bool df__fill_commit(void *col, const char *val_text)
 {
     df_col_hdr *hdr = df__hdr(col);
     size_t first = df__first_null(col);
+
+    const char *text_end = val_text + strlen(val_text);
+    bool is_null = df__text_is_null(val_text, text_end);
+    if (is_null || df__refuse_hidden_null(val_text, text_end)) {
+        memset((char *)col + first * hdr->elem_size, 0, hdr->elem_size);
+        if (is_null) {
+            df__set_error("df_fill_null: DF_NULL is not a fill value");
+            DF_ASSERT(!"df_fill_null with DF_NULL");
+        }
+        return false;
+    }
 
     if (hdr->own_ptrs) {
         if (!df__fill_strs((char **)col, hdr, first)) 
@@ -381,6 +393,7 @@ static void *df__col_clone(const void *src)
         .own_ptrs  = sh->own_ptrs,
         .is_flt    = sh->is_flt,
         .is_uns    = sh->is_uns,
+        .time_kind = sh->time_kind,
     };
 
     if (sh->own_ptrs) {
@@ -574,5 +587,73 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
     return true;
 }
 
+DF_API bool df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys)
+{
+    /* Check every key first, so a bad name leaves the rows as they are. */
+    for (size_t k = 0; k < nkeys; k++) {
+        if (df__find_col_idx(df, keys[k].col) == SIZE_MAX) {
+            df__set_error("df_sort_by: no column '%s'", keys[k].col ? keys[k].col : "(null)");
+            df__fail(df);
+            return false;
+        }
+    }
 
+    /* The sort is stable, so sort by the least important key first. */
+    for (size_t k = nkeys; k-- > 0;) {
+        if (!df_sort(df, keys[k].col, keys[k].order))
+            return false;
+    }
 
+    return nkeys > 0;
+}
+
+static bool df__str_check(const void *col)
+{
+    if (col && df__hdr(col)->own_ptrs)
+        return true;
+
+    df__set_error("this function needs a string column");
+    return false;
+}
+
+DF_API bool df_str_trim(void *col)
+{
+    if (!df__str_check(col))
+        return false;
+
+    char **s = (char **)col;
+    for (size_t r = 0; r < df_len(col); r++) {
+        if (df_is_null(col, r))
+            continue;
+
+        char *a = s[r], *b = a + strlen(a);
+        while (isspace((unsigned char)*a)) a++;
+        while (b > a && isspace((unsigned char)b[-1])) b--;
+        memmove(s[r], a, (size_t)(b - a));
+        s[r][b - a] = '\0';
+    }
+
+    return true;
+}
+
+static bool df__str_map(void *col, int (*fn)(int))
+{
+    if (!df__str_check(col))
+        return false;
+
+    char **s = (char **)col;
+    for (size_t r = 0; r < df_len(col); r++) {
+        if (df_is_null(col, r))
+            continue;
+
+        for (unsigned char *p = (unsigned char *)s[r]; *p; p++) {
+            if (*p < 128)
+                *p = (unsigned char)fn(*p);
+        }
+    }
+
+    return true;
+}
+
+DF_API bool df_str_lower(void *col) { return df__str_map(col, tolower); }
+DF_API bool df_str_upper(void *col) { return df__str_map(col, toupper); }

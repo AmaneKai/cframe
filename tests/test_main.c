@@ -1036,6 +1036,161 @@ static void test_print_small_float(void)
     df_free(df);
 }
 
+static df_t *csv_opts_of(const char *s, df_csv_opts o) { return df_read_csv_mem_opts(s, strlen(s), o); }
+
+static void test_fill_null_refuses_df_null(void)
+{
+    int m = 1, before = refused;
+    int64_t *x = df_series("x", int64_t, 1, DF_NULL);
+    assert(!df_fill_null(x, DF_NULL) && df_null_count(x) == 1 && x[1] == 0);
+    assert(!df_fill_null(x, m ? DF_NULL : 9) && df_null_count(x) == 1);
+    assert(refused == before + 2);
+    assert(df_fill_null(x, 9) && x[1] == 9);
+
+    char **s = df_series("s", char *, "a", DF_NULL);
+    assert(!df_fill_null(s, DF_NULL) && df_is_null(s, 1));
+    df_col_free(x); df_col_free(s);
+}
+
+static void test_csv_binary_input(void)
+{
+    const char nul[] = "a,b\nxx\0yy,1\n";
+    assert(!df_read_csv_mem(nul, sizeof(nul) - 1) && strstr(df_error(), "NUL"));
+    const char u16[] = "\xff\xfe" "a\0\n\0";
+    assert(!df_read_csv_mem(u16, sizeof(u16) - 1) && strstr(df_error(), "UTF-16"));
+}
+
+static void test_csv_options(void)
+{
+    df_t *df = csv_opts_of("title\n\nid\tzip\tcc\tn\n1\t00501\tNA\t-\n2\t02134\tUS\t5\n3\tx\ty\t6\n",
+        (df_csv_opts){
+            .delim = '\t', .skip_rows = 1, .max_rows = 2,
+            .usecols = DF_COLS("zip", "cc", "n"),
+            .types = DF_TYPES({"zip", DF_CSV_STRING}),
+            .na_values = DF_COLS("-"),
+        });
+    assert(df && df->ncols == 3 && df_nrows(df) == 2);
+    assert(strcmp(df_col(df, "zip", char *)[0], "00501") == 0);
+    assert(strcmp(df_col(df, "cc", char *)[0], "NA") == 0);
+    assert(df_is_null(df_col(df, "n", int64_t), 0));
+    df_free(df);
+
+    /* Every value quoted, as many programs export. */
+    df = csv_opts_of("\"id\",\"p\",\"s\"\n\"1\",\"2.5\",\"\"\n", (df_csv_opts){ .infer_quoted = true });
+    assert(df_col(df, "id", int64_t) && df_col(df, "p", double));
+    assert(!df_is_null(df_col(df, "s", char *), 0));
+    df_free(df);
+
+    df = csv_opts_of("a, b\n1, \"x,y\"\n", (df_csv_opts){ .skip_space = true });
+    assert(df && strcmp(df_col(df, "b", char *)[0], "x,y") == 0);
+    df_free(df);
+
+    assert(!csv_opts_of("a\n1\n", (df_csv_opts){ .usecols = DF_COLS("zz") }) && strstr(df_error(), "zz"));
+    assert(!csv_opts_of("a\n1\n", (df_csv_opts){ .types = DF_TYPES({"qq", DF_CSV_INT}) })
+           && strstr(df_error(), "qq"));
+    assert(!csv_opts_of("a\n1\nx\n", (df_csv_opts){ .types = DF_TYPES({"a", DF_CSV_INT}) })
+           && strstr(df_error(), "row 2"));
+
+    /* A failed allocation leaks nothing. */
+    long blocks = live_blocks;
+    for (long k = 0; k < 40; k++) {
+        fail_after = k;
+        df = csv_opts_of("a,b,c\n1,x,2026-01-01\n,y,\n", (df_csv_opts){
+            .usecols = DF_COLS("b", "c"), .types = DF_TYPES({"c", DF_CSV_DATE}) });
+        fail_after = -1;
+        df_free(df);
+        assert(live_blocks == blocks);
+    }
+}
+
+static void test_csv_bool_and_time(void)
+{
+    df_csv_opts o = { .types = DF_TYPES({"ok", DF_CSV_BOOL}, {"d", DF_CSV_DATE},
+                                        {"t", DF_CSV_DATETIME}) };
+    df_t *df = csv_opts_of("ok,d,t\nTRUE,1970-01-02,2026-09-01 00:06:31\n"
+                           "false,1969-12-31,2024-02-29T23:59\n,,\n", o);
+    assert(df);
+    bool *ok = df_col(df, "ok", bool);
+    int64_t *d = df_col(df, "d", int64_t), *t = df_col(df, "t", int64_t);
+    int64_t want = 0;
+    assert(ok && ok[0] && !ok[1] && df_is_null(ok, 2));
+    assert(d && d[0] == 86400 && d[1] == -86400 && df_is_null(d, 2));
+    assert(df_parse_time("2026-09-01 00:06:31", &want) && t[0] == want);
+    assert(!df_parse_time("2026-02-29", &want) && !df_parse_time("05/01/2026", &want));
+
+    df_t *copy = df_clone(df);
+    char *out = print_to_string(copy);
+    assert(strstr(out, "1970-01-02") && strstr(out, "2026-09-01 00:06:31")
+           && strstr(out, "2024-02-29 23:59:00"));
+
+    const char *path = "build_test_time.csv";
+    assert(df_write_csv(copy, path));
+    df_t *back = df_read_csv_opts(path, o);
+    remove(path);
+    assert(back && df_col(back, "t", int64_t)[0] == t[0] && df_col(back, "d", int64_t)[1] == -86400);
+    df_free(df); df_free(copy); df_free(back);
+}
+
+static void test_summarize_and_keys(void)
+{
+    df_t *df = csv_of("a,b,v\nx,1,10\nx,2,20\ny,1,30\nx,1,\n");
+    df_t *g = df_summarize(df, DF_COLS("a", "b"), df_count("rows"), df_count_col("v", "n"),
+                           df_sum("v", "s"));
+    assert(g && df_nrows(g) == 3 && g->ncols == 5 && df_nrows(df) == 4 && df->ncols == 3);
+    assert(df_col(g, "rows", int64_t)[0] == 2 && df_col(g, "n", int64_t)[0] == 1);
+    assert(!df_summarize(df, DF_COLS("zz"), df_count("n")) && strstr(df_error(), "zz"));
+    assert(df_ok(df));
+    df_free(g);
+
+    assert(df_sort_by(df, df_asc("a"), df_desc("b"), df_asc("v")));
+    assert(df_col(df, "b", int64_t)[0] == 2 && df_col(df, "v", int64_t)[1] == 10);
+    assert(!df_sort_by(df, df_asc("a"), df_asc("zz")) && !df_ok(df));
+
+    df_t *r = csv_of("a,b,w\nx,1,7\ny,2,8\n");
+    df_t *j = df_join_on(df, r, DF_COLS("a", "b"), DF_JOIN_INNER);
+    assert(j && df_nrows(j) == 2 && j->ncols == 4);
+    df_free(j); df_free(r); df_free(df);
+}
+
+static void test_exact_integers(void)
+{
+    df_t *df = csv_of("k,v\na,9007199254740993\na,0\nb,\n");
+    int64_t out = 0;
+    assert(df_col_sum_int(df_col(df, "v", int64_t), &out) && out == 9007199254740993LL);
+    assert(df_col_max_int(df_col(df, "v", int64_t), &out) && out == 9007199254740993LL);
+    assert(df_col_min_int(df_col(df, "v", int64_t), &out) && out == 0);
+
+    df_t *g = df_summarize(df, DF_COLS("k"), df_sum_int("v", "s"), df_max_int("v", "m"),
+                           df_min_int("v", "lo"));
+    assert(g && df_col(g, "s", int64_t)[0] == 9007199254740993LL);
+    assert(df_col(g, "m", int64_t)[0] == 9007199254740993LL && df_col(g, "lo", int64_t)[0] == 0);
+    assert(df_is_null(df_col(g, "m", int64_t), 1));
+    df_free(g); df_free(df);
+
+    df = csv_of("v\n9223372036854775807\n1\n");
+    assert(!df_col_sum_int(df_col(df, "v", int64_t), &out) && strstr(df_error(), "overflow"));
+    assert(!df_summarize(df, DF_COLS("v"), df_sum_int("zz", "s")));
+    df_free(df);
+}
+
+static void test_string_tools(void)
+{
+    char **s = df_series("s", char *, "  ToKyo\t", DF_NULL, "   ");
+    assert(df_str_trim(s) && df_str_lower(s));
+    assert(strcmp(s[0], "tokyo") == 0 && df_is_null(s, 1) && strcmp(s[2], "") == 0);
+    assert(df_str_upper(s) && strcmp(s[0], "TOKYO") == 0);
+    int *n = df_series("n", int, 1);
+    assert(!df_str_trim(n));
+    df_col_free(s); df_col_free(n);
+}
+
+static void test_print_newlines(void)
+{
+    df_t *df = df_from(df_series("note", char *, "a\nb\tc"));
+    assert(strstr(print_to_string(df), "a\\nb\\tc"));
+    df_free(df);
+}
+
 int main(void)
 {
     test_basic();
@@ -1074,6 +1229,14 @@ int main(void)
     test_set();
     test_error_messages();
     test_print_small_float();
+    test_fill_null_refuses_df_null();
+    test_csv_binary_input();
+    test_csv_options();
+    test_csv_bool_and_time();
+    test_summarize_and_keys();
+    test_exact_integers();
+    test_string_tools();
+    test_print_newlines();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

@@ -494,6 +494,7 @@ Allocation failures do not always set a message.
 ### `df_t *df_read_csv_mem(const char *buf, size_t len)`
 
 Reads comma-separated text with a header row. Returns `NULL` on failure.
+`df_read_csv` reads the file twice, one chunk at a time, so it needs a regular file, not a pipe.
 
 - Each column becomes `int64_t`, `double` or `char *`, from all of its values.
 - An unquoted empty field, `null`, `na`, `n/a` or `nan` is a null.
@@ -503,10 +504,51 @@ Reads comma-separated text with a header row. Returns `NULL` on failure.
 - With one column, an empty line is a null row. Otherwise CFrames skips empty lines.
 
 The read fails for a quote that never closes, text after a closing quote,
-a row with more non-empty fields than the header, or a repeated header name.
+a row with more non-empty fields than the header, a repeated header name,
+a NUL byte in a field that CFrames reads, or UTF-16 input.
 
 Warning: unquoted values are converted. `00501` becomes the number 501,
 and the country code `NA` becomes a null.
+
+### `df_read_csv_opts(path, opts)` and `df_read_csv_mem_opts(buf, len, opts)`
+
+```c
+df_t *df = df_read_csv_opts("trips.csv", (df_csv_opts){
+    .usecols = DF_COLS("zip", "pickup", "fare"),
+    .types   = DF_TYPES({"zip", DF_CSV_STRING}, {"pickup", DF_CSV_DATETIME}),
+});
+if (!df) puts(df_error());
+```
+
+Every field is optional.
+
+| Field | Effect |
+|---|---|
+| `delim` | The field separator. The default is `,`. |
+| `skip_rows` | Lines to skip before the header. |
+| `max_rows` | Read at most this many data rows. 0 reads all. |
+| `usecols` | Load only these columns. They keep their file order. Other columns use no table memory. |
+| `types` | Set the type of a column. A value that does not fit makes the read fail. |
+| `na_values` | The words that mean null. They replace the default words and are case-sensitive. An empty field is always null. |
+| `skip_space` | Ignore spaces before each field, as in `1, "x,y"`. |
+| `infer_quoted` | Find number types in quoted fields too, for files that quote every value. |
+
+Types: `DF_CSV_INT` (`int64_t`), `DF_CSV_FLOAT` (`double`), `DF_CSV_STRING` (`char *`),
+`DF_CSV_BOOL` (`bool`; true, false, 1 or 0), `DF_CSV_DATE` and `DF_CSV_DATETIME`.
+
+### Dates and times
+
+A date or datetime column is an `int64_t` column of seconds since 1970-01-01, without a time zone.
+`df_print` and `df_write_csv` show it as a date. CFrames never guesses this type:
+ask for it in `types`, also when you read a file that you wrote.
+The accepted forms are `YYYY-MM-DD`, then optionally `HH:MM` or `HH:MM:SS` after a space or `T`.
+
+```c
+int64_t start;
+df_parse_time("2026-09-01", &start);
+int64_t *pickup = df_col(df, "pickup", int64_t);
+df_filter(df, i, !df_is_null(pickup, i) && pickup[i] >= start);
+```
 
 ### `bool df_write_csv(const df_t *df, const char *path)`
 
@@ -532,8 +574,11 @@ A round trip does not keep these:
 | `df_drop_nulls(df, "a")`, `df_drop_any_null(df)` | Removes rows with nulls. |
 | `df_fill_null(col, val)` | Replaces every null in a column. |
 | `df_clone(df)` | Returns a deep copy. |
+| `df_sort_by(df, df_asc("a"), df_desc("b"))` | Sorts by several columns. The first is the most important. |
+| `df_str_trim(col)`, `df_str_lower(col)`, `df_str_upper(col)` | Changes a string column in place. ASCII only. |
 
-These functions change the dataframe in place, except `df_clone`.
+These functions change the dataframe or column in place, except `df_clone`.
+`df_fill_null` refuses `DF_NULL` as the fill value, and calls `DF_ASSERT`.
 
 ## Statistics, group-by and joins
 
@@ -550,8 +595,24 @@ df_groupby(df, "city", df_count("n"), df_sum("price", "total"), df_mean("price",
 `df_groupby` replaces the dataframe with one row per key, in order of first appearance.
 Null keys form their own group. Each alias must differ from the key and from other aliases.
 
+`df_summarize` does the same with one or more keys and returns a new dataframe.
+The input does not change, so you do not need `df_clone`.
+
+```c
+df_t *g = df_summarize(df, DF_COLS("city", "year"),
+                       df_count_col("price", "n"), df_sum_int("qty", "total"));
+```
+
+`df_count` counts rows. `df_count_col` counts the values that are not null.
+
+Sum, min and max return `double`, which is not exact above 2^53.
+For integer columns, `df_sum_int`, `df_min_int` and `df_max_int` give `int64_t` columns,
+and `df_col_sum_int`, `df_col_min_int` and `df_col_max_int` do the same for one column.
+They fail on overflow.
+
 ```c
 df_t *all = df_join(users, orders, "id", DF_JOIN_LEFT);   /* or DF_JOIN_INNER */
+df_t *two = df_join_on(sales, plan, DF_COLS("city", "year"), DF_JOIN_INNER);
 ```
 
 `df_join` returns a new dataframe, or `NULL` on failure.

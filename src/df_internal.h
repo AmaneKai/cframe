@@ -58,4 +58,27 @@ static inline double df__load_f64(const void *p, size_t esz)
     return esz == 4 ? (double)*(const float *)p : *(const double *)p;
 }
 
+/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
+static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+{
+    int64_t days = secs / 86400, rest = secs % 86400;
+    if (rest < 0) { rest += 86400; days--; }
+
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    unsigned m = mp < 10 ? mp + 3 : mp - 9;
+    long long y = (long long)(era * 400 + yoe + (m <= 2));
+
+    if (kind == 1)
+        snprintf(buf, cap, "%04lld-%02u-%02u", y, m, d);
+    else
+        snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
+                 (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
+}
+
 #endif  /* DF_INTERNAL_H */

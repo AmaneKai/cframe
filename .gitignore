@@ -15,3 +15,6 @@ test_main
 .vscode/
 .idea/
 *.swp
+
+# Local benchmark with a large data file
+examples/nyctaxi/
