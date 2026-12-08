@@ -1046,6 +1046,7 @@ static void test_fill_null_refuses_df_null(void)
     assert(!df_fill_null(x, m ? DF_NULL : 9) && df_null_count(x) == 1);
     assert(refused == before + 2);
     assert(df_fill_null(x, 9) && x[1] == 9);
+    assert(!df_fill_null(x, DF_NULL) && refused == before + 3);   /* no nulls left: still refused */
 
     char **s = df_series("s", char *, "a", DF_NULL);
     assert(!df_fill_null(s, DF_NULL) && df_is_null(s, 1));
@@ -1505,6 +1506,11 @@ static void test_parquet(void)
     assert(df_parse_time("2026-09-01 13:00:00", &ts0) && df_col(df, "ts", int64_t)[1] == ts0);
     df_free(df);
 
+    df = df_read_parquet("tests/data/wide_decimal.parquet");
+    double *w = df_col(df, "d", double);
+    assert(w && w[0] == -7 && w[1] == -1 && w[2] == 0 && w[3] == 1 && w[4] == -123456);
+    df_free(df);
+
     assert(!df_read_parquet("tests/data/zstd.parquet") && strstr(df_error(), "ZSTD"));
     assert(!df_read_parquet("tests/data/nested.parquet") && strstr(df_error(), "nested"));
     df = df_read_parquet_opts("tests/data/nested.parquet", (df_parquet_opts){ .usecols = DF_COLS("x") });
@@ -1559,6 +1565,90 @@ static void test_csv_one_pass(void)
     const char *texts[] = { "0.1", "1e-5", "-123.456", "9007199254740993", "0.30000000000000004" };
     for (int i = 0; i < 5; i++)
         assert(x[i] == strtod(texts[i], NULL));
+    df_free(df);
+}
+
+static void test_macro_hygiene(void)
+{
+    /* df_set evaluates row once. */
+    int *c = df_series("a", int, 1, 2, 3, 4);
+    size_t i = 0;
+    assert(df_set(c, i++, 9) && i == 1 && c[0] == 9 && c[1] == 2);
+
+    /* A refused hidden DF_NULL leaves the row unchanged. */
+    int flag = 0, before = refused;
+    assert(!df_set(c, 1, flag ? DF_NULL : 7) && c[1] == 2 && refused == before + 1);
+    df_col_free(c);
+
+    /* df_filter counts the rows of the right table, even when its argument uses i. */
+    df_t *t[2] = { df_from(df_series("x", int, 1, 2)),
+                   df_from(df_series("x", int, 1, 2, 3, 4, 5, 6)) };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"      /* the shadowing is the case under test */
+    for (size_t i = 1; i < 2; i++)
+        df_filter(t[i], i, true);
+#pragma GCC diagnostic pop
+    assert(df_nrows(t[1]) == 6);
+    df_free(t[0]); df_free(t[1]);
+}
+
+static void test_sort_structs_and_oom(void)
+{
+    typedef struct { int a, b; } Pair;
+    Pair *p = df_series("p", Pair, {1, 2}, {3, 4});
+    df_t *d = df_new();
+    assert(df_add(d, "p", p));
+    assert(df_col_sum(p) == 0.0);                       /* a struct is not a number */
+    assert(!df_summarize(d, DF_COLS("p"), df_sum("p", "s")));
+    df_free(d);
+
+    /* df_sort_by moves no row when memory runs out. */
+    for (long k = 0; k < 4; k++) {
+        d = df_from(df_series("a", int, 2, 1, 2, 1), df_series("b", int, 1, 2, 3, 4));
+        fail_after = k;
+        bool ok = df_sort_by(d, df_asc("a"), df_desc("b"));
+        fail_after = -1;
+        int *a = df_col(d, "a", int), *b = df_col(d, "b", int);
+        if (!ok)
+            assert(a[0] == 2 && b[0] == 1 && b[3] == 4);
+        else
+            assert(a[0] == 1 && b[0] == 4 && a[3] == 2 && b[3] == 1);
+        df_free(d);
+    }
+
+    double zero = 0.0, nan = zero / zero;
+    d = df_from(df_series("v", double, nan, 3, DF_NULL, -0.0, -5, 0.0, 1.0 / zero),
+                df_series("id", int, 0, 1, 2, 3, 4, 5, 6));
+    assert(df_sort(d, "v", DF_ASC));
+    int *id = df_col(d, "id", int);
+    const int asc[] = { 4, 3, 5, 1, 6, 0, 2 };          /* -0 and 0 keep their order */
+    for (int i = 0; i < 7; i++) assert(id[i] == asc[i]);
+    assert(df_sort(d, "v", DF_DESC));
+    const int desc[] = { 6, 1, 3, 5, 4, 0, 2 };
+    for (int i = 0; i < 7; i++) assert(id[i] == desc[i]);
+    df_free(d);
+}
+
+static void test_csv_number_fast_path(void)
+{
+    /* Values that the one-scan number parser takes, and ones it must hand back. */
+    df_t *df = csv_of("i,f\r\n1,0.5\r\n-12,-2.75\r\n+3,.5\r\n 4 ,5.\r\n,1e3\r\n"
+                      "123456789012345678,12345678901234567.5\r\n");
+    int64_t *i = df_col(df, "i", int64_t);
+    double *f = df_col(df, "f", double);
+    assert(i && f && df_nrows(df) == 6);
+    assert(i[0] == 1 && i[1] == -12 && i[2] == 3 && i[3] == 4 && df_is_null(i, 4));
+    assert(i[5] == 123456789012345678LL);
+    assert(f[0] == 0.5 && f[1] == -2.75 && f[2] == 0.5 && f[3] == 5.0 && f[4] == 1000.0);
+    assert(f[5] == strtod("12345678901234567.5", NULL));
+    df_free(df);
+
+    df = csv_of("a\n1\n2\n1-\n");                       /* not a number after all */
+    assert(strcmp(df_col(df, "a", char *)[2], "1-") == 0);
+    df_free(df);
+
+    df = csv_opts_of("a,b\n1,2\n7,3\n", (df_csv_opts){ .na_values = DF_COLS("7") });
+    assert(df_is_null(df_col(df, "a", int64_t), 1));
     df_free(df);
 }
 
@@ -1623,6 +1713,9 @@ int main(void)
     test_median();
     test_parquet();
     test_csv_one_pass();
+    test_macro_hygiene();
+    test_sort_structs_and_oom();
+    test_csv_number_fast_path();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

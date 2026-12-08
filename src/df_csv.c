@@ -935,18 +935,92 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
 static size_t df__csv_count_lines(df__src *s)
 {
     size_t lines = 1;
-    bool cr = false;
+    bool cr = false;               /* the last chunk ended in \r */
 
     while (df__src_fill(s)) {
-        for (const char *p = s->p; p < s->end; p++) {
-            if (*p == '\n')
-                lines += !cr;     /* \r\n is one break */
-            cr = *p == '\r';
-            lines += cr;
+        const char *p = s->p;
+        size_t n = (size_t)(s->end - s->p);
+
+        if (cr && p[0] == '\n')
+            lines--;              /* the \r of this pair was counted */
+        /* Byte counters let the compiler count 16 or more bytes at a time.
+         * A block of 255 cannot overflow them. */
+        size_t breaks = 0, pairs = 0, i = 0;
+        while (i + 1 < n) {
+            size_t stop = n - 1 - i > 255 ? i + 255 : n - 1;
+            uint8_t b = 0, q = 0;
+            for (; i < stop; i++) {
+                b = (uint8_t)(b + (uint8_t)((p[i] == '\n') | (p[i] == '\r')));
+                q = (uint8_t)(q + (uint8_t)((p[i] == '\r') & (p[i + 1] == '\n')));
+            }
+            breaks += b;
+            pairs += q;                          /* \r\n is one break */
         }
+        breaks += (size_t)((p[n - 1] == '\n') | (p[n - 1] == '\r'));
+
+        lines += breaks - pairs;
+        cr = p[n - 1] == '\r';
         s->p = s->end;
     }
     return lines;
+}
+
+/* The usual field of a number column: [-]digits[.digits], then the delimiter or a
+ * line break, all inside the current chunk. Parse and store it in one scan.
+ * False means nothing was read, and the general code handles the field. */
+static bool df__csv_number(df__src *s, df__csv_col *pc, char delim, bool *eol)
+{
+    const char *p = s->p, *end = s->end;
+    if (p >= end)
+        return false;
+
+    bool neg = *p == '-';
+    p += neg;
+
+    uint64_t m = 0;
+    const char *first = p;
+    while (p < end && (unsigned)((unsigned char)*p - '0') <= 9)
+        m = m * 10 + (uint64_t)(*p++ - '0');
+    size_t digits = (size_t)(p - first);
+    if (digits == 0)
+        return false;
+
+    size_t frac = 0;
+    if (pc->kind == DF_CSV_FLOAT && p < end && *p == '.') {
+        const char *dot = ++p;
+        while (p < end && (unsigned)((unsigned char)*p - '0') <= 9)
+            m = m * 10 + (uint64_t)(*p++ - '0');
+        frac = (size_t)(p - dot);
+    }
+
+    /* 18 digits cannot overflow m. */
+    if (p >= end || digits + frac > 18 || (*p != delim && *p != '\n' && *p != '\r'))
+        return false;
+
+    df_col_hdr *h = df__hdr(pc->col);
+    if (h->len >= h->cap)
+        return false;
+
+    if (pc->kind == DF_CSV_FLOAT) {
+        if (m > (1ULL << 53))
+            return false;       /* not exact: let strtod round it */
+        double v = (double)m / df__pow10[frac];
+        ((double *)pc->col)[h->len++] = neg ? -v : v;
+    } else {
+        if (neg && m == 0)
+            return false;       /* the general code remembers a "-0" */
+        ((int64_t *)pc->col)[h->len++] = neg ? -(int64_t)m : (int64_t)m;
+    }
+
+    s->p = p;
+    if (*p == delim) {
+        s->p++;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
 }
 
 /* Push nulls for the rows before the first value of a column. */
@@ -986,6 +1060,8 @@ static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char 
 {
     const char *why = NULL;
     size_t row = 0;
+    bool plain = !only && !o->na_values && !o->skip_space
+              && o->delim != '.' && o->delim != '-' && !(o->delim >= '0' && o->delim <= '9');
 
     while (row < limit && df__peek(s) != EOF) {
         /* With one column, an empty line is a null row. */
@@ -996,6 +1072,15 @@ static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char 
         bool quoted = false, eol = false, bad = false;
         do {
             df__csv_col *pc = c < ncols ? &plan[c] : NULL;
+
+            /* Custom null words or skipped spaces need the general code. */
+            if (pc && plain && pc->use && !pc->redo && pc->col
+                && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT)
+                && df__csv_number(s, pc, o->delim, &eol)) {
+                c++;
+                continue;
+            }
+
             bool want = pc && pc->use && (only ? only[c] : !pc->redo);
             /* A column to be read again as a decimal can still turn out to be text. */
             bool watch = !only && pc && pc->use && pc->redo && pc->redo_kind != DF_CSV_STRING;

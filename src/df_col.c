@@ -414,7 +414,8 @@ DF__PRIV bool df__refuse_hidden_null(const char *start, const char *end)
     return true;
 }
 
-DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
+DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
+                          const char *val_text)
 {
     if (!col) {
         df__set_error("df_set: the column is NULL");
@@ -431,6 +432,17 @@ DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
         df__set_error("df_set: row %zu is past the end (%zu rows)", row, hdr->len);
         return false;
     }
+    /* Refuse before the macro writes the value, so the row keeps its old value. */
+    const char *text_end = val_text + strlen(val_text);
+    if (df__refuse_hidden_null(val_text, text_end))
+        return false;
+    /* A null needs the flags. Make them now: a failure later would leave the new value. */
+    if (df__text_is_null(val_text, text_end) && !df__ensure_valid(hdr)) {
+        df__set_error("out of memory");
+        return false;
+    }
+
+    hdr->pending_row = row;
 
     hdr->pending = NULL;
     if (hdr->own_ptrs)
@@ -440,8 +452,9 @@ DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
 }
 
 /* The macro has written the new value into the row. Take ownership of it. */
-DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_text)
+DF_API bool df__set_commit(void *col, bool is_str, const char *val_text)
 {
+    size_t row = df__hdr(col)->pending_row;
     df_col_hdr *hdr = df__hdr(col);
     char *slot = (char *)col + row * hdr->elem_size;
     const char *text_end = val_text + strlen(val_text);
@@ -449,11 +462,11 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
     char *old = (char *)hdr->pending;
     hdr->pending = NULL;
 
-    bool hidden = df__refuse_hidden_null(val_text, text_end);
     bool is_null = df__text_is_null(val_text, text_end)
                 || (is_str && *(char **)slot == NULL);
 
-    if (hidden || (is_null && !df__ensure_valid(hdr))) {
+    /* Only a string NULL can still need the flags here, and its old value comes back. */
+    if (is_null && !df__ensure_valid(hdr)) {
         if (is_str)
             *(char **)slot = old;
         if (was_null)

@@ -861,19 +861,17 @@ typedef struct {
     const char *why;
 } df__pq_dec;
 
-/* A big-endian two's complement integer of any length, as a double. */
+/* A big-endian two's complement integer of any length, as a double. A negative
+ * value is built from its complement: -x is ~x + 1. Subtracting 2^(8n) from the
+ * unsigned value would lose every small negative number to rounding. */
 static double df__pq_be_number(const uint8_t *p, size_t n)
 {
+    bool neg = n && (p[0] & 0x80);
     double v = 0.0;
     for (size_t i = 0; i < n; i++)
-        v = v * 256.0 + p[i];
-    if (n && (p[0] & 0x80)) {
-        double full = 1.0;
-        for (size_t i = 0; i < n; i++)
-            full *= 256.0;
-        v -= full;
-    }
-    return v;
+        v = v * 256.0 + (uint8_t)(neg ? ~p[i] : p[i]);
+
+    return neg ? -v - 1.0 : v;
 }
 
 static bool df__pq_has_strings(const df__pq_dec *d)

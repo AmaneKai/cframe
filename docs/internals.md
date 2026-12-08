@@ -181,9 +181,8 @@ So `DF_NULL` in a pointer series and `{DF_NULL}` in a struct series cause no war
 
 `df__fail(df)` sets the flag. These functions call it on failure:
 
-- `df__add_col`, which `df_add` uses. A private function, `df__add_col_impl`, does the work.
-- `df__add_series`, when `df_series` returned `NULL`.
-- The `df_filter` macro, when a push to its keep list fails.
+- `df__add_col` (used by `df_add`), `df__add_series` and the `df_filter` and `df_derive` macros.
+- `df__select`, `df__drop`, `df_rename`, `df_sort`, `df__sort_by`, `df__drop_nulls` and `df__groupby`.
 
 The flag never clears. One check at the end covers every earlier step.
 
@@ -309,6 +308,9 @@ or a range at a time with `df__src_read_at`. `df_read` looks at the first four b
 3. The `redo` columns are read again, alone, as text.
    An integer `-0` followed by a decimal also forces a second read, so the sign is kept.
 
+`df__csv_number` reads the usual field of a number column, `[-]digits[.digits]`, in one scan from the
+chunk to the column. Anything else (quotes, spaces, blanks, exponents, a field that crosses a chunk
+edge, custom null words) goes through `df__csv_next` and the general code.
 `df__csv_next` copies a field in one step, not one byte at a time. With `keep` false it only skips the field.
 `df__fast_f64` parses most decimals without `strtod`: a value with at most 19 digits below 2^53
 and a power of ten up to 22 is exact after one multiply or divide.

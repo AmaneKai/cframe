@@ -46,6 +46,7 @@ typedef struct {
     df_type  type;
     uint8_t  time_kind; /* 0: a number; 1: a date; 2: a date and time (seconds) */
     void    *pending;   /* df_set: the string that the new value replaces */
+    size_t   pending_row; /* df_set: the row, so the macro evaluates it once */
     alignas(max_align_t) char data[];
 } df_col_hdr;
 
@@ -73,8 +74,9 @@ DF_API bool   df_shrink(df_t *df);
 DF_API void   df__fail(df_t *df);
 DF_API const char *df_error(void);
 DF_API void   df__set_error(const char *fmt, ...);
-DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type);
-DF_API bool   df__set_commit(void *col, size_t row, bool is_str, const char *val_text);
+DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
+                              const char *val_text);
+DF_API bool   df__set_commit(void *col, bool is_str, const char *val_text);
 DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
@@ -100,7 +102,7 @@ DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name);
 DF_API bool   df_drop_any_null(df_t *df);
 DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
 DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
-DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
+DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col, const char *val_text);
 
@@ -276,8 +278,9 @@ static inline bool df__ok(bool ok) { return ok; }
 
 /* Change one row that exists. DF_NULL makes it null; any other value clears the null. */
 #define df_set(col, row, val) \
-    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col))) \
-        ? ((col)[(row)] = (val), df__set_commit((col), (row), df__is_str(*(col)), DF__STR(val))) \
+    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
+        ? ((col)[df__hdr(col)->pending_row] = (val), \
+           df__set_commit((col), df__is_str(*(col)), DF__STR(val))) \
         : false)
 
 typedef struct { char unused; } df__untyped;
@@ -308,7 +311,8 @@ typedef struct { char unused; } df__untyped;
     do { \
         size_t *_df_keep = NULL; \
         bool _df_ok = true; \
-        for (size_t i = 0, _df_n = df_nrows(df); _df_ok && i < _df_n; i++) { \
+        size_t _df_n = df_nrows(df); /* before i exists: df may name a variable i */ \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
             if (expr) _df_ok = df_push(_df_keep, i); \
         } \
         if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
@@ -340,7 +344,7 @@ DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
 #define df_fill_null(col, val) \
     df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
         ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
-        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
+        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)))
 
 #define df_select(df, ...) \
     df__select((df), (const char *const[]){ __VA_ARGS__ }, \

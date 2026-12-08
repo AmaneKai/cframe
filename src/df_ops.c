@@ -196,9 +196,18 @@ DF_API bool df__fill_ready(void *col, size_t elem_size, df_type type)
     return hdr->null_count > 0;
 }
 
-DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type)
+DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text)
 {
     if (!col) return false;
+
+    const char *text_end = val_text + strlen(val_text);
+    if (df__text_is_null(val_text, text_end)) {
+        df__set_error("df_fill_null: DF_NULL is not a fill value");
+        DF_ASSERT(!"df_fill_null with DF_NULL");
+        return false;
+    }
+    if (df__refuse_hidden_null(val_text, text_end))
+        return false;
 
     df_col_hdr *hdr = df__hdr(col);
     bool matches = hdr->type == type && hdr->elem_size == elem_size;
@@ -459,6 +468,8 @@ static int df__cmp_elem(const void *col, size_t a, size_t b, df_order order)
         const char *sa = *(const char *const *)pa;
         const char *sb = *(const char *const *)pb;
         r = strcmp(sa ? sa : "", sb ? sb : "");
+    } else if (h->type == DF_T_OTHER) {
+        r = memcmp(pa, pb, h->elem_size);   /* a struct is not a number */
     } else if (h->is_flt) {
         double va = df__load_f64(pa, h->elem_size);
         double vb = df__load_f64(pb, h->elem_size);
@@ -496,12 +507,10 @@ static void df__merge_runs(const size_t *src, size_t *dst,
     while (j < hi)  dst[k++] = src[j++];
 }
 
+/* Sort the row numbers in idx by one column, keeping the order of equal rows. */
 static void df__mergesort_idx(const void *col, size_t nrows, df_order order,
                               size_t *idx, size_t *tmp)
 {
-    for (size_t i = 0; i < nrows; i++)
-        idx[i] = i;
-
     size_t *src = idx, *dst = tmp;
     for (size_t w = 1; w < nrows; w *= 2) {
         for (size_t lo = 0; lo < nrows; lo += 2 * w) {
@@ -516,42 +525,128 @@ static void df__mergesort_idx(const void *col, size_t nrows, df_order order,
         memcpy(idx, src, nrows * sizeof(size_t));
 }
 
+/* A 64-bit key with the same order as the value. */
+static uint64_t df__radix_key(const df_col_hdr *h, const char *p)
+{
+    if (h->is_flt) {
+        double v = df__load_f64(p, h->elem_size);
+        if (v == 0.0)
+            v = 0.0;                          /* -0.0 equals 0.0 */
+        uint64_t u;
+        memcpy(&u, &v, sizeof(u));
+        return (u >> 63) ? ~u : u | (1ULL << 63);
+    }
+    if (h->is_uns)
+        return df__load_u64(p, h->elem_size);
+
+    return (uint64_t)df__load_i64(p, h->elem_size) ^ (1ULL << 63);
+}
+
+/* A stable radix sort of idx by a number column. keys is scratch space for one
+ * uint64_t per row. NaN rows go after the numbers and null rows go last, both
+ * in their current order. */
+static void df__radix_idx(const void *col, size_t nrows, df_order order,
+                          size_t *idx, size_t *tmp, uint64_t *keys)
+{
+    const df_col_hdr *h = df__hdr(col);
+    size_t count[8][256];
+    memset(count, 0, sizeof(count));
+
+    /* Numbers first, in their current order. NaN and null rows are set aside. */
+    size_t m = 0, nan = 0, nul = 0;
+    for (size_t i = 0; i < nrows; i++) {
+        size_t r = idx[i];
+        if (df_is_null(col, r)) {
+            nul++;
+            continue;
+        }
+        const char *p = (const char *)col + r * h->elem_size;
+        if (h->is_flt) {
+            double v = df__load_f64(p, h->elem_size);
+            if (v != v) {
+                nan++;
+                continue;
+            }
+        }
+        uint64_t k = df__radix_key(h, p);
+        if (order == DF_DESC)
+            k = ~k;
+        keys[r] = k;
+        for (int d = 0; d < 8; d++)
+            count[d][(k >> (8 * d)) & 255]++;
+        tmp[m++] = r;
+    }
+
+    if (nan || nul) {
+        size_t at_nan = m, at_nul = m + nan;
+        for (size_t i = 0; i < nrows; i++) {
+            size_t r = idx[i];
+            if (df_is_null(col, r)) {
+                tmp[at_nul++] = r;
+            } else if (h->is_flt) {
+                double v = df__load_f64((const char *)col + r * h->elem_size, h->elem_size);
+                if (v != v)
+                    tmp[at_nan++] = r;
+            }
+        }
+    }
+    memcpy(idx, tmp, nrows * sizeof(size_t));
+
+    size_t *src = idx, *dst = tmp;
+    for (int d = 0; m > 1 && d < 8; d++) {
+        if (count[d][(keys[src[0]] >> (8 * d)) & 255] == m)
+            continue;                         /* every row has the same digit */
+
+        size_t at = 0;
+        for (int b = 0; b < 256; b++) {
+            size_t n = count[d][b];
+            count[d][b] = at;
+            at += n;
+        }
+        for (size_t i = 0; i < m; i++)
+            dst[count[d][(keys[src[i]] >> (8 * d)) & 255]++] = src[i];
+
+        size_t *swap = src; src = dst; dst = swap;
+    }
+
+    if (src != idx)
+        memcpy(idx, src, m * sizeof(size_t));
+}
+
 static void df__apply_perm(void *col, const size_t *perm, size_t nrows,
                            char *buf, uint8_t *vbuf)
 {
     df_col_hdr *hdr = df__hdr(col);
     size_t esz = hdr->elem_size;
 
-    for (size_t i = 0; i < nrows; i++) {
-        memcpy(buf + i * esz, (const char *)col + perm[i] * esz, esz);
-        if (hdr->valid)
-            vbuf[i] = hdr->valid[perm[i]];
+    /* Fixed sizes let the compiler move a value without a memcpy call. */
+    if (esz == 8) {
+        const uint64_t *in = (const uint64_t *)col;
+        uint64_t *out = (uint64_t *)(void *)buf;
+        for (size_t i = 0; i < nrows; i++)
+            out[i] = in[perm[i]];
+    } else {
+        for (size_t i = 0; i < nrows; i++)
+            memcpy(buf + i * esz, (const char *)col + perm[i] * esz, esz);
     }
-
     memcpy(col, buf, nrows * esz);
-    if (hdr->valid)
+
+    if (hdr->valid) {
+        for (size_t i = 0; i < nrows; i++)
+            vbuf[i] = hdr->valid[perm[i]];
         memcpy(hdr->valid, vbuf, nrows);
+    }
 }
 
-DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
+/* Sort by one or more columns. All memory is taken before any row moves, so a
+ * failure leaves the rows as they were. */
+static bool df__sort_rows(df_t *df, const df_sort_key *keys, size_t nkeys)
 {
-    if (!df) {
-        df__set_error("df_sort: no dataframe");
-        return false;
-    }
-
-    size_t key_idx = df__find_col_idx(df, col_name);
-    if (key_idx == SIZE_MAX) {
-        df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
-        df__fail(df);
-        return false;
-    }
-
     size_t nrows = df_nrows(df);
     if (nrows <= 1)
         return true;
 
-    size_t max_esz = 0;
+    size_t max_esz = sizeof(uint64_t);   /* buf also holds the radix keys */
     bool any_valid = false;
     for (size_t c = 0; c < df->ncols; c++) {
         df_col_hdr *h = df__hdr(df->cols[c]);
@@ -566,11 +661,26 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
 
     if (!perm || !tmp || !buf || (any_valid && !vbuf)) {
         DF_FREE(perm); DF_FREE(tmp); DF_FREE(buf); DF_FREE(vbuf);
+        df__set_error("df_sort: out of memory");
         df__fail(df);
         return false;
     }
 
-    df__mergesort_idx(df->cols[key_idx], nrows, order, perm, tmp);
+    for (size_t i = 0; i < nrows; i++)
+        perm[i] = i;
+
+    /* Each sort is stable, so sort by the least important key first. */
+    for (size_t k = nkeys; k-- > 0;) {
+        const void *col = df->cols[df__find_col_idx(df, keys[k].col)];
+        const df_col_hdr *h = df__hdr(col);
+        bool number = !h->own_ptrs && h->type != DF_T_OTHER && df__is_int_size(h->elem_size);
+
+        if (number)
+            df__radix_idx(col, nrows, keys[k].order, perm, tmp, (uint64_t *)(void *)buf);
+        else
+            df__mergesort_idx(col, nrows, keys[k].order, perm, tmp);
+    }
+
     for (size_t c = 0; c < df->ncols; c++)
         df__apply_perm(df->cols[c], perm, nrows, buf, vbuf);
 
@@ -581,8 +691,29 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
     return true;
 }
 
+DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
+{
+    if (!df) {
+        df__set_error("df_sort: no dataframe");
+        return false;
+    }
+    if (df__find_col_idx(df, col_name) == SIZE_MAX) {
+        df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
+        df__fail(df);
+        return false;
+    }
+
+    df_sort_key key = { col_name, order };
+    return df__sort_rows(df, &key, 1);
+}
+
 DF_API bool df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys)
 {
+    if (!df || !keys || nkeys == 0) {
+        df__set_error("df_sort_by: needs a dataframe and a key");
+        df__fail(df);
+        return false;
+    }
     /* Check every key first, so a bad name leaves the rows as they are. */
     for (size_t k = 0; k < nkeys; k++) {
         if (df__find_col_idx(df, keys[k].col) == SIZE_MAX) {
@@ -592,13 +723,7 @@ DF_API bool df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys)
         }
     }
 
-    /* The sort is stable, so sort by the least important key first. */
-    for (size_t k = nkeys; k-- > 0;) {
-        if (!df_sort(df, keys[k].col, keys[k].order))
-            return false;
-    }
-
-    return nkeys > 0;
+    return df__sort_rows(df, keys, nkeys);
 }
 
 static bool df__str_check(const void *col)

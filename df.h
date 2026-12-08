@@ -75,6 +75,7 @@ typedef struct {
     df_type  type;
     uint8_t  time_kind; /* 0: a number; 1: a date; 2: a date and time (seconds) */
     void    *pending;   /* df_set: the string that the new value replaces */
+    size_t   pending_row; /* df_set: the row, so the macro evaluates it once */
     alignas(max_align_t) char data[];
 } df_col_hdr;
 
@@ -102,8 +103,9 @@ DF_API bool   df_shrink(df_t *df);
 DF_API void   df__fail(df_t *df);
 DF_API const char *df_error(void);
 DF_API void   df__set_error(const char *fmt, ...);
-DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type);
-DF_API bool   df__set_commit(void *col, size_t row, bool is_str, const char *val_text);
+DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
+                              const char *val_text);
+DF_API bool   df__set_commit(void *col, bool is_str, const char *val_text);
 DF_API bool   df__add_series(df_t *df, const char *name, void *col);
 
 DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
@@ -129,7 +131,7 @@ DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name);
 DF_API bool   df_drop_any_null(df_t *df);
 DF_API bool   df__drop_nulls(df_t *df, const char *const *names, size_t nnames);
 DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
-DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type);
+DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
 DF_API size_t df__first_null(const void *col);
 DF_API bool   df__fill_commit(void *col, const char *val_text);
 
@@ -305,8 +307,9 @@ static inline bool df__ok(bool ok) { return ok; }
 
 /* Change one row that exists. DF_NULL makes it null; any other value clears the null. */
 #define df_set(col, row, val) \
-    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col))) \
-        ? ((col)[(row)] = (val), df__set_commit((col), (row), df__is_str(*(col)), DF__STR(val))) \
+    df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
+        ? ((col)[df__hdr(col)->pending_row] = (val), \
+           df__set_commit((col), df__is_str(*(col)), DF__STR(val))) \
         : false)
 
 typedef struct { char unused; } df__untyped;
@@ -337,7 +340,8 @@ typedef struct { char unused; } df__untyped;
     do { \
         size_t *_df_keep = NULL; \
         bool _df_ok = true; \
-        for (size_t i = 0, _df_n = df_nrows(df); _df_ok && i < _df_n; i++) { \
+        size_t _df_n = df_nrows(df); /* before i exists: df may name a variable i */ \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
             if (expr) _df_ok = df_push(_df_keep, i); \
         } \
         if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
@@ -369,7 +373,7 @@ DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
 #define df_fill_null(col, val) \
     df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
         ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
-        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col))))
+        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)))
 
 #define df_select(df, ...) \
     df__select((df), (const char *const[]){ __VA_ARGS__ }, \
@@ -984,7 +988,8 @@ DF__PRIV bool df__refuse_hidden_null(const char *start, const char *end)
     return true;
 }
 
-DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
+DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
+                          const char *val_text)
 {
     if (!col) {
         df__set_error("df_set: the column is NULL");
@@ -1001,6 +1006,17 @@ DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
         df__set_error("df_set: row %zu is past the end (%zu rows)", row, hdr->len);
         return false;
     }
+    /* Refuse before the macro writes the value, so the row keeps its old value. */
+    const char *text_end = val_text + strlen(val_text);
+    if (df__refuse_hidden_null(val_text, text_end))
+        return false;
+    /* A null needs the flags. Make them now: a failure later would leave the new value. */
+    if (df__text_is_null(val_text, text_end) && !df__ensure_valid(hdr)) {
+        df__set_error("out of memory");
+        return false;
+    }
+
+    hdr->pending_row = row;
 
     hdr->pending = NULL;
     if (hdr->own_ptrs)
@@ -1010,8 +1026,9 @@ DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type)
 }
 
 /* The macro has written the new value into the row. Take ownership of it. */
-DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_text)
+DF_API bool df__set_commit(void *col, bool is_str, const char *val_text)
 {
+    size_t row = df__hdr(col)->pending_row;
     df_col_hdr *hdr = df__hdr(col);
     char *slot = (char *)col + row * hdr->elem_size;
     const char *text_end = val_text + strlen(val_text);
@@ -1019,11 +1036,11 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
     char *old = (char *)hdr->pending;
     hdr->pending = NULL;
 
-    bool hidden = df__refuse_hidden_null(val_text, text_end);
     bool is_null = df__text_is_null(val_text, text_end)
                 || (is_str && *(char **)slot == NULL);
 
-    if (hidden || (is_null && !df__ensure_valid(hdr))) {
+    /* Only a string NULL can still need the flags here, and its old value comes back. */
+    if (is_null && !df__ensure_valid(hdr)) {
         if (is_str)
             *(char **)slot = old;
         if (was_null)
@@ -1917,9 +1934,18 @@ DF_API bool df__fill_ready(void *col, size_t elem_size, df_type type)
     return hdr->null_count > 0;
 }
 
-DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type)
+DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text)
 {
     if (!col) return false;
+
+    const char *text_end = val_text + strlen(val_text);
+    if (df__text_is_null(val_text, text_end)) {
+        df__set_error("df_fill_null: DF_NULL is not a fill value");
+        DF_ASSERT(!"df_fill_null with DF_NULL");
+        return false;
+    }
+    if (df__refuse_hidden_null(val_text, text_end))
+        return false;
 
     df_col_hdr *hdr = df__hdr(col);
     bool matches = hdr->type == type && hdr->elem_size == elem_size;
@@ -2180,6 +2206,8 @@ static int df__cmp_elem(const void *col, size_t a, size_t b, df_order order)
         const char *sa = *(const char *const *)pa;
         const char *sb = *(const char *const *)pb;
         r = strcmp(sa ? sa : "", sb ? sb : "");
+    } else if (h->type == DF_T_OTHER) {
+        r = memcmp(pa, pb, h->elem_size);   /* a struct is not a number */
     } else if (h->is_flt) {
         double va = df__load_f64(pa, h->elem_size);
         double vb = df__load_f64(pb, h->elem_size);
@@ -2217,12 +2245,10 @@ static void df__merge_runs(const size_t *src, size_t *dst,
     while (j < hi)  dst[k++] = src[j++];
 }
 
+/* Sort the row numbers in idx by one column, keeping the order of equal rows. */
 static void df__mergesort_idx(const void *col, size_t nrows, df_order order,
                               size_t *idx, size_t *tmp)
 {
-    for (size_t i = 0; i < nrows; i++)
-        idx[i] = i;
-
     size_t *src = idx, *dst = tmp;
     for (size_t w = 1; w < nrows; w *= 2) {
         for (size_t lo = 0; lo < nrows; lo += 2 * w) {
@@ -2237,42 +2263,128 @@ static void df__mergesort_idx(const void *col, size_t nrows, df_order order,
         memcpy(idx, src, nrows * sizeof(size_t));
 }
 
+/* A 64-bit key with the same order as the value. */
+static uint64_t df__radix_key(const df_col_hdr *h, const char *p)
+{
+    if (h->is_flt) {
+        double v = df__load_f64(p, h->elem_size);
+        if (v == 0.0)
+            v = 0.0;                          /* -0.0 equals 0.0 */
+        uint64_t u;
+        memcpy(&u, &v, sizeof(u));
+        return (u >> 63) ? ~u : u | (1ULL << 63);
+    }
+    if (h->is_uns)
+        return df__load_u64(p, h->elem_size);
+
+    return (uint64_t)df__load_i64(p, h->elem_size) ^ (1ULL << 63);
+}
+
+/* A stable radix sort of idx by a number column. keys is scratch space for one
+ * uint64_t per row. NaN rows go after the numbers and null rows go last, both
+ * in their current order. */
+static void df__radix_idx(const void *col, size_t nrows, df_order order,
+                          size_t *idx, size_t *tmp, uint64_t *keys)
+{
+    const df_col_hdr *h = df__hdr(col);
+    size_t count[8][256];
+    memset(count, 0, sizeof(count));
+
+    /* Numbers first, in their current order. NaN and null rows are set aside. */
+    size_t m = 0, nan = 0, nul = 0;
+    for (size_t i = 0; i < nrows; i++) {
+        size_t r = idx[i];
+        if (df_is_null(col, r)) {
+            nul++;
+            continue;
+        }
+        const char *p = (const char *)col + r * h->elem_size;
+        if (h->is_flt) {
+            double v = df__load_f64(p, h->elem_size);
+            if (v != v) {
+                nan++;
+                continue;
+            }
+        }
+        uint64_t k = df__radix_key(h, p);
+        if (order == DF_DESC)
+            k = ~k;
+        keys[r] = k;
+        for (int d = 0; d < 8; d++)
+            count[d][(k >> (8 * d)) & 255]++;
+        tmp[m++] = r;
+    }
+
+    if (nan || nul) {
+        size_t at_nan = m, at_nul = m + nan;
+        for (size_t i = 0; i < nrows; i++) {
+            size_t r = idx[i];
+            if (df_is_null(col, r)) {
+                tmp[at_nul++] = r;
+            } else if (h->is_flt) {
+                double v = df__load_f64((const char *)col + r * h->elem_size, h->elem_size);
+                if (v != v)
+                    tmp[at_nan++] = r;
+            }
+        }
+    }
+    memcpy(idx, tmp, nrows * sizeof(size_t));
+
+    size_t *src = idx, *dst = tmp;
+    for (int d = 0; m > 1 && d < 8; d++) {
+        if (count[d][(keys[src[0]] >> (8 * d)) & 255] == m)
+            continue;                         /* every row has the same digit */
+
+        size_t at = 0;
+        for (int b = 0; b < 256; b++) {
+            size_t n = count[d][b];
+            count[d][b] = at;
+            at += n;
+        }
+        for (size_t i = 0; i < m; i++)
+            dst[count[d][(keys[src[i]] >> (8 * d)) & 255]++] = src[i];
+
+        size_t *swap = src; src = dst; dst = swap;
+    }
+
+    if (src != idx)
+        memcpy(idx, src, m * sizeof(size_t));
+}
+
 static void df__apply_perm(void *col, const size_t *perm, size_t nrows,
                            char *buf, uint8_t *vbuf)
 {
     df_col_hdr *hdr = df__hdr(col);
     size_t esz = hdr->elem_size;
 
-    for (size_t i = 0; i < nrows; i++) {
-        memcpy(buf + i * esz, (const char *)col + perm[i] * esz, esz);
-        if (hdr->valid)
-            vbuf[i] = hdr->valid[perm[i]];
+    /* Fixed sizes let the compiler move a value without a memcpy call. */
+    if (esz == 8) {
+        const uint64_t *in = (const uint64_t *)col;
+        uint64_t *out = (uint64_t *)(void *)buf;
+        for (size_t i = 0; i < nrows; i++)
+            out[i] = in[perm[i]];
+    } else {
+        for (size_t i = 0; i < nrows; i++)
+            memcpy(buf + i * esz, (const char *)col + perm[i] * esz, esz);
     }
-
     memcpy(col, buf, nrows * esz);
-    if (hdr->valid)
+
+    if (hdr->valid) {
+        for (size_t i = 0; i < nrows; i++)
+            vbuf[i] = hdr->valid[perm[i]];
         memcpy(hdr->valid, vbuf, nrows);
+    }
 }
 
-DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
+/* Sort by one or more columns. All memory is taken before any row moves, so a
+ * failure leaves the rows as they were. */
+static bool df__sort_rows(df_t *df, const df_sort_key *keys, size_t nkeys)
 {
-    if (!df) {
-        df__set_error("df_sort: no dataframe");
-        return false;
-    }
-
-    size_t key_idx = df__find_col_idx(df, col_name);
-    if (key_idx == SIZE_MAX) {
-        df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
-        df__fail(df);
-        return false;
-    }
-
     size_t nrows = df_nrows(df);
     if (nrows <= 1)
         return true;
 
-    size_t max_esz = 0;
+    size_t max_esz = sizeof(uint64_t);   /* buf also holds the radix keys */
     bool any_valid = false;
     for (size_t c = 0; c < df->ncols; c++) {
         df_col_hdr *h = df__hdr(df->cols[c]);
@@ -2287,11 +2399,26 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
 
     if (!perm || !tmp || !buf || (any_valid && !vbuf)) {
         DF_FREE(perm); DF_FREE(tmp); DF_FREE(buf); DF_FREE(vbuf);
+        df__set_error("df_sort: out of memory");
         df__fail(df);
         return false;
     }
 
-    df__mergesort_idx(df->cols[key_idx], nrows, order, perm, tmp);
+    for (size_t i = 0; i < nrows; i++)
+        perm[i] = i;
+
+    /* Each sort is stable, so sort by the least important key first. */
+    for (size_t k = nkeys; k-- > 0;) {
+        const void *col = df->cols[df__find_col_idx(df, keys[k].col)];
+        const df_col_hdr *h = df__hdr(col);
+        bool number = !h->own_ptrs && h->type != DF_T_OTHER && df__is_int_size(h->elem_size);
+
+        if (number)
+            df__radix_idx(col, nrows, keys[k].order, perm, tmp, (uint64_t *)(void *)buf);
+        else
+            df__mergesort_idx(col, nrows, keys[k].order, perm, tmp);
+    }
+
     for (size_t c = 0; c < df->ncols; c++)
         df__apply_perm(df->cols[c], perm, nrows, buf, vbuf);
 
@@ -2302,8 +2429,29 @@ DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
     return true;
 }
 
+DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
+{
+    if (!df) {
+        df__set_error("df_sort: no dataframe");
+        return false;
+    }
+    if (df__find_col_idx(df, col_name) == SIZE_MAX) {
+        df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
+        df__fail(df);
+        return false;
+    }
+
+    df_sort_key key = { col_name, order };
+    return df__sort_rows(df, &key, 1);
+}
+
 DF_API bool df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys)
 {
+    if (!df || !keys || nkeys == 0) {
+        df__set_error("df_sort_by: needs a dataframe and a key");
+        df__fail(df);
+        return false;
+    }
     /* Check every key first, so a bad name leaves the rows as they are. */
     for (size_t k = 0; k < nkeys; k++) {
         if (df__find_col_idx(df, keys[k].col) == SIZE_MAX) {
@@ -2313,13 +2461,7 @@ DF_API bool df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys)
         }
     }
 
-    /* The sort is stable, so sort by the least important key first. */
-    for (size_t k = nkeys; k-- > 0;) {
-        if (!df_sort(df, keys[k].col, keys[k].order))
-            return false;
-    }
-
-    return nkeys > 0;
+    return df__sort_rows(df, keys, nkeys);
 }
 
 static bool df__str_check(const void *col)
@@ -3473,18 +3615,92 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
 static size_t df__csv_count_lines(df__src *s)
 {
     size_t lines = 1;
-    bool cr = false;
+    bool cr = false;               /* the last chunk ended in \r */
 
     while (df__src_fill(s)) {
-        for (const char *p = s->p; p < s->end; p++) {
-            if (*p == '\n')
-                lines += !cr;     /* \r\n is one break */
-            cr = *p == '\r';
-            lines += cr;
+        const char *p = s->p;
+        size_t n = (size_t)(s->end - s->p);
+
+        if (cr && p[0] == '\n')
+            lines--;              /* the \r of this pair was counted */
+        /* Byte counters let the compiler count 16 or more bytes at a time.
+         * A block of 255 cannot overflow them. */
+        size_t breaks = 0, pairs = 0, i = 0;
+        while (i + 1 < n) {
+            size_t stop = n - 1 - i > 255 ? i + 255 : n - 1;
+            uint8_t b = 0, q = 0;
+            for (; i < stop; i++) {
+                b = (uint8_t)(b + (uint8_t)((p[i] == '\n') | (p[i] == '\r')));
+                q = (uint8_t)(q + (uint8_t)((p[i] == '\r') & (p[i + 1] == '\n')));
+            }
+            breaks += b;
+            pairs += q;                          /* \r\n is one break */
         }
+        breaks += (size_t)((p[n - 1] == '\n') | (p[n - 1] == '\r'));
+
+        lines += breaks - pairs;
+        cr = p[n - 1] == '\r';
         s->p = s->end;
     }
     return lines;
+}
+
+/* The usual field of a number column: [-]digits[.digits], then the delimiter or a
+ * line break, all inside the current chunk. Parse and store it in one scan.
+ * False means nothing was read, and the general code handles the field. */
+static bool df__csv_number(df__src *s, df__csv_col *pc, char delim, bool *eol)
+{
+    const char *p = s->p, *end = s->end;
+    if (p >= end)
+        return false;
+
+    bool neg = *p == '-';
+    p += neg;
+
+    uint64_t m = 0;
+    const char *first = p;
+    while (p < end && (unsigned)((unsigned char)*p - '0') <= 9)
+        m = m * 10 + (uint64_t)(*p++ - '0');
+    size_t digits = (size_t)(p - first);
+    if (digits == 0)
+        return false;
+
+    size_t frac = 0;
+    if (pc->kind == DF_CSV_FLOAT && p < end && *p == '.') {
+        const char *dot = ++p;
+        while (p < end && (unsigned)((unsigned char)*p - '0') <= 9)
+            m = m * 10 + (uint64_t)(*p++ - '0');
+        frac = (size_t)(p - dot);
+    }
+
+    /* 18 digits cannot overflow m. */
+    if (p >= end || digits + frac > 18 || (*p != delim && *p != '\n' && *p != '\r'))
+        return false;
+
+    df_col_hdr *h = df__hdr(pc->col);
+    if (h->len >= h->cap)
+        return false;
+
+    if (pc->kind == DF_CSV_FLOAT) {
+        if (m > (1ULL << 53))
+            return false;       /* not exact: let strtod round it */
+        double v = (double)m / df__pow10[frac];
+        ((double *)pc->col)[h->len++] = neg ? -v : v;
+    } else {
+        if (neg && m == 0)
+            return false;       /* the general code remembers a "-0" */
+        ((int64_t *)pc->col)[h->len++] = neg ? -(int64_t)m : (int64_t)m;
+    }
+
+    s->p = p;
+    if (*p == delim) {
+        s->p++;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
 }
 
 /* Push nulls for the rows before the first value of a column. */
@@ -3524,6 +3740,8 @@ static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char 
 {
     const char *why = NULL;
     size_t row = 0;
+    bool plain = !only && !o->na_values && !o->skip_space
+              && o->delim != '.' && o->delim != '-' && !(o->delim >= '0' && o->delim <= '9');
 
     while (row < limit && df__peek(s) != EOF) {
         /* With one column, an empty line is a null row. */
@@ -3534,6 +3752,15 @@ static bool df__csv_rows(df__src *s, df__csv_buf *cell, df__csv_col *plan, char 
         bool quoted = false, eol = false, bad = false;
         do {
             df__csv_col *pc = c < ncols ? &plan[c] : NULL;
+
+            /* Custom null words or skipped spaces need the general code. */
+            if (pc && plain && pc->use && !pc->redo && pc->col
+                && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT)
+                && df__csv_number(s, pc, o->delim, &eol)) {
+                c++;
+                continue;
+            }
+
             bool want = pc && pc->use && (only ? only[c] : !pc->redo);
             /* A column to be read again as a decimal can still turn out to be text. */
             bool watch = !only && pc && pc->use && pc->redo && pc->redo_kind != DF_CSV_STRING;
@@ -4656,19 +4883,17 @@ typedef struct {
     const char *why;
 } df__pq_dec;
 
-/* A big-endian two's complement integer of any length, as a double. */
+/* A big-endian two's complement integer of any length, as a double. A negative
+ * value is built from its complement: -x is ~x + 1. Subtracting 2^(8n) from the
+ * unsigned value would lose every small negative number to rounding. */
 static double df__pq_be_number(const uint8_t *p, size_t n)
 {
+    bool neg = n && (p[0] & 0x80);
     double v = 0.0;
     for (size_t i = 0; i < n; i++)
-        v = v * 256.0 + p[i];
-    if (n && (p[0] & 0x80)) {
-        double full = 1.0;
-        for (size_t i = 0; i < n; i++)
-            full *= 256.0;
-        v -= full;
-    }
-    return v;
+        v = v * 256.0 + (uint8_t)(neg ? ~p[i] : p[i]);
+
+    return neg ? -v - 1.0 : v;
 }
 
 static bool df__pq_has_strings(const df__pq_dec *d)
@@ -5357,7 +5582,7 @@ static bool df__col_is_num(const void *col)
         return false;
 
     const df_col_hdr *h = df__hdr(col);
-    if (h->own_ptrs) 
+    if (h->own_ptrs || h->type == DF_T_OTHER) 
         return false;
 
     return h->is_flt || df__is_int_size(h->elem_size);
@@ -5577,6 +5802,58 @@ DF_API bool df_col_sum_int(const void *col, int64_t *out) { return df__col_int_s
 DF_API bool df_col_min_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MIN_INT, out); }
 DF_API bool df_col_max_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MAX_INT, out); }
 
+typedef struct {
+    size_t n;                 /* values that are not null or NaN */
+    double mean, std, min, max;
+} df__stats;
+
+/* The same arithmetic as df_col_mean, df_col_std, df_col_min and df_col_max,
+ * in one pass. */
+static df__stats df__col_stats(const void *col)
+{
+    const df_col_hdr *h = df__hdr(col);
+    size_t len = h->len;
+    double sum = 0.0, welford = 0.0, m2 = 0.0, lo = 0.0, hi = 0.0;
+    size_t n = 0;
+    bool plain_f64 = h->is_flt && h->elem_size == 8;
+    bool plain_i64 = !h->is_flt && !h->is_uns && h->elem_size == 8;
+
+#define DF__STATS_LOOP(LOAD)                                    \
+    for (size_t r = 0; r < len; r++) {                          \
+        if (h->valid && !h->valid[r])                           \
+            continue;                                           \
+        double v = (LOAD);                                      \
+        if (v != v)                                             \
+            continue;                                           \
+        n++;                                                    \
+        sum += v;                                               \
+        double delta = v - welford;                             \
+        welford += delta / (double)n;                           \
+        m2 += delta * (v - welford);                            \
+        if (n == 1 || v < lo) lo = v;                           \
+        if (n == 1 || v > hi) hi = v;                           \
+    }
+
+    if (plain_f64) {
+        DF__STATS_LOOP(((const double *)col)[r])
+    } else if (plain_i64) {
+        DF__STATS_LOOP((double)((const int64_t *)col)[r])
+    } else {
+        DF__STATS_LOOP(df__col_val_f64(col, r))
+    }
+#undef DF__STATS_LOOP
+
+    df__stats s = { n, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+    if (n) {
+        s.mean = sum / (double)n;
+        s.min = lo;
+        s.max = hi;
+    }
+    if (n > 1)
+        s.std = df__sqrt(m2 / (double)(n - 1));
+    return s;
+}
+
 /* One min or max cell of df_describe, when the table has date columns. */
 static bool df__describe_text(char ***out, const void *col, double v)
 {
@@ -5599,14 +5876,63 @@ static int df__cmp_f64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* v is sorted and n is at least 1. */
-static double df__quantile_sorted(const double *v, size_t n, double q)
+/* Reorder v so that v[k] is the value that a sort would put there, with no larger
+ * value before it. v holds no NaN. After too many bad pivots, sort the rest. */
+static void df__select_k(double *v, size_t n, size_t k)
+{
+    size_t lo = 0, hi = n - 1;
+    int rounds = 128;
+
+    while (hi - lo > 16) {
+        if (--rounds == 0)
+            break;
+
+        double a = v[lo], b = v[lo + (hi - lo) / 2], c = v[hi];
+        double pivot = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
+
+        /* Three parts: less, equal, greater. Many equal values cost one round. */
+        size_t lt = lo, i = lo, gt = hi + 1;
+        while (i < gt) {
+            double x = v[i];
+            if (x < pivot) {
+                v[i++] = v[lt];
+                v[lt++] = x;
+            } else if (x > pivot) {
+                v[i] = v[--gt];
+                v[gt] = x;
+            } else {
+                i++;
+            }
+        }
+
+        if (k < lt)
+            hi = lt - 1;
+        else if (k >= gt)
+            lo = gt;
+        else
+            return;
+    }
+
+    qsort(v + lo, hi - lo + 1, sizeof(double), df__cmp_f64);
+}
+
+/* The quantile of v, which is reordered. n is at least 1. */
+static double df__quantile_select(double *v, size_t n, double q)
 {
     double pos = q * (double)(n - 1);
-    size_t lo = (size_t)pos;
-    double frac = pos - (double)lo;
+    size_t k = (size_t)pos;
+    double frac = pos - (double)k;
 
-    return frac > 0 && lo + 1 < n ? v[lo] + frac * (v[lo + 1] - v[lo]) : v[lo];
+    df__select_k(v, n, k);
+    if (!(frac > 0) || k + 1 >= n)
+        return v[k];
+
+    double next = v[k + 1];                 /* the smallest value after v[k] */
+    for (size_t i = k + 2; i < n; i++) {
+        if (v[i] < next)
+            next = v[i];
+    }
+    return v[k] + frac * (next - v[k]);
 }
 
 DF_API double df_col_quantile(const void *col, double q)
@@ -5634,8 +5960,7 @@ DF_API double df_col_quantile(const void *col, double q)
             v[n++] = x;
     }
 
-    qsort(v, n, sizeof(double), df__cmp_f64);
-    double result = n ? df__quantile_sorted(v, n, q) : (double)NAN;
+    double result = n ? df__quantile_select(v, n, q) : (double)NAN;
     DF_FREE(v);
 
     return result;
@@ -5674,21 +5999,25 @@ DF_API void df_describe(const df_t *df)
           && df_push(count, (int64_t)vc)
           && df_push(nulls, (int64_t)nc);
 
+        df__stats st = { 0, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+        if (has)
+            st = df__col_stats(col);
+
         /* A date has a first and a last value, but no mean or std. */
         if (ok && has && !is_date) {
-            double sd = df_col_std(col);
-            ok = df_push(mean, df_col_mean(col))
+            double sd = st.std;
+            ok = df_push(mean, st.mean)
               && (sd == sd ? df_push(std, sd) : df_push_null(std));
         } else if (ok) {
             ok = df_push_null(mean) && df_push_null(std);
         }
 
         if (ok && dates) {
-            ok = has ? df__describe_text(&lo_text, col, df_col_min(col))
-                    && df__describe_text(&hi_text, col, df_col_max(col))
+            ok = has ? df__describe_text(&lo_text, col, st.min)
+                    && df__describe_text(&hi_text, col, st.max)
                      : df_push_null(lo_text) && df_push_null(hi_text);
         } else if (ok) {
-            ok = has ? df_push(lo, df_col_min(col)) && df_push(hi, df_col_max(col))
+            ok = has ? df_push(lo, st.min) && df_push(hi, st.max)
                      : df_push_null(lo) && df_push_null(hi);
         }
     }
@@ -5992,9 +6321,7 @@ static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
         size_t n = accs[g].count;
         if (n == 0)
             continue;
-        double *start = v + end[g] - n;
-        qsort(start, n, sizeof(double), df__cmp_f64);
-        accs[g].sum = df__quantile_sorted(start, n, 0.5);
+        accs[g].sum = df__quantile_select(v + end[g] - n, n, 0.5);
     }
 
     DF_FREE(v);

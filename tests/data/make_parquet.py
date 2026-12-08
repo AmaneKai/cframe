@@ -45,5 +45,8 @@ pq.write_table(table.select(["i32", "i64"]), HERE / "delta.parquet", compression
                column_encoding={"i32": "DELTA_BINARY_PACKED", "i64": "DELTA_BINARY_PACKED"})
 pq.write_table(table.select(["ts"]), HERE / "int96.parquet", compression="none",
                use_deprecated_int96_timestamps=True)
+# Wide decimals are stored in 8 or more bytes.
+pq.write_table(pa.table({"d": pa.array([decimal.Decimal(v) for v in (-7, -1, 0, 1, -123456)],
+                                       pa.decimal128(38, 0))}), HERE / "wide_decimal.parquet")
 pl.DataFrame({"x": [1, 2]}).write_parquet(HERE / "zstd.parquet", compression="zstd")
 pq.write_table(pa.table({"l": pa.array([[1, 2], None]), "x": [1, 2]}), HERE / "nested.parquet")

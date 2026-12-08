@@ -132,6 +132,7 @@ df_t *df = df_from(
 - Memory allocation fails.
 
 When `df_from` returns `NULL`, it frees the columns that you gave it.
+`df_error()` does not always hold a message for this failure.
 It does not free a column that another dataframe owns.
 
 ### `bool df_add(df, name, col)`
@@ -254,8 +255,9 @@ df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
 Returns `true` if every operation on `df` worked.
 Returns `false` if any operation failed, or if `df` is `NULL`.
 
-These operations make `df_ok` return `false` when they fail:
-`df_add`, `df_add_series` and `df_filter`.
+Every function that changes a dataframe in place sets the flag when it fails:
+`df_add`, `df_add_series`, `df_filter`, `df_derive`, `df_derive_where`, `df_select`, `df_drop`,
+`df_rename`, `df_sort`, `df_sort_by`, `df_drop_nulls` and `df_groupby`.
 The flag stays set. Later successful operations do not clear it.
 
 Check `df_ok` once, at the end of a sequence of operations:
@@ -515,7 +517,7 @@ A column that holds numbers and then text is read a second time, alone.
 The reader needs a regular file, not a pipe: use `df_read_csv_mem` for other input.
 
 - Each column becomes `int64_t`, `double` or `char *`, from all of its values.
-- An unquoted empty field, `null`, `na`, `n/a` or `nan` is a null.
+- An unquoted empty field, or `null`, `na`, `n/a` or `nan` in any case, is a null.
 - A quoted value is always a string.
 - An integer too big for `int64_t` keeps its column as strings.
 - A short row gets nulls for the missing fields.
@@ -553,10 +555,11 @@ Every field is optional.
 | `drop_fraction` | Accept `12:00:00.123` in a date column and drop the fraction. |
 
 `delim` cannot be a quote or a line break.
-`usecols` fails if the header has a name more than once.
+A repeated header name makes the read fail, unless `usecols` leaves that name out.
+`usecols` fails if it names a column that the header has more than once.
 
 Types: `DF_CSV_INT` (`int64_t`), `DF_CSV_FLOAT` (`double`), `DF_CSV_STRING` (`char *`),
-`DF_CSV_BOOL` (`bool`; true, false, 1 or 0), `DF_CSV_DATE` and `DF_CSV_DATETIME`.
+`DF_CSV_BOOL` (`bool`; true, false, 1 or 0, in any case), `DF_CSV_DATE` and `DF_CSV_DATETIME`.
 
 ### Dates and times
 
@@ -693,7 +696,8 @@ df_derive(df, "weekday", int64_t, i, df_weekday(pickup[i]));
 They skip nulls and NaN.
 `df_col_std` is the sample standard deviation (it divides by n - 1).
 It returns NaN for fewer than two values.
-`df_describe(df)` prints these for every column.
+`df_describe(df)` prints the count, null count, mean, std, min and max of every column.
+Its count includes NaN values; the other statistics skip them.
 `df_col_median(col)` and `df_col_quantile(col, q)` interpolate between values, as pandas does.
 In a group, use `df_median("price", "med")`.
 

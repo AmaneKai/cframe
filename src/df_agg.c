@@ -11,7 +11,7 @@ static bool df__col_is_num(const void *col)
         return false;
 
     const df_col_hdr *h = df__hdr(col);
-    if (h->own_ptrs) 
+    if (h->own_ptrs || h->type == DF_T_OTHER) 
         return false;
 
     return h->is_flt || df__is_int_size(h->elem_size);
@@ -231,6 +231,58 @@ DF_API bool df_col_sum_int(const void *col, int64_t *out) { return df__col_int_s
 DF_API bool df_col_min_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MIN_INT, out); }
 DF_API bool df_col_max_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MAX_INT, out); }
 
+typedef struct {
+    size_t n;                 /* values that are not null or NaN */
+    double mean, std, min, max;
+} df__stats;
+
+/* The same arithmetic as df_col_mean, df_col_std, df_col_min and df_col_max,
+ * in one pass. */
+static df__stats df__col_stats(const void *col)
+{
+    const df_col_hdr *h = df__hdr(col);
+    size_t len = h->len;
+    double sum = 0.0, welford = 0.0, m2 = 0.0, lo = 0.0, hi = 0.0;
+    size_t n = 0;
+    bool plain_f64 = h->is_flt && h->elem_size == 8;
+    bool plain_i64 = !h->is_flt && !h->is_uns && h->elem_size == 8;
+
+#define DF__STATS_LOOP(LOAD)                                    \
+    for (size_t r = 0; r < len; r++) {                          \
+        if (h->valid && !h->valid[r])                           \
+            continue;                                           \
+        double v = (LOAD);                                      \
+        if (v != v)                                             \
+            continue;                                           \
+        n++;                                                    \
+        sum += v;                                               \
+        double delta = v - welford;                             \
+        welford += delta / (double)n;                           \
+        m2 += delta * (v - welford);                            \
+        if (n == 1 || v < lo) lo = v;                           \
+        if (n == 1 || v > hi) hi = v;                           \
+    }
+
+    if (plain_f64) {
+        DF__STATS_LOOP(((const double *)col)[r])
+    } else if (plain_i64) {
+        DF__STATS_LOOP((double)((const int64_t *)col)[r])
+    } else {
+        DF__STATS_LOOP(df__col_val_f64(col, r))
+    }
+#undef DF__STATS_LOOP
+
+    df__stats s = { n, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+    if (n) {
+        s.mean = sum / (double)n;
+        s.min = lo;
+        s.max = hi;
+    }
+    if (n > 1)
+        s.std = df__sqrt(m2 / (double)(n - 1));
+    return s;
+}
+
 /* One min or max cell of df_describe, when the table has date columns. */
 static bool df__describe_text(char ***out, const void *col, double v)
 {
@@ -253,14 +305,63 @@ static int df__cmp_f64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* v is sorted and n is at least 1. */
-static double df__quantile_sorted(const double *v, size_t n, double q)
+/* Reorder v so that v[k] is the value that a sort would put there, with no larger
+ * value before it. v holds no NaN. After too many bad pivots, sort the rest. */
+static void df__select_k(double *v, size_t n, size_t k)
+{
+    size_t lo = 0, hi = n - 1;
+    int rounds = 128;
+
+    while (hi - lo > 16) {
+        if (--rounds == 0)
+            break;
+
+        double a = v[lo], b = v[lo + (hi - lo) / 2], c = v[hi];
+        double pivot = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
+
+        /* Three parts: less, equal, greater. Many equal values cost one round. */
+        size_t lt = lo, i = lo, gt = hi + 1;
+        while (i < gt) {
+            double x = v[i];
+            if (x < pivot) {
+                v[i++] = v[lt];
+                v[lt++] = x;
+            } else if (x > pivot) {
+                v[i] = v[--gt];
+                v[gt] = x;
+            } else {
+                i++;
+            }
+        }
+
+        if (k < lt)
+            hi = lt - 1;
+        else if (k >= gt)
+            lo = gt;
+        else
+            return;
+    }
+
+    qsort(v + lo, hi - lo + 1, sizeof(double), df__cmp_f64);
+}
+
+/* The quantile of v, which is reordered. n is at least 1. */
+static double df__quantile_select(double *v, size_t n, double q)
 {
     double pos = q * (double)(n - 1);
-    size_t lo = (size_t)pos;
-    double frac = pos - (double)lo;
+    size_t k = (size_t)pos;
+    double frac = pos - (double)k;
 
-    return frac > 0 && lo + 1 < n ? v[lo] + frac * (v[lo + 1] - v[lo]) : v[lo];
+    df__select_k(v, n, k);
+    if (!(frac > 0) || k + 1 >= n)
+        return v[k];
+
+    double next = v[k + 1];                 /* the smallest value after v[k] */
+    for (size_t i = k + 2; i < n; i++) {
+        if (v[i] < next)
+            next = v[i];
+    }
+    return v[k] + frac * (next - v[k]);
 }
 
 DF_API double df_col_quantile(const void *col, double q)
@@ -288,8 +389,7 @@ DF_API double df_col_quantile(const void *col, double q)
             v[n++] = x;
     }
 
-    qsort(v, n, sizeof(double), df__cmp_f64);
-    double result = n ? df__quantile_sorted(v, n, q) : (double)NAN;
+    double result = n ? df__quantile_select(v, n, q) : (double)NAN;
     DF_FREE(v);
 
     return result;
@@ -328,21 +428,25 @@ DF_API void df_describe(const df_t *df)
           && df_push(count, (int64_t)vc)
           && df_push(nulls, (int64_t)nc);
 
+        df__stats st = { 0, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+        if (has)
+            st = df__col_stats(col);
+
         /* A date has a first and a last value, but no mean or std. */
         if (ok && has && !is_date) {
-            double sd = df_col_std(col);
-            ok = df_push(mean, df_col_mean(col))
+            double sd = st.std;
+            ok = df_push(mean, st.mean)
               && (sd == sd ? df_push(std, sd) : df_push_null(std));
         } else if (ok) {
             ok = df_push_null(mean) && df_push_null(std);
         }
 
         if (ok && dates) {
-            ok = has ? df__describe_text(&lo_text, col, df_col_min(col))
-                    && df__describe_text(&hi_text, col, df_col_max(col))
+            ok = has ? df__describe_text(&lo_text, col, st.min)
+                    && df__describe_text(&hi_text, col, st.max)
                      : df_push_null(lo_text) && df_push_null(hi_text);
         } else if (ok) {
-            ok = has ? df_push(lo, df_col_min(col)) && df_push(hi, df_col_max(col))
+            ok = has ? df_push(lo, st.min) && df_push(hi, st.max)
                      : df_push_null(lo) && df_push_null(hi);
         }
     }
@@ -646,9 +750,7 @@ static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
         size_t n = accs[g].count;
         if (n == 0)
             continue;
-        double *start = v + end[g] - n;
-        qsort(start, n, sizeof(double), df__cmp_f64);
-        accs[g].sum = df__quantile_sorted(start, n, 0.5);
+        accs[g].sum = df__quantile_select(v + end[g] - n, n, 0.5);
     }
 
     DF_FREE(v);
