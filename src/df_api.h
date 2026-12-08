@@ -49,6 +49,11 @@ typedef struct {
     bool failed;
 } df_t;
 
+typedef enum {
+    DF_ASC  = 0,
+    DF_DESC = 1
+} df_order;
+
 DF_API df_t  *df_new(void);
 DF_API void   df_free(df_t *df);
 DF_API size_t df_nrows(const df_t *df);
@@ -91,6 +96,8 @@ DF_API bool   df__fill_commit(void *col);
 DF_API bool df__select(df_t *df, const char *const *names, size_t nnames); 
 DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames);
 DF_API df_t *df_clone(const df_t *df);
+
+DF_API bool   df_sort(df_t *df, const char *col_name, df_order order);
 
 static inline bool df__ok(bool ok) { return ok; }
 

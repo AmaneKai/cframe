@@ -28,4 +28,34 @@ DF_PRIV char *df__strdup(const char *s)
     return copy;
 }
 
+static inline bool df__is_int_size(size_t esz)
+{
+    return esz == 1 || esz == 2 || esz == 4 || esz == 8;
+}
+
+static inline uint64_t df__load_u64(const void *p, size_t esz)
+{
+    switch (esz) {
+        case 1:  return *(const uint8_t  *)p;
+        case 2:  return *(const uint16_t *)p;
+        case 4:  return *(const uint32_t *)p;
+        default: return *(const uint64_t *)p;
+    }
+}
+
+static inline int64_t df__load_i64(const void *p, size_t esz)
+{
+    switch (esz) {
+        case 1:  return *(const int8_t  *)p;
+        case 2:  return *(const int16_t *)p;
+        case 4:  return *(const int32_t *)p;
+        default: return *(const int64_t *)p;
+    }
+}
+
+static inline double df__load_f64(const void *p, size_t esz)
+{
+    return esz == 4 ? (double)*(const float *)p : *(const double *)p;
+}
+
 #endif  /* DF_INTERNAL_H */

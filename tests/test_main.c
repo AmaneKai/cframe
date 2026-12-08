@@ -624,6 +624,44 @@ static void test_select_drop_clone(void)
     assert(live_blocks == 0);
 }
 
+
+static void test_sort(void)
+{
+    df_t *df = df_from(
+        df_series("name",  char *,  "charlie", "alice", "bob",   "diana", "eve"),
+        df_series("age",   int64_t, 30,        25,      DF_NULL, 25,      19),
+        df_series("score", double,  91.2,      95.5,    88.0,    99.0,    70.0)
+    );
+    assert(df);
+
+    /* Sort by age ASC: 19(eve), 25(alice), 25(diana - stable!), 30(charlie), NULL(bob) */
+    assert(df_sort(df, "age", DF_ASC));
+    char   **n = df_col(df, "name", char *);
+    int64_t *a = df_col(df, "age",  int64_t);
+    assert(strcmp(n[0], "eve") == 0     && a[0] == 19);
+    assert(strcmp(n[1], "alice") == 0   && a[1] == 25);
+    assert(strcmp(n[2], "diana") == 0   && a[2] == 25);   /* stability check! */
+    assert(strcmp(n[3], "charlie") == 0 && a[3] == 30);
+    assert(strcmp(n[4], "bob") == 0     && df_is_null(a, 4));
+
+    /* Sort by age DESC: NULL(bob) still stays last! */
+    assert(df_sort(df, "age", DF_DESC));
+    assert(a[0] == 30 && a[1] == 25 && a[2] == 25 && a[3] == 19 && df_is_null(a, 4));
+
+    /* Sort by string column */
+    assert(df_sort(df, "name", DF_ASC));
+    assert(strcmp(n[0], "alice") == 0 && strcmp(n[4], "eve") == 0);
+
+    /* OOM leaves dataframe completely untouched */
+    fail_after = 0;
+    assert(!df_sort(df, "score", DF_DESC) && !df_ok(df));
+    fail_after = -1;
+    assert(strcmp(n[0], "alice") == 0);
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
 int main(void)
 {
     test_basic();
@@ -647,6 +685,7 @@ int main(void)
     test_slice_and_rename();
     test_null_ops();
     test_select_drop_clone();
+    test_sort();
 
     assert(live_blocks == 0);
 

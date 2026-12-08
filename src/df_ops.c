@@ -426,7 +426,137 @@ DF_API df_t *df_clone(const df_t *df)
     return copy;
 }
 
+static int df__cmp_elem(const void *col, size_t a, size_t b, df_order order)
+{
+    bool na = df_is_null(col, a);
+    bool nb = df_is_null(col, b);
+    if (na || nb)
+        return na == nb ? 0 : (na ? 1 : -1);   /* NULLs always last */
 
+    const df_col_hdr *h = df__hdr(col);
+    const char *pa = (const char *)col + a * h->elem_size;
+    const char *pb = (const char *)col + b * h->elem_size;
+    int r = 0;
+
+    if (h->own_ptrs) {
+        const char *sa = *(const char *const *)pa;
+        const char *sb = *(const char *const *)pb;
+        r = strcmp(sa ? sa : "", sb ? sb : "");
+    } else if (h->is_flt) {
+        double va = df__load_f64(pa, h->elem_size);
+        double vb = df__load_f64(pb, h->elem_size);
+        bool nana = va != va, nanb = vb != vb;
+        if (nana || nanb)
+            return nana == nanb ? 0 : (nana ? 1 : -1);
+        r = (va > vb) - (va < vb);
+    } else if (h->is_uns && df__is_int_size(h->elem_size)) {
+        uint64_t va = df__load_u64(pa, h->elem_size);
+        uint64_t vb = df__load_u64(pb, h->elem_size);
+        r = (va > vb) - (va < vb);
+    } else if (df__is_int_size(h->elem_size)) {
+        int64_t va = df__load_i64(pa, h->elem_size);
+        int64_t vb = df__load_i64(pb, h->elem_size);
+        r = (va > vb) - (va < vb);
+    } else {
+        r = memcmp(pa, pb, h->elem_size);
+    }
+
+    return order == DF_DESC ? -r : r;
+}
+
+static void df__merge_runs(const size_t *src, size_t *dst,
+                           size_t lo, size_t mid, size_t hi,
+                           const void *col, df_order order)
+{
+    size_t i = lo, j = mid, k = lo;
+    while (i < mid && j < hi) {
+        if (df__cmp_elem(col, src[i], src[j], order) <= 0)
+            dst[k++] = src[i++];
+        else
+            dst[k++] = src[j++];
+    }
+    while (i < mid) dst[k++] = src[i++];
+    while (j < hi)  dst[k++] = src[j++];
+}
+
+static void df__mergesort_idx(const void *col, size_t nrows, df_order order,
+                              size_t *idx, size_t *tmp)
+{
+    for (size_t i = 0; i < nrows; i++)
+        idx[i] = i;
+
+    size_t *src = idx, *dst = tmp;
+    for (size_t w = 1; w < nrows; w *= 2) {
+        for (size_t lo = 0; lo < nrows; lo += 2 * w) {
+            size_t mid = lo + w < nrows ? lo + w : nrows;
+            size_t hi  = lo + 2 * w < nrows ? lo + 2 * w : nrows;
+            df__merge_runs(src, dst, lo, mid, hi, col, order);
+        }
+        size_t *swap = src; src = dst; dst = swap;
+    }
+
+    if (src != idx)
+        memcpy(idx, src, nrows * sizeof(size_t));
+}
+
+static void df__apply_perm(void *col, const size_t *perm, size_t nrows,
+                           char *buf, uint8_t *vbuf)
+{
+    df_col_hdr *hdr = df__hdr(col);
+    size_t esz = hdr->elem_size;
+
+    for (size_t i = 0; i < nrows; i++) {
+        memcpy(buf + i * esz, (const char *)col + perm[i] * esz, esz);
+        if (hdr->valid)
+            vbuf[i] = hdr->valid[perm[i]];
+    }
+
+    memcpy(col, buf, nrows * esz);
+    if (hdr->valid)
+        memcpy(hdr->valid, vbuf, nrows);
+}
+
+DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
+{
+    size_t key_idx = df__find_col_idx(df, col_name);
+    if (key_idx == SIZE_MAX) {
+        df__fail(df);
+        return false;
+    }
+
+    size_t nrows = df_nrows(df);
+    if (nrows <= 1)
+        return true;
+
+    size_t max_esz = 0;
+    bool any_valid = false;
+    for (size_t c = 0; c < df->ncols; c++) {
+        df_col_hdr *h = df__hdr(df->cols[c]);
+        if (h->elem_size > max_esz) max_esz = h->elem_size;
+        if (h->valid) any_valid = true;
+    }
+
+    size_t  *perm = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    size_t  *tmp  = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    char    *buf  = (char *)DF_MALLOC(nrows * max_esz);
+    uint8_t *vbuf = any_valid ? (uint8_t *)DF_MALLOC(nrows) : NULL;
+
+    if (!perm || !tmp || !buf || (any_valid && !vbuf)) {
+        DF_FREE(perm); DF_FREE(tmp); DF_FREE(buf); DF_FREE(vbuf);
+        df__fail(df);
+        return false;
+    }
+
+    df__mergesort_idx(df->cols[key_idx], nrows, order, perm, tmp);
+    for (size_t c = 0; c < df->ncols; c++)
+        df__apply_perm(df->cols[c], perm, nrows, buf, vbuf);
+
+    DF_FREE(perm);
+    DF_FREE(tmp);
+    DF_FREE(buf);
+    DF_FREE(vbuf);
+    return true;
+}
 
 
 
