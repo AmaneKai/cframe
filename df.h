@@ -73,6 +73,7 @@ DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type typ
                                     bool is_flt, bool is_uns);
 DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
 DF_API void   df__col_free(void *col);
+DF_API bool   df__can_free(const void *col);
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
                               size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
@@ -96,7 +97,8 @@ static inline bool df__ok(bool ok) { return ok; }
     unsigned long long: DF_T_ULLONG, float: DF_T_FLOAT, double: DF_T_DOUBLE, \
     char *: DF_T_STR, const char *: DF_T_STR, default: DF_T_OTHER)
 
-/* Column lookup. The result is NULL if no column matches the name and the type. */
+/* Column lookup. The result is NULL if no column has the name,
+ * or if the first column with that name does not have the type. */
 #define df_col(df, name, T) \
     ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
 #define df_col_at(df, idx, T) \
@@ -123,11 +125,19 @@ static inline bool df__ok(bool ok) { return ok; }
 
 #define df_col_free(a) \
     do { \
-        if (a) { df__col_free(a); (a) = NULL; } \
+        if ((a) && df__can_free(a)) { df__col_free(a); (a) = NULL; } \
     } while (0)
 
+/* A void * column has no pointer type. df_add then passes size 0,
+ * and uses the size and type that the column header stores. */
+typedef struct { char unused; } df__untyped;
+
+#define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, default: (col)))
+#define df__is_void(col) _Generic((col), void *: true, default: false)
+
 #define df_add(df, name, col) \
-    df__add_col((df), (name), (col), sizeof(*(col)), df__type(*(col)))
+    df__add_col((df), (name), (col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+                df__type(df__elem(col)))
 
 #define df_series(name, T, ...) \
     ((T *)df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \
@@ -512,6 +522,15 @@ DF_API bool df_set_null(void *col, size_t row)
     return true;
 }
 
+/* A dataframe frees its own columns. */
+DF_API bool df__can_free(const void *col)
+{
+    bool owned = df__hdr(col)->in_frame;
+    DF_ASSERT(!owned && "df_col_free on a column that a dataframe owns");
+
+    return !owned;
+}
+
 DF_API void df__col_free(void *col)
 {
     if (!col) 
@@ -547,20 +566,9 @@ DF_API void df__fail(df_t *df)
         df->failed = true;
 }
 
-static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size,
-                             df_type type)
+static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_size,
+                           df_type type)
 {
-    if (!df || !name) 
-        return false;
-
-    if (!col) {
-        col = df__col_grow(NULL, 0, elem_size);
-        if (!col) 
-            return false;
-
-        df__hdr(col)->type = type;
-    }
-
     /* A column has one owner, and its type must match the pointer type. */
     if (df__hdr(col)->in_frame || df__hdr(col)->type != type || df__hdr(col)->elem_size != elem_size)
         return false;
@@ -596,6 +604,37 @@ static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_
     df->cols[df->ncols++] = col;
 
     return true;
+}
+
+static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_size,
+                             df_type type)
+{
+    if (!df || !name) 
+        return false;
+
+    /* Size 0 means a void * column: the header knows the size and type. */
+    if (!elem_size) {
+        if (!col)
+            return false;
+
+        elem_size = df__hdr(col)->elem_size;
+        type = df__hdr(col)->type;
+    }
+
+    if (col)
+        return df__attach_col(df, name, col, elem_size, type);
+
+    /* A NULL typed pointer adds an empty column. Free it if the add fails. */
+    void *empty = df__col_grow(NULL, 0, elem_size);
+    if (!empty)
+        return false;
+
+    df__hdr(empty)->type = type;
+    if (df__attach_col(df, name, empty, elem_size, type))
+        return true;
+
+    df__col_free(empty);
+    return false;
 }
 
 DF_API bool df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type)
@@ -730,25 +769,31 @@ DF_API bool df__add_series(df_t *df, const char *name, void *col)
     return true;
 }
 
+/* Free each column once. A dataframe frees the columns that it owns. */
+static void df__free_unowned(void *const *cols, size_t ncols)
+{
+    for (size_t j = 0; j < ncols; j++) {
+        bool seen = false;
+        for (size_t k = 0; k < j; k++)
+            seen = seen || cols[k] == cols[j];
+
+        if (cols[j] && !seen && !df__hdr(cols[j])->in_frame)
+            df__col_free(cols[j]);
+    }
+}
+
 DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
 {
     df_t *df = df_new();
-    if (!df) 
+    if (!df) {
+        df__free_unowned(cols, ncols);
         return NULL;
+    }
 
     for (size_t i = 0; i < ncols; i++) {
         if (!cols[i] || !df__add_col(df, df__hdr(cols[i])->name, cols[i],
                                      df__hdr(cols[i])->elem_size, df__hdr(cols[i])->type)) {
-            /* Free each remaining column once. A frame frees the columns it owns. */
-            for (size_t j = i; j < ncols; j++) {
-                bool seen = false;
-                for (size_t k = i; k < j; k++)
-                    seen = seen || cols[k] == cols[j];
-
-                if (cols[j] && !seen && !df__hdr(cols[j])->in_frame)
-                    df__col_free(cols[j]);
-            }
-
+            df__free_unowned(cols, ncols);
             df_free(df);
             return NULL;
         }

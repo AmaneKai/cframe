@@ -94,7 +94,7 @@ Define these macros before you include `df.h`.
 |---|---|
 | `DF_IMPLEMENTATION` | Adds the function bodies to this file. |
 | `DF_STATIC` | Makes every public function `static`. Use it when only one file uses CFrames. |
-| `DF_ASSERT` | Replaces `assert` for a refused push. See [`df_push`](api.md#df_pushcol-val). |
+| `DF_ASSERT` | Replaces `assert` for a refused push or `df_col_free`. See [`df_push`](api.md#df_pushcol-val). |
 | `DF_MALLOC`, `DF_REALLOC`, `DF_CALLOC`, `DF_FREE` | Replace the memory allocator. Define all four together. |
 
 Example of a custom allocator:

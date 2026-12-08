@@ -423,6 +423,13 @@ static void test_push_refused(void)
     assert(!df_push(view, 1.0) && !df_push_null(view));
     assert(refused == 2 && view == d && df_nrows(df) == 16);
 
+    /* The dataframe frees the column, so df_col_free leaves it alone. */
+    refused = 0;
+    long before = live_blocks;
+    df_col_free(view);
+    assert(refused == 1 && view == d && live_blocks == before);
+    assert(df_col(df, "d", double)[15] == 15);
+
     /* A column has one owner. */
     df_t *other = df_new();
     assert(!df_add(other, "d", view) && !df_ok(other));
@@ -432,6 +439,40 @@ static void test_push_refused(void)
     /* df_from frees a column that appears twice only once. */
     int *c = df_series("c", int, 1, 2);
     assert(!df_from(c, c));
+    assert(live_blocks == 0);
+}
+
+/* Bug: df_add refused a column that was held in a void * variable. */
+static void test_add_void_pointer(void)
+{
+    void *ages = df_series("age", int64_t, 1, 2);
+    df_t *df = df_new();
+    assert(df_add(df, "age", ages));
+    assert(df_col(df, "age", int64_t)[1] == 2);
+
+    /* A NULL void * has no type. */
+    void *none = NULL;
+    assert(!df_add(df, "none", none) && df->ncols == 1);
+
+    df_free(df);
+    assert(live_blocks == 0);
+}
+
+/* Bug: a failed add or df_from leaked columns. */
+static void test_failure_leaks(void)
+{
+    df_t *df = df_from(df_series("n", int64_t, 1, 2));
+    long before = live_blocks;
+    double *none = NULL;
+    assert(!df_add(df, "x", none));        /* Wrong length. */
+    assert(live_blocks == before);
+    df_free(df);
+
+    int *a = df_series("a", int, 1);
+    int *b = df_series("b", int, 2);
+    fail_after = 0;                        /* df_new fails inside df_from. */
+    assert(!df_from(a, b, a));
+    fail_after = -1;
     assert(live_blocks == 0);
 }
 
@@ -451,6 +492,8 @@ int main(void)
     test_df_shrink();
     test_col_types();
     test_push_refused();
+    test_add_void_pointer();
+    test_failure_leaks();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

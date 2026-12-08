@@ -69,6 +69,7 @@ DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type typ
                                     bool is_flt, bool is_uns);
 DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
 DF_API void   df__col_free(void *col);
+DF_API bool   df__can_free(const void *col);
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
                               size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
@@ -92,7 +93,8 @@ static inline bool df__ok(bool ok) { return ok; }
     unsigned long long: DF_T_ULLONG, float: DF_T_FLOAT, double: DF_T_DOUBLE, \
     char *: DF_T_STR, const char *: DF_T_STR, default: DF_T_OTHER)
 
-/* Column lookup. The result is NULL if no column matches the name and the type. */
+/* Column lookup. The result is NULL if no column has the name,
+ * or if the first column with that name does not have the type. */
 #define df_col(df, name, T) \
     ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
 #define df_col_at(df, idx, T) \
@@ -119,11 +121,19 @@ static inline bool df__ok(bool ok) { return ok; }
 
 #define df_col_free(a) \
     do { \
-        if (a) { df__col_free(a); (a) = NULL; } \
+        if ((a) && df__can_free(a)) { df__col_free(a); (a) = NULL; } \
     } while (0)
 
+/* A void * column has no pointer type. df_add then passes size 0,
+ * and uses the size and type that the column header stores. */
+typedef struct { char unused; } df__untyped;
+
+#define df__elem(col)    (*_Generic((col), void *: (df__untyped *)0, default: (col)))
+#define df__is_void(col) _Generic((col), void *: true, default: false)
+
 #define df_add(df, name, col) \
-    df__add_col((df), (name), (col), sizeof(*(col)), df__type(*(col)))
+    df__add_col((df), (name), (col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+                df__type(df__elem(col)))
 
 #define df_series(name, T, ...) \
     ((T *)df__make_series((name), DF__STR(__VA_ARGS__), (const T[]){ __VA_ARGS__ }, \

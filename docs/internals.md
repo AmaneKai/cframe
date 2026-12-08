@@ -77,7 +77,7 @@ The header has these fields:
 | `own_ptrs` | `true` if the elements are strings that the column must free. |
 | `is_flt` | `true` if the elements are `float` or `double`. `df_print` reads this flag. |
 | `is_uns` | `true` if the elements are an unsigned integer type or `bool`. `df_print` reads this flag. |
-| `in_frame` | `true` if a dataframe owns the column. A push is then refused. |
+| `in_frame` | `true` if a dataframe owns the column. A push or `df_col_free` is then refused. |
 | `type` | The element type, a `df_type` value. `df_col` and the push macros check it. |
 | `data` | A flexible array member. The elements start here. |
 

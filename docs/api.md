@@ -107,9 +107,11 @@ df_t *df = df_from(
 
 - A column is `NULL`, for example because `df_series` could not allocate memory.
 - The columns do not all have the same length.
+- A column appears twice, or a dataframe already owns it.
 - Memory allocation fails.
 
-When `df_from` returns `NULL`, it frees all the columns that you gave it.
+When `df_from` returns `NULL`, it frees the columns that you gave it.
+It does not free a column that another dataframe owns.
 
 ### `bool df_add(df, name, col)`
 
@@ -124,7 +126,11 @@ or if the pointer type does not match the column type.
 - On success, the dataframe takes ownership of `col`. Do not free or push to `col` after this call.
 - `col` must be `NULL` or a column that CFrames made. Do not pass a normal C array.
   CFrames cannot detect this mistake, and the program can crash or corrupt memory.
-- On failure, you still own `col`. Free it with `df_col_free`.
+- On failure, `df_add` does not change who owns `col`.
+  If no dataframe owns it, you still do. Free it with `df_col_free`.
+  If a dataframe already owns it, do not free it.
+- `col` can be a `void *` that holds a column. `df_add` then uses the type that the column stores.
+  A `NULL` `void *` has no type, so `df_add` returns `false`.
 - If `col` is a typed pointer variable that holds `NULL`, CFrames adds an empty column.
   The element size comes from the pointer type.
 
@@ -173,6 +179,8 @@ Returns `NULL` in these cases:
 
 - No column has that name.
 - The column type is not `T`.
+
+If two columns have the same name, `df_col` checks only the first one.
 
 ```c
 double *score = df_col(df, "score", double);
@@ -325,8 +333,9 @@ Use it for a null in a column of any type. For a string column, `df_push(col, NU
 
 Frees a column that is not in a dataframe. Then it sets `col` to `NULL`.
 
-Warning: do not call `df_col_free` on a column that a dataframe owns.
-`df_free` frees that column.
+Do not call `df_col_free` on a column that a dataframe owns. `df_free` frees that column.
+CFrames refuses the call: it calls `DF_ASSERT`, which stops the program.
+If `DF_ASSERT` does not stop the program, the column and the pointer do not change.
 
 ## Read a column
 
