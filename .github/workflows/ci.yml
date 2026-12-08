@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.cc }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: macos-latest,  cc: clang }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Run this first: `make` can rewrite df.h and hide a stale copy.
+      - name: Check that df.h matches src/
+        run: |
+          python3 tools/amalgamate.py
+          git diff --exit-code df.h
+
+      - name: Test
+        run: make test CC=${{ matrix.cc }}
+
+      - name: Build and run the example
+        run: |
+          ${{ matrix.cc }} -std=c11 -Wall -Wextra -Wpedantic -Werror \
+              -I. examples/basic.c -o build_basic
+          ./build_basic
