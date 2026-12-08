@@ -170,6 +170,8 @@ Example of a custom allocator:
 
 You need `make`, `python3` and a C compiler.
 
+Run `make docs-check` to compile and run every example of the website in `site/`.
+
 Run `make fuzz` to feed damaged and random input to the CSV and Parquet readers.
 
 Warning: do not edit `df.h` by hand.
@@ -202,6 +204,7 @@ The test passes when the last line is `All tests passed!`.
 | `src/df_files.c` | File input shared by the readers, and `df_read`. |
 | `src/df_csv.c` | CSV input and output. |
 | `src/df_parquet.c` | The Parquet reader. |
+| `site/` | The website: mdBook pages and their example programs. |
 | `tests/data/` | Parquet files for the tests, and the script that makes them. |
 | `src/df_agg.c` | Statistics, group-by and joins. |
 | `tools/amalgamate.py` | The script that joins the `src/` files into `df.h`. |

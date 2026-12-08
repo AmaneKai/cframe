@@ -1052,6 +1052,7 @@ static void test_error_messages(void)
 {
     df_t *df = df_from(df_series("age", int64_t, 1));
     assert(!df_col(df, "age", int) && strstr(df_error(), "age"));
+    assert(strstr(df_error(), "holds int64_t, not int"));      /* the same on every system */
     assert(!df_col(df, "nope", int64_t) && strstr(df_error(), "nope"));
     assert(!df_sort(df, "zzz", DF_ASC) && strstr(df_error(), "zzz"));
     assert(!df_select(df, "qqq") && strstr(df_error(), "qqq"));

@@ -1,0 +1,8 @@
++---+------+
+| a | note |
++---+------+
+| 1 | ok   |
+| 2 | NULL |
++---+------+
+[2 rows x 2 cols]
+column 'short' has 1 rows, the dataframe has 2

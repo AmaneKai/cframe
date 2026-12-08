@@ -1,0 +1,7 @@
++------+------+--------+
+| name | team | points |
++------+------+--------+
+| ann  | red  |     70 |
++------+------+--------+
+[1 rows x 3 cols]
+df_rename: column 'team' already exists

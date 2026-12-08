@@ -10,6 +10,8 @@ test_main
 *.so
 *.dylib
 *.out
+# ...but the website's expected outputs belong in git
+!site/examples/*.out
 
 # Editor tooling with local paths
 compile_commands.json
@@ -21,3 +23,8 @@ compile_commands.json
 
 # Local benchmark with a large data file
 examples/nyctaxi/
+
+# Website build output
+_site/
+site/book/
+__pycache__/

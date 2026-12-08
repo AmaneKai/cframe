@@ -1,0 +1,2 @@
+column 'qty' holds int64_t, not int
+qty = 5

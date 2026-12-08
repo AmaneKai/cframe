@@ -1,0 +1,96 @@
+# All functions
+
+Every public name has its own manual page, in alphabetical order.
+
+| Name | What it does |
+|---|---|
+| [`df_add`](man/df_add.md) | moves a column into a dataframe |
+| [`df_add_series`](man/df_add_series.md) | makes a column and adds it in one step |
+| [`df_asc`](man/df_asc.md) | makes a sort key for ascending order, for `df_sort_by` |
+| [`df_cap`](man/df_cap.md) | returns how many values fit before the column needs more memory |
+| [`df_clone`](man/df_clone.md) | makes a copy that you can change on its own |
+| [`df_col`](man/df_col.md) | returns a column as a typed array |
+| [`df_col_at`](man/df_col_at.md) | returns the column at a position |
+| [`df_col_free`](man/df_col_free.md) | frees a column that is not in a dataframe |
+| [`df_col_max`](man/df_col_max.md) | returns the maximum, the largest value |
+| [`df_col_max_int`](man/df_col_max_int.md) | returns the largest value exactly |
+| [`df_col_mean`](man/df_col_mean.md) | returns the mean, or average |
+| [`df_col_median`](man/df_col_median.md) | returns the median, the middle value |
+| [`df_col_min`](man/df_col_min.md) | returns the minimum, the smallest value |
+| [`df_col_min_int`](man/df_col_min_int.md) | returns the smallest value exactly |
+| [`df_col_name`](man/df_col_name.md) | returns the name of a column |
+| [`df_col_quantile`](man/df_col_quantile.md) | returns the quantile at position `q`, from 0 to 1 |
+| [`df_col_std`](man/df_col_std.md) | returns the sample standard deviation |
+| [`df_col_sum`](man/df_col_sum.md) | returns the sum of the values |
+| [`df_col_sum_int`](man/df_col_sum_int.md) | adds an integer column exactly |
+| [`DF_COLS`](man/DF_COLS.md) | writes a list of names |
+| [`df_count`](man/df_count.md) | returns the count of rows in each group |
+| [`df_count_col`](man/df_count_col.md) | counts the values that are not null |
+| [`df_day`](man/df_day.md) | returns the day of the month |
+| [`df_derive`](man/df_derive.md) | adds a column that it computes row by row |
+| [`df_derive_where`](man/df_derive_where.md) | adds a computed column with nulls where a condition is false |
+| [`df_desc`](man/df_desc.md) | makes a sort key for descending order, for `df_sort_by` |
+| [`df_describe`](man/df_describe.md) | prints a summary of every column |
+| [`df_drop`](man/df_drop.md) | removes the named columns |
+| [`df_drop_any_null`](man/df_drop_any_null.md) | removes rows that have a null in any column |
+| [`df_drop_nulls`](man/df_drop_nulls.md) | removes rows that have a null in the named columns |
+| [`df_error`](man/df_error.md) | returns a message about the latest failure in this thread |
+| [`df_fill_null`](man/df_fill_null.md) | replaces every null in a column with one value |
+| [`df_filter`](man/df_filter.md) | keeps the rows where the expression is true |
+| [`df_free`](man/df_free.md) | frees the dataframe, its columns and its strings |
+| [`df_from`](man/df_from.md) | makes a dataframe from named columns of equal length |
+| [`df_groupby`](man/df_groupby.md) | groups by one column |
+| [`df_head`](man/df_head.md) | keeps the first `n` rows |
+| [`df_hour`](man/df_hour.md) | returns the hour, from 0 to 23 |
+| [`df_is_null`](man/df_is_null.md) | returns `true` if row `i` is null |
+| [`df_join`](man/df_join.md) | matches rows with the same key |
+| [`df_join_on`](man/df_join_on.md) | matches rows on several key columns |
+| [`df_len`](man/df_len.md) | returns the number of values in a column |
+| [`df_mark_date`](man/df_mark_date.md) | shows an `int64_t` column as dates |
+| [`df_mark_datetime`](man/df_mark_datetime.md) | shows an `int64_t` column as dates with times |
+| [`df_max`](man/df_max.md) | returns the largest value of each group |
+| [`df_max_int`](man/df_max_int.md) | returns the exact largest integer |
+| [`df_mean`](man/df_mean.md) | returns the average of each group |
+| [`df_median`](man/df_median.md) | returns the median of each group |
+| [`df_min`](man/df_min.md) | returns the smallest value of each group |
+| [`df_min_int`](man/df_min_int.md) | returns the exact smallest integer |
+| [`df_minute`](man/df_minute.md) | returns the minute |
+| [`df_month`](man/df_month.md) | returns the month, from 1 to 12 |
+| [`df_new`](man/df_new.md) | makes an empty dataframe |
+| [`df_nrows`](man/df_nrows.md) | returns the number of rows |
+| [`DF_NULL`](man/DF_NULL.md) | marks a missing value in `df_series`, `df_push` and `df_set` |
+| [`df_null_count`](man/df_null_count.md) | returns the number of nulls in a column |
+| [`df_ok`](man/df_ok.md) | returns `false` if any change to the dataframe failed |
+| [`df_parse_time`](man/df_parse_time.md) | turns text into seconds |
+| [`df_print`](man/df_print.md) | prints a table |
+| [`df_push`](man/df_push.md) | adds one value to a column that no dataframe owns |
+| [`df_push_null`](man/df_push_null.md) | adds a missing value to a column |
+| [`df_read`](man/df_read.md) | reads a CSV file or a Parquet file |
+| [`df_read_csv`](man/df_read_csv.md) | reads a CSV file with a header row |
+| [`df_read_csv_mem`](man/df_read_csv_mem.md) | reads CSV text that is already in memory |
+| [`df_read_csv_mem_opts`](man/df_read_csv_mem_opts.md) | reads CSV text in memory, with options |
+| [`df_read_csv_opts`](man/df_read_csv_opts.md) | reads a CSV file with options |
+| [`df_read_parquet`](man/df_read_parquet.md) | reads a Parquet file |
+| [`df_read_parquet_mem`](man/df_read_parquet_mem.md) | reads Parquet bytes that are already in memory |
+| [`df_read_parquet_opts`](man/df_read_parquet_opts.md) | reads some columns or some rows |
+| [`df_rename`](man/df_rename.md) | changes the name of one column |
+| [`df_second`](man/df_second.md) | returns the second |
+| [`df_select`](man/df_select.md) | keeps only the named columns, in your order |
+| [`df_series`](man/df_series.md) | makes one named column of type `T` from a list of values |
+| [`df_set`](man/df_set.md) | changes one row |
+| [`df_set_null`](man/df_set_null.md) | makes one row null |
+| [`df_shrink`](man/df_shrink.md) | frees the memory that removed rows left behind |
+| [`df_slice`](man/df_slice.md) | keeps `count` rows, starting at row `offset` |
+| [`df_sort`](man/df_sort.md) | sorts rows by one column |
+| [`df_sort_by`](man/df_sort_by.md) | sorts rows by several columns |
+| [`df_str_lower`](man/df_str_lower.md) | makes every string lower case |
+| [`df_str_trim`](man/df_str_trim.md) | removes spaces from both ends of every string |
+| [`df_str_upper`](man/df_str_upper.md) | makes every string upper case |
+| [`df_sum`](man/df_sum.md) | adds the values of each group |
+| [`df_sum_int`](man/df_sum_int.md) | adds integers exactly |
+| [`df_summarize`](man/df_summarize.md) | groups by one or more columns |
+| [`df_tail`](man/df_tail.md) | keeps the last `n` rows |
+| [`DF_TYPES`](man/DF_TYPES.md) | sets the type of some columns |
+| [`df_weekday`](man/df_weekday.md) | returns the day of the week |
+| [`df_write_csv`](man/df_write_csv.md) | writes a dataframe to a CSV file |
+| [`df_year`](man/df_year.md) | returns the year |

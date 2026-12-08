@@ -1,0 +1,53 @@
+name: Website
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check every example and the wording
+        run: |
+          python3 site/check_examples.py
+          python3 site/check_wording.py
+
+      - name: Get mdBook
+        env:
+          MDBOOK: mdbook-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
+          SHA256: 084e4342ba564db270108763e404a7d1f309d932651a22484e93c0dc1a071f6d
+        run: |
+          curl -fsSLO "https://github.com/rust-lang/mdBook/releases/download/v0.5.2/$MDBOOK"
+          echo "$SHA256  $MDBOOK" | sha256sum -c -
+          tar -xzf "$MDBOOK" -C "$RUNNER_TEMP"
+
+      - name: Build the website
+        run: '"$RUNNER_TEMP/mdbook" build site -d "$GITHUB_WORKSPACE/_site"'
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

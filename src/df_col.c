@@ -36,6 +36,13 @@ static const char *df__type_name(df_type type)
         "long long", "unsigned long long", "float", "double", "string"
     };
 
+    /* Name the 64-bit types as code writes them: int64_t is "long" on one
+     * system and "long long" on another. */
+    if (type == df__type((int64_t)0))
+        return "int64_t";
+    if (type == df__type((uint64_t)0))
+        return "uint64_t";
+
     return (size_t)type < sizeof(names) / sizeof(*names) ? names[type] : "unknown";
 }
 

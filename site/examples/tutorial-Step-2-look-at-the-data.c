@@ -1,0 +1,27 @@
+#define DF_IMPLEMENTATION
+#include "df.h"
+#include <stdio.h>
+
+int main(void)
+{
+    FILE *f = fopen("orders.csv", "w");
+    fputs("date,city,item,qty,price\n"
+          "2026-01-05,Tokyo,pen,10,1.5\n"
+          "2026-01-06,osaka ,book,1,12\n"
+          "2026-02-02,Tokyo,book,2,12\n"
+          "2026-02-03,Kyoto,pen,,1.5\n"
+          "2026-03-01,Osaka,bag,1,30\n", f);
+    fclose(f);
+
+    df_t *df = df_read_csv_opts("orders.csv", (df_csv_opts){
+        .types = DF_TYPES({"date", DF_CSV_DATE}),
+    });
+    if (!df) {
+        puts(df_error());
+        return 1;
+    }
+
+    df_describe(df);
+    df_free(df);
+    return 0;
+}

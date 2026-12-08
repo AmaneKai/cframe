@@ -1,0 +1,9 @@
++------+------+-------+
+| name | team | score |
++------+------+-------+
+| bob  | blue |    90 |
+| dan  | blue |    90 |
+| ann  | red  |    70 |
+| cat  | red  |  NULL |
++------+------+-------+
+[4 rows x 3 cols]

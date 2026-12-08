@@ -1,0 +1,22 @@
+[book]
+title = "CFrames"
+authors = ["Amane Kai"]
+description = "A dataframe library for C"
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/AmaneKai/cframe"
+# The path of the site on GitHub Pages.
+site-url = "/cframe/"
+
+[output.html.playground]
+copyable = true
+runnable = false
+
+# The sidebar shows a topic's functions only when you open the topic.
+[output.html.fold]
+enable = true
+level = 0

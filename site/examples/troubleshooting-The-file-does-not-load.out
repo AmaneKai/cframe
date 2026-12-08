@@ -1,0 +1,4 @@
+CSV data row 1: more fields than the header
+CSV data row 1: a quote is never closed
+duplicate column name 'a'
+cannot open 'no-such-file.csv': No such file or directory

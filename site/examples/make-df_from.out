@@ -1,0 +1,8 @@
++------+-------+
+| name | score |
++------+-------+
+| ann  | 91.50 |
+| bob  | 78.00 |
++------+-------+
+[2 rows x 2 cols]
+bad is NULL: column 'b' has 1 rows, the dataframe has 2

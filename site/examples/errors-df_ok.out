@@ -1,0 +1,3 @@
+before: 1
+after:  0 (df_select: no column 'nope')
+NULL:   0
