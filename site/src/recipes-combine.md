@@ -18,7 +18,7 @@ Output:
 
 ## Find rows with no match
 
-Join to the left. A null in a right column shows that the row has no match.
+An anti join keeps the left rows that have no match.
 
 ```c
 {{#include ../examples/recipes-combine-Find-rows-with-no-match.c}}

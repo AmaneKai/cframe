@@ -465,12 +465,18 @@ typedef struct {
                 sizeof((const df_agg[]){ __VA_ARGS__ }) / sizeof(df_agg))
 
 typedef enum {
-    DF_JOIN_INNER = 0,
-    DF_JOIN_LEFT  = 1
+    DF_JOIN_INNER = 0,   /* rows that match */
+    DF_JOIN_LEFT  = 1,   /* every left row; in left order */
+    DF_JOIN_RIGHT = 2,   /* every right row; in right order */
+    DF_JOIN_OUTER = 3,   /* a left join, then the right rows that matched nothing */
+    DF_JOIN_SEMI  = 4,   /* left rows that have a match; left columns only */
+    DF_JOIN_ANTI  = 5    /* left rows that have no match; left columns only */
 } df_join_how;
 
-/* A new dataframe that you free; NULL on failure. Null keys never match. A right
- * column with a taken name gets "_right". */
+/* A new dataframe that you free; NULL on failure. Null keys never match. The
+ * columns are the left ones, then the right ones that are not keys; a right
+ * column with a taken name gets "_right". In a right or outer join, a row with
+ * no left side takes its key from the right. */
 DF_API df_t  *df_join(const df_t *left, const df_t *right,
                       const char *key_col, df_join_how how);
 #define df_join_on(left, right, keys, how) df__join_on((left), (right), (keys), (how))

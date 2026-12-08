@@ -1720,6 +1720,64 @@ static void test_every_failure_has_a_message(void)
     df_col_free(c);
 }
 
+static void test_join_kinds(void)
+{
+    df_t *l = df_from(df_series("id", int, 1, 2, DF_NULL, 3),
+                      df_series("name", char *, "ann", "bob", "nul", "cat"));
+    df_t *r = df_from(df_series("id", int64_t, 3, 1, 1, 9, DF_NULL),
+                      df_series("city", char *, "Kyoto", "Tokyo", "Nara", "Oita", "Gifu"));
+
+    df_t *j = df_join(l, r, "id", DF_JOIN_RIGHT);       /* right order */
+    int *id = df_col(j, "id", int);
+    char **name = df_col(j, "name", char *), **city = df_col(j, "city", char *);
+    assert(df_nrows(j) == 5);
+    assert(id[0] == 3 && id[1] == 1 && id[2] == 1 && id[3] == 9 && df_is_null(id, 4));
+    assert(strcmp(name[0], "cat") == 0 && df_is_null(name, 3) && strcmp(city[3], "Oita") == 0);
+    df_free(j);
+
+    j = df_join(l, r, "id", DF_JOIN_OUTER);
+    id = df_col(j, "id", int);
+    name = df_col(j, "name", char *);
+    city = df_col(j, "city", char *);
+    assert(df_nrows(j) == 7);               /* 1,1 2 null 3, then 9 and the null row */
+    assert(id[0] == 1 && id[1] == 1 && id[2] == 2 && df_is_null(id, 3) && id[4] == 3);
+    assert(id[5] == 9 && df_is_null(name, 5) && strcmp(city[6], "Gifu") == 0 && df_is_null(id, 6));
+    assert(df_is_null(city, 2) && df_null_count(id) == 2);
+    df_free(j);
+
+    j = df_join(l, r, "id", DF_JOIN_SEMI);
+    assert(j->ncols == 2 && df_nrows(j) == 2 && df_col(j, "id", int)[1] == 3);
+    df_free(j);
+
+    j = df_join(l, r, "id", DF_JOIN_ANTI);
+    assert(j->ncols == 2 && df_nrows(j) == 2 && df_col(j, "id", int)[0] == 2
+           && df_is_null(df_col(j, "id", int), 1));
+    df_free(j);
+
+    /* Text keys come from the right where the left has no row. */
+    df_t *a = df_from(df_series("k", char *, "x"), df_series("a", int, 1));
+    df_t *b = df_from(df_series("k", char *, "y"), df_series("b", int, 2));
+    j = df_join(a, b, "k", DF_JOIN_OUTER);
+    assert(strcmp(df_col(j, "k", char *)[1], "y") == 0);
+    df_free(j);
+
+    /* A right key too large for the left key type is an error, not a wrong number. */
+    df_t *small = df_from(df_series("k", int8_t, 1)), *large = df_from(df_series("k", int, 1000));
+    assert(!df_join(small, large, "k", DF_JOIN_OUTER) && strstr(df_error(), "fit"));
+    assert(!df_join(a, b, "k", (df_join_how)9) && strstr(df_error(), "kind"));
+
+    long blocks = live_blocks;
+    for (int how = DF_JOIN_INNER; how <= DF_JOIN_ANTI; how++) {
+        for (long n = 0; n < 40; n++) {
+            fail_after = n;
+            df_free(df_join(l, r, "id", (df_join_how)how));
+            fail_after = -1;
+            assert(live_blocks == blocks);
+        }
+    }
+    df_free(l); df_free(r); df_free(a); df_free(b); df_free(small); df_free(large);
+}
+
 int main(void)
 {
     char version[16];
@@ -1785,6 +1843,7 @@ int main(void)
     test_sort_structs_and_oom();
     test_csv_number_fast_path();
     test_every_failure_has_a_message();
+    test_join_kinds();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

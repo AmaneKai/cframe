@@ -21,7 +21,18 @@ df_t *df_join_on(const df_t *left, const df_t *right, keys, df_join_how how)
 | `left` | The first table. |
 | `right` | The second table. |
 | `keys` | Key columns, written with `DF_COLS`. |
-| `how` | `DF_JOIN_INNER` or `DF_JOIN_LEFT`. |
+| `how` | A kind of join from the table below. |
+
+| Kind | Keeps | Columns |
+|---|---|---|
+| `DF_JOIN_INNER` | Rows that match. | Both sides. |
+| `DF_JOIN_LEFT` | Every left row. | Both sides. |
+| `DF_JOIN_RIGHT` | Every right row, in right order. | Both sides. |
+| `DF_JOIN_OUTER` | Every row of both sides. | Both sides. |
+| `DF_JOIN_SEMI` | Left rows that have a match. | Left only. |
+| `DF_JOIN_ANTI` | Left rows that have no match. | Left only. |
+
+In a right or outer join, a row with no left side takes its key from the right.
 
 ## RETURN VALUE
 
@@ -29,7 +40,7 @@ A new dataframe that you free.
 
 ## ERRORS
 
-A key is missing or its types differ: `NULL`. Then `df_error` gives the message.
+A key is missing or its types differ, or a right key does not fit: `NULL`. Then `df_error` gives the message.
 
 ## EXAMPLES
 

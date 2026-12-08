@@ -365,7 +365,7 @@ These are the limits of version 0.0.1.
 
 ### Missing features
 
-- Right and outer joins, and joining tables end to end.
+- Joining tables end to end, and cross joins.
 - Pivot, melt, rolling and window functions.
 - Writing Parquet. The CSV writer writes commas only.
 - Zstd, Gzip, LZ4 and Brotli compression in Parquet, and nested Parquet columns.

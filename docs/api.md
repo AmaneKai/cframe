@@ -723,9 +723,15 @@ and `df_col_sum_int`, `df_col_min_int` and `df_col_max_int` do the same for one 
 They fail on overflow.
 
 ```c
-df_t *all = df_join(users, orders, "id", DF_JOIN_LEFT);   /* or DF_JOIN_INNER */
+df_t *all = df_join(users, orders, "id", DF_JOIN_LEFT);
 df_t *two = df_join_on(sales, plan, DF_COLS("city", "year"), DF_JOIN_INNER);
 ```
+
+`how` is `DF_JOIN_INNER`, `DF_JOIN_LEFT`, `DF_JOIN_RIGHT`, `DF_JOIN_OUTER`,
+`DF_JOIN_SEMI` or `DF_JOIN_ANTI`. A right join follows the right row order.
+An outer join is a left join, then the right rows that matched nothing.
+In a right or outer join, a row with no left side takes its key from the right.
+A semi or anti join keeps left columns only.
 
 `df_join` returns a new dataframe, or `NULL` on failure.
 Integer keys of different widths match by value.

@@ -4,7 +4,7 @@ Know these limits before you depend on CFrames. The version is 0.0.1, and the AP
 
 ## Missing features
 
-- Right joins, outer joins, and stacking tables.
+- Stacking tables.
 - Pivot, rolling and window functions.
 - Writing Parquet.
 - Zstd, Gzip, LZ4 and Brotli compression in Parquet.
