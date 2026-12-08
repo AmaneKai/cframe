@@ -568,7 +568,7 @@ static void test_null_ops(void)
 
     /* OOM rollback on string df_fill_null leaves column untouched */
     char **s = df_series("s", char *, DF_NULL, DF_NULL);
-    fail_after = 1; /* 1st strdup succeeds, 2nd fails -> must roll back 1st! */
+    fail_after = 0; /* the one shared copy fails */
     assert(!df_fill_null(s, "hello"));
     fail_after = -1;
     assert(df_null_count(s) == 2 && df_is_null(s, 0) && df_is_null(s, 1));
@@ -1286,6 +1286,73 @@ static void test_csv_option_checks(void)
            && strstr(df_error(), "'v'"));
 }
 
+static void test_equal_strings_share_memory(void)
+{
+    df_t *df = csv_of("city,n\nTokyo,1\nOsaka,2\nTokyo,3\n,4\nTokyo,5\n");
+    char **c = df_col(df, "city", char *);
+    assert(c[0] == c[2] && c[0] == c[4] && c[0] != c[1] && df_is_null(c, 3));
+
+    /* A copy of the table shares the strings, and each table can still change. */
+    df_t *copy = df_clone(df);
+    char **k = df_col(copy, "city", char *);
+    assert(k[0] == c[0]);
+    assert(df_set(k, 0, "Kyoto") && strcmp(c[0], "Tokyo") == 0 && strcmp(k[2], "Tokyo") == 0);
+    assert(df_set_null(k, 2) && strcmp(c[2], "Tokyo") == 0);
+    assert(df_str_upper(k) && strcmp(k[4], "TOKYO") == 0 && strcmp(c[4], "Tokyo") == 0);
+    df_free(copy);
+
+    /* A string function keeps equal results shared. */
+    assert(df_str_lower(c) && strcmp(c[0], "tokyo") == 0 && c[0] == c[2] && c[0] == c[4]);
+
+    /* A join repeats a string without copying it. */
+    df_t *zone = csv_of("city,zone\ntokyo,east\n");
+    df_t *j = df_join(df, zone, "city", DF_JOIN_LEFT);
+    char **z = df_col(j, "zone", char *);
+    assert(z[0] == df_col(zone, "zone", char *)[0] && z[0] == z[2]);
+    df_free(zone);
+    df_free(df);
+    assert(strcmp(z[4], "east") == 0);   /* The result outlives its inputs. */
+    df_filter(j, i, i % 2 == 0);
+    assert(df_sort(j, "n", DF_DESC) && df_head(j, 2));
+    df_free(j);
+
+    char **f = df_series("f", char *, "x", DF_NULL, DF_NULL);
+    assert(df_fill_null(f, "y") && f[1] == f[2] && strcmp(f[1], "y") == 0);
+    df_col_free(f);
+
+    /* A failed allocation leaks nothing. */
+    long blocks = live_blocks;
+    for (long n = 0; n < 60; n++) {
+        fail_after = n;
+        df_t *a = csv_of("s\n a\n a\nb\n\"\"\n");
+        if (a)
+            df_str_trim(df_col(a, "s", char *));
+        df_t *b = a ? df_clone(a) : NULL;
+        fail_after = -1;
+        df_free(a); df_free(b);
+        assert(live_blocks == blocks);
+    }
+
+    /* Many different strings: the reader stops looking for repeats and stays correct. */
+    static char big[200000];
+    size_t len = (size_t)snprintf(big, sizeof(big), "s\n");
+    for (int i = 0; i < 12000; i++)
+        len += (size_t)snprintf(big + len, sizeof(big) - len, "v%d\n", i);
+    df_t *many = df_read_csv_mem(big, len);
+    assert(df_nrows(many) == 12000 && strcmp(df_col(many, "s", char *)[11999], "v11999") == 0);
+    df_free(many);
+}
+
+static void test_empty_name_and_missing_table(void)
+{
+    df_t *a = df_from(df_series("", int64_t, 10, 20, 30));
+    df_t *b = round_trip(a);
+    assert(df_nrows(b) == 3 && strcmp(df_col_name(b->cols[0]), "") == 0);
+    df_free(a); df_free(b);
+
+    assert(!df_sort(NULL, "a", DF_ASC) && strstr(df_error(), "no dataframe"));
+}
+
 int main(void)
 {
     test_basic();
@@ -1335,6 +1402,8 @@ int main(void)
     test_dates_stay_dates();
     test_time_zones_and_fractions();
     test_csv_option_checks();
+    test_equal_strings_share_memory();
+    test_empty_name_and_missing_table();
     assert(live_blocks == 0);
 
     printf("\nAll tests passed!\n");

@@ -430,7 +430,7 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
         if (r == SIZE_MAX || df_is_null(src, r)) {
             next = df__col_push_null(dst, sh->elem_size);
         } else if (sh->own_ptrs) {
-            next = df__col_push_str((char **)dst, ((const char *const *)src)[r]);
+            next = df__col_push_owned((char **)dst, df__str_retain(((char *const *)src)[r]));
         } else {
             next = df__col_grow(dst, df_len(dst) + 1, sh->elem_size);
             if (next) {

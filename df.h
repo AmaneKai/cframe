@@ -349,6 +349,7 @@ typedef struct { char unused; } df__untyped;
 #define DF_INTERNAL_H
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #ifndef DF_PRIV
@@ -372,6 +373,56 @@ DF_PRIV char *df__strdup(const char *s)
 
     return copy;
 }
+
+/* The strings of a column carry a reference count, so equal values can share
+ * one copy. A string never changes after it is made. */
+#if !defined(__STDC_NO_ATOMICS__)
+#  include <stdatomic.h>
+typedef atomic_size_t df__refs;   /* two tables can share a string across threads */
+#else
+typedef size_t df__refs;
+#endif
+
+typedef struct {
+    df__refs refs;
+    char     text[];
+} df__str;
+
+#define DF__STR_HDR(s) ((df__str *)((s) - offsetof(df__str, text)))
+
+static inline char *df__str_new(const char *s)
+{
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+
+    df__str *p = (df__str *)DF_MALLOC(offsetof(df__str, text) + n);
+    if (!p) return NULL;
+    p->refs = 1;
+    memcpy(p->text, s, n);
+
+    return p->text;
+}
+
+static inline char *df__str_retain(char *s)
+{
+    if (s) DF__STR_HDR(s)->refs++;
+    return s;
+}
+
+static inline void df__str_release(char *s)
+{
+    if (s && --DF__STR_HDR(s)->refs == 0)
+        DF_FREE(DF__STR_HDR(s));
+}
+
+/* A temporary set of the strings in one column, to find repeats. */
+typedef struct {
+    char **slots;
+    size_t cap;
+    size_t count;
+    size_t seen;
+    bool   off;     /* too many different strings: not worth the memory */
+} df__pool;
 
 static inline bool df__is_int_size(size_t esz)
 {
@@ -570,6 +621,91 @@ DF_API void *df__col_push_null(void *col, size_t elem_size)
     return col;
 }
 
+static size_t df__str_hash(const char *s)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return (size_t)h;
+}
+
+static bool df__pool_grow(df__pool *pool)
+{
+    size_t cap = pool->cap ? pool->cap * 2 : 64;
+    char **slots = (char **)DF_CALLOC(cap, sizeof(char *));
+    if (!slots)
+        return false;
+
+    for (size_t i = 0; i < pool->cap; i++) {
+        char *s = pool->slots[i];
+        if (!s)
+            continue;
+
+        size_t at = df__str_hash(s) & (cap - 1);
+        while (slots[at])
+            at = (at + 1) & (cap - 1);
+        slots[at] = s;
+    }
+
+    DF_FREE(pool->slots);
+    pool->slots = slots;
+    pool->cap = cap;
+    return true;
+}
+
+DF__PRIV void df__pool_free(df__pool *pool)
+{
+    DF_FREE(pool->slots);
+    pool->slots = NULL;
+    pool->cap = pool->count = 0;
+}
+
+/* Return a reference to a string equal to s: a shared one, or a new copy.
+ * The caller must store it in a column and keep it there while the pool lives. */
+DF__PRIV char *df__pool_get(df__pool *pool, const char *s)
+{
+    pool->seen++;
+    if (!pool->off && pool->count > 4096 && pool->count > pool->seen / 2) {
+        df__pool_free(pool);
+        pool->off = true;
+    }
+    if (pool->off || (pool->count * 2 >= pool->cap && !df__pool_grow(pool)))
+        return df__str_new(s);
+
+    size_t at = df__str_hash(s) & (pool->cap - 1);
+    while (pool->slots[at]) {
+        if (strcmp(pool->slots[at], s) == 0)
+            return df__str_retain(pool->slots[at]);
+        at = (at + 1) & (pool->cap - 1);
+    }
+
+    char *copy = df__str_new(s);
+    if (copy) {
+        pool->slots[at] = copy;
+        pool->count++;
+    }
+    return copy;
+}
+
+/* Add a string that the caller already holds a reference to. The column takes
+ * that reference. On failure the reference is released. */
+DF__PRIV char **df__col_push_owned(char **col, char *s)
+{
+    char **grown = (char **)df__col_grow(col, df_len(col) + 1, sizeof(char *));
+    if (!grown) {
+        df__str_release(s);
+        return NULL;
+    }
+
+    df_col_hdr *hdr = df__hdr(grown);
+    hdr->own_ptrs = true;
+    grown[hdr->len++] = s;
+
+    return grown;
+}
+
 DF_API char **df__col_push_str(char **col, const char *s)
 {
     if (!s) {
@@ -580,21 +716,11 @@ DF_API char **df__col_push_str(char **col, const char *s)
         return c;
     }
 
-    char *copy = df__strdup(s);
+    char *copy = df__str_new(s);
     if (!copy) 
         return NULL;
 
-    char **grown = (char **)df__col_grow(col, df_len(col) + 1, sizeof(char *));
-    if (!grown) {
-        DF_FREE(copy);
-        return NULL;
-    }
-
-    df_col_hdr *hdr = df__hdr(grown);
-    hdr->own_ptrs = true;
-    grown[hdr->len++] = copy;
-
-    return grown;
+    return df__col_push_owned(col, copy);
 }
 
 /* A push can move a column, so it needs the only pointer to the column,
@@ -824,7 +950,7 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
     } else {
         if (is_str) {
             /* Copy before the free: the new value can be the old string. */
-            char *copy = df__strdup(*(const char *const *)slot);
+            char *copy = df__str_new(*(const char *const *)slot);
             if (!copy) {
                 *(char **)slot = old;
                 return false;
@@ -837,7 +963,7 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
         }
     }
 
-    DF_FREE(old);
+    df__str_release(old);
     return true;
 }
 
@@ -862,7 +988,7 @@ DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
         hdr->valid[hdr->len] = 0;
         hdr->null_count++;
     } else if (is_str) {
-        char *copy = df__strdup(*(const char *const *)slot);
+        char *copy = df__str_new(*(const char *const *)slot);
         if (!copy) 
             return false;
 
@@ -889,7 +1015,7 @@ DF_API bool df_set_null(void *col, size_t row)
 
     char *elem = (char *)col + row * hdr->elem_size;
     if (hdr->own_ptrs) 
-        DF_FREE(*(void **)elem);
+        df__str_release(*(char **)elem);
 
     memset(elem, 0, hdr->elem_size);
 
@@ -909,7 +1035,7 @@ DF_API void df__col_free(void *col)
     if (hdr->own_ptrs) {
         for (size_t i = 0; i < hdr->len; ++i) {
             if (!hdr->valid || hdr->valid[i])
-                DF_FREE(((void **)col)[i]);
+                df__str_release(((char **)col)[i]);
         }
     }
 
@@ -1247,7 +1373,7 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
 
             bool is_valid = !hdr->valid || hdr->valid[row];
             if (hdr->own_ptrs && is_valid) 
-                DF_FREE(((void **)col)[row]);
+                df__str_release(((char **)col)[row]);
             if (!is_valid) 
                 hdr->null_count--;
         }
@@ -1496,7 +1622,7 @@ static void df__col_drop_range(void *col, size_t from, size_t to)
         bool is_valid = !hdr->valid || hdr->valid[r];
 
         if (hdr->own_ptrs && is_valid)
-            DF_FREE(((void **)col)[r]);
+            df__str_release(((char **)col)[r]);
         if (!is_valid)
             hdr->null_count--;
     }
@@ -1702,35 +1828,23 @@ DF_API size_t df__first_null(const void *col)
     return 0;
 }
 
-static void df__fill_str_rollback(char **col, const uint8_t *valid, size_t from, size_t to) 
-{
-    for (size_t j = from; j < to; j++) {
-        if (valid[j]) continue;
-        DF_FREE(col[j]);
-        col[j] = NULL;
-    }
-}
-
 static bool df__fill_strs(char **col, df_col_hdr *hdr, size_t first) 
 {
     const char *src = col[first];
     col[first] = NULL;
     if (!src) return false;
 
-    for (size_t r = first; r < hdr->len; r++) {
-        if (hdr->valid[r])
-            continue;
+    /* Every filled row shares one copy. */
+    char *copy = df__str_new(src);
+    if (!copy) return false;
 
-        char *copy = df__strdup(src);
-        if (!copy) {
-            df__fill_str_rollback(col, hdr->valid, first, r);
-            return false;
-        }
-        col[r] = copy;
+    for (size_t r = first; r < hdr->len; r++) {
+        if (!hdr->valid[r])
+            col[r] = df__str_retain(copy);
     }
+    df__str_release(copy);
 
     return true;
-
 }
 
 DF_API bool df__fill_commit(void *col, const char *val_text)
@@ -1881,8 +1995,9 @@ static void *df__col_clone(const void *src)
 
     if (sh->own_ptrs) {
         for (size_t r = 0; r < sh->len; r++) {
-            const char *s = df_is_null(src, r) ? NULL : ((const char *const *)src)[r];
-            void *next = df__col_push_str((char **)dst, s);
+            char *s = df_is_null(src, r) ? NULL : ((char *const *)src)[r];
+            void *next = s ? df__col_push_owned((char **)dst, df__str_retain(s))
+                           : df__col_push_str((char **)dst, NULL);
             if (!next) { 
                 df__col_free(dst); 
                 return NULL; 
@@ -2029,6 +2144,11 @@ static void df__apply_perm(void *col, const size_t *perm, size_t nrows,
 
 DF_API bool df_sort(df_t *df, const char *col_name, df_order order)
 {
+    if (!df) {
+        df__set_error("df_sort: no dataframe");
+        return false;
+    }
+
     size_t key_idx = df__find_col_idx(df, col_name);
     if (key_idx == SIZE_MAX) {
         df__set_error("df_sort: no column '%s'", col_name ? col_name : "(null)");
@@ -2099,47 +2219,63 @@ static bool df__str_check(const void *col)
     return false;
 }
 
-DF_API bool df_str_trim(void *col)
+/* Strings can be shared, so write the result to a new string. Equal results share one. */
+static bool df__str_apply(void *col, bool trim, int (*fn)(int))
 {
     if (!df__str_check(col))
         return false;
 
     char **s = (char **)col;
-    for (size_t r = 0; r < df_len(col); r++) {
+    df__pool pool = {0};
+    char *buf = NULL;
+    size_t cap = 0;
+    bool ok = true;
+
+    for (size_t r = 0; ok && r < df_len(col); r++) {
         if (df_is_null(col, r))
             continue;
 
-        char *a = s[r], *b = a + strlen(a);
-        while (isspace((unsigned char)*a)) a++;
-        while (b > a && isspace((unsigned char)b[-1])) b--;
-        memmove(s[r], a, (size_t)(b - a));
-        s[r][b - a] = '\0';
-    }
+        const char *a = s[r], *b = a + strlen(a);
+        while (trim && isspace((unsigned char)*a)) a++;
+        while (trim && b > a && isspace((unsigned char)b[-1])) b--;
+        size_t n = (size_t)(b - a);
 
-    return true;
-}
-
-static bool df__str_map(void *col, int (*fn)(int))
-{
-    if (!df__str_check(col))
-        return false;
-
-    char **s = (char **)col;
-    for (size_t r = 0; r < df_len(col); r++) {
-        if (df_is_null(col, r))
-            continue;
-
-        for (unsigned char *p = (unsigned char *)s[r]; *p; p++) {
-            if (*p < 128)
-                *p = (unsigned char)fn(*p);
+        if (n + 1 > cap) {
+            char *grown = (char *)DF_REALLOC(buf, n + 1);
+            if (!grown) {
+                ok = false;
+                break;
+            }
+            buf = grown;
+            cap = n + 1;
         }
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)a[i];
+            buf[i] = (fn && c < 128) ? (char)fn(c) : (char)c;
+        }
+        buf[n] = '\0';
+
+        /* Unchanged strings go through the pool too, so equal results stay shared. */
+        char *next = df__pool_get(&pool, buf);
+        if (!next) {
+            ok = false;
+            break;
+        }
+        df__str_release(s[r]);
+        s[r] = next;
     }
 
-    return true;
+    df__pool_free(&pool);
+    DF_FREE(buf);
+    if (!ok)
+        df__set_error("out of memory: some rows are unchanged");
+
+    return ok;
 }
 
-DF_API bool df_str_lower(void *col) { return df__str_map(col, tolower); }
-DF_API bool df_str_upper(void *col) { return df__str_map(col, toupper); }
+DF_API bool df_str_trim(void *col)  { return df__str_apply(col, true, NULL); }
+DF_API bool df_str_lower(void *col) { return df__str_apply(col, false, tolower); }
+DF_API bool df_str_upper(void *col) { return df__str_apply(col, false, toupper); }
 
 /* ==================== df_csv.c ==================== */
 #include <ctype.h>
@@ -2623,7 +2759,9 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
 
     for (size_t c = 0; c < df->ncols; c++) {
         if (c > 0) fputc(',', fp);
-        df__csv_put_str(fp, df_col_name(df->cols[c]), false);
+        /* A lone empty name needs quotes: an empty line would be skipped. */
+        const char *name = df_col_name(df->cols[c]);
+        df__csv_put_str(fp, name ? name : "", df->ncols == 1 && (!name || !*name));
     }
     fputc('\n', fp);
 
@@ -2664,6 +2802,7 @@ typedef struct {
     bool    forced;
     uint8_t kind;
     void   *col;
+    df__pool pool;     /* repeats in a string column share one copy */
 } df__csv_col;
 
 /* Move past the BOM, the skipped lines and the empty lines before the header. */
@@ -2856,9 +2995,16 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     }
 
     if (pc->kind == DF_CSV_STRING) {
-        char **next = df__col_push_str((char **)pc->col, s);
-        if (!next) return false;
-        pc->col = next;
+        char *text = df__pool_get(&pc->pool, s);
+        if (!text) return false;
+        /* Make room first, so a failure leaves the column in place. */
+        void *room = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
+        if (!room) {
+            df__str_release(text);
+            return false;
+        }
+        pc->col = room;
+        pc->col = df__col_push_owned((char **)pc->col, text);
         return true;
     }
 
@@ -2995,8 +3141,10 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     df = df__from_cols(cols, nout);   /* frees the columns on failure */
 
 done:
-    for (size_t c = 0; plan && c < ncols; c++)
+    for (size_t c = 0; plan && c < ncols; c++) {
+        df__pool_free(&plan[c].pool);
         df__col_free(plan[c].col);
+    }
     DF_FREE(plan);
     DF_FREE(cols);
     df_col_free(headers);
@@ -3489,7 +3637,7 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
         if (r == SIZE_MAX || df_is_null(src, r)) {
             next = df__col_push_null(dst, sh->elem_size);
         } else if (sh->own_ptrs) {
-            next = df__col_push_str((char **)dst, ((const char *const *)src)[r]);
+            next = df__col_push_owned((char **)dst, df__str_retain(((char *const *)src)[r]));
         } else {
             next = df__col_grow(dst, df_len(dst) + 1, sh->elem_size);
             if (next) {

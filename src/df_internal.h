@@ -4,6 +4,7 @@
 #include "df_api.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #ifndef DF_PRIV
@@ -27,6 +28,56 @@ DF_PRIV char *df__strdup(const char *s)
 
     return copy;
 }
+
+/* The strings of a column carry a reference count, so equal values can share
+ * one copy. A string never changes after it is made. */
+#if !defined(__STDC_NO_ATOMICS__)
+#  include <stdatomic.h>
+typedef atomic_size_t df__refs;   /* two tables can share a string across threads */
+#else
+typedef size_t df__refs;
+#endif
+
+typedef struct {
+    df__refs refs;
+    char     text[];
+} df__str;
+
+#define DF__STR_HDR(s) ((df__str *)((s) - offsetof(df__str, text)))
+
+static inline char *df__str_new(const char *s)
+{
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+
+    df__str *p = (df__str *)DF_MALLOC(offsetof(df__str, text) + n);
+    if (!p) return NULL;
+    p->refs = 1;
+    memcpy(p->text, s, n);
+
+    return p->text;
+}
+
+static inline char *df__str_retain(char *s)
+{
+    if (s) DF__STR_HDR(s)->refs++;
+    return s;
+}
+
+static inline void df__str_release(char *s)
+{
+    if (s && --DF__STR_HDR(s)->refs == 0)
+        DF_FREE(DF__STR_HDR(s));
+}
+
+/* A temporary set of the strings in one column, to find repeats. */
+typedef struct {
+    char **slots;
+    size_t cap;
+    size_t count;
+    size_t seen;
+    bool   off;     /* too many different strings: not worth the memory */
+} df__pool;
 
 static inline bool df__is_int_size(size_t esz)
 {

@@ -31,6 +31,13 @@ Do not call private names. They can change without notice.
   Each column can mark any row as null.
 - A **string column** is a `char **` or `const char **` column.
   CFrames copies each string into the column, and the column frees the copies.
+- Rows with equal text can share one copy. This saves memory after a CSV read, a join,
+  a group, `df_clone`, `df_fill_null` and the `df_str_` functions.
+  Strings that you add with `df_push`, `df_series` or `df_set` get their own copy.
+
+Warning: treat the text of a string column as read-only.
+Do not write into `name[0]`, do not `free` it, and do not move a pointer from one row to another.
+Use `df_set(name, i, "new text")` to change a row.
 
 Start an empty column as a `NULL` pointer.
 The push macros allocate the column on the first push.

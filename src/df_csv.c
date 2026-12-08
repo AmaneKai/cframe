@@ -481,7 +481,9 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
 
     for (size_t c = 0; c < df->ncols; c++) {
         if (c > 0) fputc(',', fp);
-        df__csv_put_str(fp, df_col_name(df->cols[c]), false);
+        /* A lone empty name needs quotes: an empty line would be skipped. */
+        const char *name = df_col_name(df->cols[c]);
+        df__csv_put_str(fp, name ? name : "", df->ncols == 1 && (!name || !*name));
     }
     fputc('\n', fp);
 
@@ -522,6 +524,7 @@ typedef struct {
     bool    forced;
     uint8_t kind;
     void   *col;
+    df__pool pool;     /* repeats in a string column share one copy */
 } df__csv_col;
 
 /* Move past the BOM, the skipped lines and the empty lines before the header. */
@@ -714,9 +717,16 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     }
 
     if (pc->kind == DF_CSV_STRING) {
-        char **next = df__col_push_str((char **)pc->col, s);
-        if (!next) return false;
-        pc->col = next;
+        char *text = df__pool_get(&pc->pool, s);
+        if (!text) return false;
+        /* Make room first, so a failure leaves the column in place. */
+        void *room = df__col_grow(pc->col, df_len(pc->col) + 1, esz);
+        if (!room) {
+            df__str_release(text);
+            return false;
+        }
+        pc->col = room;
+        pc->col = df__col_push_owned((char **)pc->col, text);
         return true;
     }
 
@@ -853,8 +863,10 @@ static df_t *df__csv_read(df__src *s, df_csv_opts o)
     df = df__from_cols(cols, nout);   /* frees the columns on failure */
 
 done:
-    for (size_t c = 0; plan && c < ncols; c++)
+    for (size_t c = 0; plan && c < ncols; c++) {
+        df__pool_free(&plan[c].pool);
         df__col_free(plan[c].col);
+    }
     DF_FREE(plan);
     DF_FREE(cols);
     df_col_free(headers);

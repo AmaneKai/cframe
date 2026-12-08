@@ -245,6 +245,13 @@ Then they set `own_ptrs` to `true`.
 If it is `true`, they free each string in a non-null row.
 They skip null rows, because a null row holds a `NULL` pointer.
 
+Each string element is the `text` field of a `df__str`, which holds a reference count.
+`df__str_new`, `df__str_retain` and `df__str_release` manage it. Never `DF_FREE` an element.
+A string never changes after it is made, so any number of rows and tables can share it.
+The CSV reader and the `df_str_` functions find repeats with a temporary `df__pool` for each column.
+The pool turns itself off when most strings are different.
+Column names are not counted: they use `df__strdup` and `DF_FREE`.
+
 ## Row filters
 
 The `df_filter` macro has two parts.

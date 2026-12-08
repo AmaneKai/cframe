@@ -141,6 +141,91 @@ DF_API void *df__col_push_null(void *col, size_t elem_size)
     return col;
 }
 
+static size_t df__str_hash(const char *s)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return (size_t)h;
+}
+
+static bool df__pool_grow(df__pool *pool)
+{
+    size_t cap = pool->cap ? pool->cap * 2 : 64;
+    char **slots = (char **)DF_CALLOC(cap, sizeof(char *));
+    if (!slots)
+        return false;
+
+    for (size_t i = 0; i < pool->cap; i++) {
+        char *s = pool->slots[i];
+        if (!s)
+            continue;
+
+        size_t at = df__str_hash(s) & (cap - 1);
+        while (slots[at])
+            at = (at + 1) & (cap - 1);
+        slots[at] = s;
+    }
+
+    DF_FREE(pool->slots);
+    pool->slots = slots;
+    pool->cap = cap;
+    return true;
+}
+
+DF__PRIV void df__pool_free(df__pool *pool)
+{
+    DF_FREE(pool->slots);
+    pool->slots = NULL;
+    pool->cap = pool->count = 0;
+}
+
+/* Return a reference to a string equal to s: a shared one, or a new copy.
+ * The caller must store it in a column and keep it there while the pool lives. */
+DF__PRIV char *df__pool_get(df__pool *pool, const char *s)
+{
+    pool->seen++;
+    if (!pool->off && pool->count > 4096 && pool->count > pool->seen / 2) {
+        df__pool_free(pool);
+        pool->off = true;
+    }
+    if (pool->off || (pool->count * 2 >= pool->cap && !df__pool_grow(pool)))
+        return df__str_new(s);
+
+    size_t at = df__str_hash(s) & (pool->cap - 1);
+    while (pool->slots[at]) {
+        if (strcmp(pool->slots[at], s) == 0)
+            return df__str_retain(pool->slots[at]);
+        at = (at + 1) & (pool->cap - 1);
+    }
+
+    char *copy = df__str_new(s);
+    if (copy) {
+        pool->slots[at] = copy;
+        pool->count++;
+    }
+    return copy;
+}
+
+/* Add a string that the caller already holds a reference to. The column takes
+ * that reference. On failure the reference is released. */
+DF__PRIV char **df__col_push_owned(char **col, char *s)
+{
+    char **grown = (char **)df__col_grow(col, df_len(col) + 1, sizeof(char *));
+    if (!grown) {
+        df__str_release(s);
+        return NULL;
+    }
+
+    df_col_hdr *hdr = df__hdr(grown);
+    hdr->own_ptrs = true;
+    grown[hdr->len++] = s;
+
+    return grown;
+}
+
 DF_API char **df__col_push_str(char **col, const char *s)
 {
     if (!s) {
@@ -151,21 +236,11 @@ DF_API char **df__col_push_str(char **col, const char *s)
         return c;
     }
 
-    char *copy = df__strdup(s);
+    char *copy = df__str_new(s);
     if (!copy) 
         return NULL;
 
-    char **grown = (char **)df__col_grow(col, df_len(col) + 1, sizeof(char *));
-    if (!grown) {
-        DF_FREE(copy);
-        return NULL;
-    }
-
-    df_col_hdr *hdr = df__hdr(grown);
-    hdr->own_ptrs = true;
-    grown[hdr->len++] = copy;
-
-    return grown;
+    return df__col_push_owned(col, copy);
 }
 
 /* A push can move a column, so it needs the only pointer to the column,
@@ -395,7 +470,7 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
     } else {
         if (is_str) {
             /* Copy before the free: the new value can be the old string. */
-            char *copy = df__strdup(*(const char *const *)slot);
+            char *copy = df__str_new(*(const char *const *)slot);
             if (!copy) {
                 *(char **)slot = old;
                 return false;
@@ -408,7 +483,7 @@ DF_API bool df__set_commit(void *col, size_t row, bool is_str, const char *val_t
         }
     }
 
-    DF_FREE(old);
+    df__str_release(old);
     return true;
 }
 
@@ -433,7 +508,7 @@ DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
         hdr->valid[hdr->len] = 0;
         hdr->null_count++;
     } else if (is_str) {
-        char *copy = df__strdup(*(const char *const *)slot);
+        char *copy = df__str_new(*(const char *const *)slot);
         if (!copy) 
             return false;
 
@@ -460,7 +535,7 @@ DF_API bool df_set_null(void *col, size_t row)
 
     char *elem = (char *)col + row * hdr->elem_size;
     if (hdr->own_ptrs) 
-        DF_FREE(*(void **)elem);
+        df__str_release(*(char **)elem);
 
     memset(elem, 0, hdr->elem_size);
 
@@ -480,7 +555,7 @@ DF_API void df__col_free(void *col)
     if (hdr->own_ptrs) {
         for (size_t i = 0; i < hdr->len; ++i) {
             if (!hdr->valid || hdr->valid[i])
-                DF_FREE(((void **)col)[i]);
+                df__str_release(((char **)col)[i]);
         }
     }
 
@@ -818,7 +893,7 @@ DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
 
             bool is_valid = !hdr->valid || hdr->valid[row];
             if (hdr->own_ptrs && is_valid) 
-                DF_FREE(((void **)col)[row]);
+                df__str_release(((char **)col)[row]);
             if (!is_valid) 
                 hdr->null_count--;
         }
