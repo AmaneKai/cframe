@@ -9,6 +9,7 @@ The first release. The API can still change.
   The reader never holds the whole file text in memory.
 - Parquet reading without libraries: uncompressed and Snappy files, flat columns.
 - `df_read` reads a CSV or a Parquet file.
+- A CSV column of only `true` and `false` reads as `bool`, and `df_write_csv` writes `bool` as `true` and `false`.
 - Number, string, true/false, date and datetime columns. Equal strings share memory.
 - Date and datetime types: `df_date` takes 4 bytes, and `df_datetime` keeps microseconds.
 - Filter, sort, select, rename and computed columns.

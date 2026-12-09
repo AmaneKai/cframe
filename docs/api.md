@@ -570,6 +570,14 @@ A repeated header name makes the read fail, unless `usecols` leaves that name ou
 Types: `DF_CSV_INT` (`int64_t`), `DF_CSV_FLOAT` (`double`), `DF_CSV_STRING` (`char *`),
 `DF_CSV_BOOL` (`bool`; true, false, 1 or 0, in any case), `DF_CSV_DATE` and `DF_CSV_DATETIME`.
 
+With `DF_CSV_AUTO`, a column is `bool` if every value is `true` or `false`, in any case.
+Spaces around a word are ignored, as around a number. Nulls stay null.
+Any other word, also `1`, `0`, `yes` or `T`, makes the whole column text, and the text is kept as written.
+A `true` or `false` in a column of numbers makes it text too.
+A column of `1` and `0` stays `int64_t`: ask for `DF_CSV_BOOL` to read it as `bool`.
+A quoted `"true"` is text, unless `infer_quoted` is set. A type in `types` always wins.
+A column of only nulls is text.
+
 ### Dates and times
 
 A date is a `df_date`: a struct that holds `days` since 1970-01-01, in 4 bytes.
@@ -615,11 +623,11 @@ df_derive(df, "when", df_datetime, i, df_datetime_from_unix(secs[i]));
 
 Writes the dataframe. Returns `false` on failure.
 CFrames quotes a string that would read back as a number or a null,
-and writes floats with enough digits to keep their value.
+writes floats with enough digits to keep their value, and writes a `bool` as `true` or `false`.
 
 A round trip does not keep these:
 
-- The exact type: every integer reads back as `int64_t`, `bool` as 0 or 1, `float` as `double`.
+- The exact type: every integer reads back as `int64_t` and `float` as `double`.
 - A column with only nulls, which reads back as `char *`.
 - A float NaN, which reads back as a null.
 

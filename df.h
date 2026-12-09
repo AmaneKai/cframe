@@ -302,8 +302,8 @@ static inline df_cond df__when_time(const char *col, df_cmp cmp, uint8_t kind, i
 /* Read a CSV or Parquet file. The first bytes of the file decide. */
 DF_API df_t  *df_read(const char *path);
 
-/* CSV: a column becomes int64_t, double or char *, from all of its values. The
- * path versions need a regular file; use the _mem versions for other input. */
+/* CSV: a column becomes int64_t, double, bool or char *, from all of its values.
+ * It is bool only if every value is true or false. The path versions need a regular file; use the _mem versions for other input. */
 typedef enum {
     DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
     DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME,
@@ -4217,6 +4217,7 @@ enum {
     DF__CSV_SMALL_COPY = 16,
     DF__CSV_LINE_BLOCK = 255,
     DF__CSV_OUT_BUF    = 65536,
+    DF__CSV_BOOL_WORDS = 100,     /* an internal column kind: only true and false are bool */
 };
 
 typedef struct {
@@ -4831,14 +4832,15 @@ DF_API int df__time_minute(df_datetime t)
 DF_API int df__time_second(df_datetime t) { return (int)(df__split_time(t).rest / 1000000 % 60); }
 DF_API int df__time_micro(df_datetime t)  { return (int)(df__split_time(t).rest % 1000000); }
 
-static bool df__parse_bool_span(const char *s, size_t len, bool *out)
+/* true or false, in any case, with spaces around them allowed. With digits, 1 and 0 too. */
+static bool df__parse_bool_span(const char *s, size_t len, bool digits, bool *out)
 {
     const char *t;
     size_t n;
     df__trim_span(s, len, &t, &n);
 
-    bool yes = df__ci_eq(t, n, "true") || df__ci_eq(t, n, "1");
-    if (!yes && !df__ci_eq(t, n, "false") && !df__ci_eq(t, n, "0"))
+    bool yes = df__ci_eq(t, n, "true") || (digits && df__ci_eq(t, n, "1"));
+    if (!yes && !df__ci_eq(t, n, "false") && !(digits && df__ci_eq(t, n, "0")))
         return false;
 
     if (out) *out = yes;
@@ -4934,13 +4936,13 @@ static void df__csv_put_str(df__out *w, const char *s, bool force_quote)
     df__out_c(w, '"');
 }
 
-/* A string needs quotes if the reader would see a null or a number. */
+/* A string needs quotes if the reader would see a null, a number or a bool. */
 static bool df__csv_looks_typed(const char *s)
 {
     size_t n = s ? strlen(s) : 0;
 
     return s && (df__csv_is_null(s, n, false) || df__csv_parse_i64(s, n, NULL)
-                 || df__csv_parse_f64(s, n, NULL));
+                 || df__csv_parse_f64(s, n, NULL) || df__parse_bool_span(s, n, false, NULL));
 }
 
 /* Write the text that reads back as the same value, and as a float.
@@ -5046,6 +5048,8 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
     } else if (h->type != DF_T_BOOL && (h->is_flt || (w->sep && df__is_int_size(h->elem_size)))) {
         df__csv_put_grouped_num(w, h, p);
+    } else if (h->type == DF_T_BOOL) {
+        df__csv_put_str(w, df__load_u64(p, h->elem_size) ? "true" : "false", false);
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
         df__out_u64(w, df__load_u64(p, h->elem_size), false);
     } else if (df__is_int_size(h->elem_size)) {
@@ -5140,6 +5144,15 @@ static uint8_t df__csv_promote(uint8_t cur, const char *s, size_t len)
 {
     if (cur == DF_CSV_STRING)
         return cur;
+
+    /* true and false only: a column of them is bool. Any other word, also 1 or 0,
+     * makes the column text, and so does a true or false in a column of numbers. */
+    bool word = df__parse_bool_span(s, len, false, NULL);
+    if (cur == DF__CSV_BOOL_WORDS)
+        return word ? cur : DF_CSV_STRING;
+    if (word)
+        return cur == DF_CSV_AUTO ? DF__CSV_BOOL_WORDS : DF_CSV_STRING;
+
     if (cur != DF_CSV_FLOAT && df__csv_parse_i64(s, len, NULL))
         return DF_CSV_INT;
     /* An integer too big for int64 stays text: a double would drop digits. */
@@ -5265,7 +5278,7 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
 
     size_t esz = pc->kind == DF_CSV_STRING  ? sizeof(char *)
                : pc->kind == DF_CSV_FLOAT   ? sizeof(double)
-               : pc->kind == DF_CSV_BOOL    ? sizeof(bool)
+               : pc->kind == DF_CSV_BOOL || pc->kind == DF__CSV_BOOL_WORDS ? sizeof(bool)
                : pc->kind == DF_CSV_INT8    ? sizeof(int8_t)
                : pc->kind == DF_CSV_INT16   ? sizeof(int16_t)
                : pc->kind == DF_CSV_INT32   ? sizeof(int32_t)
@@ -5285,7 +5298,8 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     switch (pc->kind) {
     case DF_CSV_STRING: h->type = DF_T_STR;  h->own_ptrs = true; break;
     case DF_CSV_FLOAT:  h->type = df__type((double)0); h->is_flt = true; break;
-    case DF_CSV_BOOL:   h->type = DF_T_BOOL; h->is_uns = true; break;
+    case DF_CSV_BOOL:
+    case DF__CSV_BOOL_WORDS: h->type = DF_T_BOOL; h->is_uns = true; break;
     case DF_CSV_INT8:    h->type = df__type((int8_t)0);  break;
     case DF_CSV_INT16:   h->type = df__type((int16_t)0); break;
     case DF_CSV_INT32:   h->type = df__type((int32_t)0); break;
@@ -5338,8 +5352,8 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     if (pc->kind == DF_CSV_FLOAT) {
         ok = df__csv_parse_f64(s, len, &f);
         value = &f;
-    } else if (pc->kind == DF_CSV_BOOL) {
-        ok = df__parse_bool_span(s, len, &b);
+    } else if (pc->kind == DF_CSV_BOOL || pc->kind == DF__CSV_BOOL_WORDS) {
+        ok = df__parse_bool_span(s, len, pc->kind == DF_CSV_BOOL, &b);
         value = &b;
     } else if (pc->kind == DF_CSV_FLOAT32) {
         ok = df__csv_parse_f64(s, len, &f);

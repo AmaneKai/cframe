@@ -268,8 +268,8 @@ static inline df_cond df__when_time(const char *col, df_cmp cmp, uint8_t kind, i
 /* Read a CSV or Parquet file. The first bytes of the file decide. */
 DF_API df_t  *df_read(const char *path);
 
-/* CSV: a column becomes int64_t, double or char *, from all of its values. The
- * path versions need a regular file; use the _mem versions for other input. */
+/* CSV: a column becomes int64_t, double, bool or char *, from all of its values.
+ * It is bool only if every value is true or false. The path versions need a regular file; use the _mem versions for other input. */
 typedef enum {
     DF_CSV_AUTO, DF_CSV_INT, DF_CSV_FLOAT, DF_CSV_STRING,
     DF_CSV_BOOL, DF_CSV_DATE, DF_CSV_DATETIME,

@@ -1178,6 +1178,124 @@ static void test_csv_bool_and_time(void)
     df_free(df); df_free(copy); df_free(back);
 }
 
+static void test_csv_bool_words(void)
+{
+    /* A column of true and false, in any case and with spaces, is bool. Nulls stay null. */
+    df_t *df = csv_of("a\nTRUE\nfalse\n True \nNA\n\nnull\nFalse\n");
+    assert(df && df_col_type(df, 0) == DF_T_BOOL);
+    bool *a = df_col(df, "a", bool);
+    assert(a && df_len(a) == 7 && a[0] && !a[1] && a[2] && df_is_null(a, 3) && df_is_null(a, 4)
+           && df_is_null(a, 5) && !a[6]);
+    df_free(df);
+
+    /* One value that is not a word makes the column text, with the original text kept. */
+    df = csv_of("a\nTRUE\nfalse\nmaybe\n");
+    char **t = df_col(df, "a", char *);
+    assert(t && strcmp(t[0], "TRUE") == 0 && strcmp(t[1], "false") == 0 && strcmp(t[2], "maybe") == 0);
+    df_free(df);
+
+    /* 1 and 0 are numbers, not flags: before or after the words, the column is text. */
+    df = csv_of("a\ntrue\nfalse\n1\n");
+    t = df_col(df, "a", char *);
+    assert(t && strcmp(t[0], "true") == 0 && strcmp(t[2], "1") == 0);
+    df_free(df);
+    df = csv_of("a\n1\n0\ntrue\n");
+    t = df_col(df, "a", char *);
+    assert(t && strcmp(t[0], "1") == 0 && strcmp(t[2], "true") == 0);
+    df_free(df);
+    df = csv_of("a\n1\n0\n");
+    assert(df && df_col_type(df, 0) == DF_T_INT64);
+    df_free(df);
+
+    /* Near misses stay text. */
+    df = csv_of("a,b,c\nyes,T,y\nno,F,n\n");
+    assert(df_col(df, "a", char *) && df_col(df, "b", char *) && df_col(df, "c", char *));
+    df_free(df);
+
+    /* A column of only nulls keeps its type: text. A header with no rows does not crash. */
+    df = csv_of("a,b\n,NA\n,\n");
+    assert(df && df_col(df, "a", char *) && df_col(df, "b", char *));
+    df_free(df);
+    df = csv_of("a,b\n");
+    assert(df && df_nrows(df) == 0);
+    df_free(df);
+    df = csv_of("a\ntrue\n");
+    assert(df && df_col_type(df, 0) == DF_T_BOOL && df_col(df, "a", bool)[0]);
+    df_free(df);
+
+    /* Quoted values are text, as for numbers, unless infer_quoted is set. */
+    df = csv_of("a\n\"true\"\n\"false\"\n");
+    assert(df && df_col(df, "a", char *));
+    df_free(df);
+    df_csv_opts inf = { .infer_quoted = true };
+    df = csv_opts_of("a\n\"true\"\nfalse\n", inf);
+    assert(df && df_col_type(df, 0) == DF_T_BOOL);
+    df_free(df);
+
+    /* A type you give wins: text stays text, and DF_CSV_BOOL still takes 1 and 0. */
+    df_csv_opts as_text = { .types = DF_TYPES({"a", DF_CSV_STRING}) };
+    df = csv_opts_of("a\ntrue\nfalse\n", as_text);
+    assert(df && df_col(df, "a", char *) && strcmp(df_col(df, "a", char *)[0], "true") == 0);
+    df_free(df);
+    df_csv_opts as_bool = { .types = DF_TYPES({"a", DF_CSV_BOOL}) };
+    df = csv_opts_of("a\n1\n0\ntrue\n", as_bool);
+    assert(df && df_col_type(df, 0) == DF_T_BOOL && df_col(df, "a", bool)[0]
+           && !df_col(df, "a", bool)[1] && df_col(df, "a", bool)[2]);
+    df_free(df);
+
+    /* Write, then read: a bool column comes back as bool; a text "true" stays text. */
+    df = df_from(df_series("f", bool, true, false, DF_NULL), df_series("s", char *, "true", "x", "no"));
+    assert(df);
+    df_t *back = round_trip(df);
+    assert(back && df_col_type(back, 0) == DF_T_BOOL && df_col(back, "f", bool)[0]
+           && !df_col(back, "f", bool)[1] && df_is_null(df_col(back, "f", bool), 2));
+    assert(df_col(back, "s", char *) && strcmp(df_col(back, "s", char *)[0], "true") == 0);
+    df_free(back);
+    df_free(df);
+}
+
+static void test_chunks_bool_words(void)
+{
+    /* The types come from the whole file, so a bad word in the last part makes the column
+     * text in every part. */
+    const char *path = "build_test_chunks_bool.csv";
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fputs("id,flag\n", f);
+    for (int i = 0; i < 100; i++)
+        fprintf(f, "%d,%s\n", i, i == 99 ? "maybe" : i % 2 ? "true" : "FALSE");
+    fclose(f);
+
+    df_chunks *it = df_chunks_csv(path, (df_csv_opts){0}, 30);
+    assert(it);
+    size_t parts = 0, rows = 0;
+    for (df_t *part; (part = df_chunks_next(it)); df_free(part)) {
+        char **flag = df_col(part, "flag", char *);
+        assert(flag && parts < 4);
+        if (parts == 0)
+            assert(strcmp(flag[0], "FALSE") == 0 && strcmp(flag[1], "true") == 0);
+        rows += df_nrows(part);
+        parts++;
+    }
+    assert(df_chunks_ok(it) && parts == 4 && rows == 100);
+    df_chunks_close(it);
+
+    /* Without the bad word, every part is bool. */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("id,flag\n", f);
+    for (int i = 0; i < 100; i++)
+        fprintf(f, "%d,%s\n", i, i % 2 ? "true" : "FALSE");
+    fclose(f);
+    it = df_chunks_csv(path, (df_csv_opts){0}, 30);
+    assert(it);
+    for (df_t *part; (part = df_chunks_next(it)); df_free(part))
+        assert(df_col_type(part, 1) == DF_T_BOOL);
+    assert(df_chunks_ok(it));
+    df_chunks_close(it);
+    remove(path);
+}
+
 static void test_summarize_and_keys(void)
 {
     df_t *df = csv_of("a,b,v\nx,1,10\nx,2,20\ny,1,30\nx,1,\n");
@@ -3385,6 +3503,8 @@ int main(void)
     test_csv_binary_input();
     test_csv_options();
     test_csv_bool_and_time();
+    test_csv_bool_words();
+    test_chunks_bool_words();
     test_summarize_and_keys();
     test_exact_integers();
     test_string_tools();

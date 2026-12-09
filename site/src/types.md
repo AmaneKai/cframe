@@ -6,7 +6,7 @@ Each column has one C type. You must ask for that same type.
 
 | Source | Whole numbers | Decimals | Text | True or false | Dates |
 |---|---|---|---|---|---|
-| CSV | `int64_t` | `double` | `char *` | Ask with `DF_CSV_BOOL` | Ask with `DF_CSV_DATE` or `DF_CSV_DATETIME` |
+| CSV | `int64_t` | `double` | `char *` | `bool`, if every value is `true` or `false` | Ask with `DF_CSV_DATE` or `DF_CSV_DATETIME` |
 | Parquet | Same width as the file | `float` or `double` | `char *` | `bool` | `df_date` or `df_datetime` |
 | Your code | The type you wrote | The type you wrote | `char *` | `bool` | `df_date` or `df_datetime` |
 

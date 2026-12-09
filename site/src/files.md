@@ -36,12 +36,28 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | `DF_CSV_INT` | `int64_t` | Whole numbers. |
 | `DF_CSV_FLOAT` | `double` | Numbers. |
 | `DF_CSV_STRING` | `char *` | Any text. |
-| `DF_CSV_BOOL` | `bool` | `true`, `false`, `1`, `0`. |
+| `DF_CSV_BOOL` | `bool` | `true`, `false`, `1`, `0`, in any case. |
 | `DF_CSV_DATE` | `df_date` | `2026-01-05` |
 | `DF_CSV_DATETIME` | `df_datetime` | `2026-01-05 10:30:00.25` |
 | `DF_CSV_INT8`, `DF_CSV_INT16`, `DF_CSV_INT32` | `int8_t`, `int16_t`, `int32_t` | Whole numbers that fit. |
 | `DF_CSV_FLOAT32` | `float` | Numbers, with less precision. |
 | `DF_CSV_AUTO` | Found from the values. | Anything. |
+
+## When a column is `bool`
+
+With `DF_CSV_AUTO`, a column is `bool` if every value is `true` or `false`, in any case.
+Spaces around a word are ignored, as they are around a number.
+Null words and empty fields stay null.
+A column of only nulls is still text.
+
+- `1` and `0` are numbers, so a column of them is `int64_t`. Ask for `DF_CSV_BOOL` to read them as flags.
+- Any other word makes the whole column text, also `yes`, `no`, `T` and `F`. The text is kept as written.
+- A `true` or `false` in a column of numbers makes the column text too.
+- A quoted `"true"` is text, unless `infer_quoted` is set.
+- A type that you give in `types` always wins.
+
+A write puts a `bool` as `true` or `false`, so a round trip keeps the type.
+A text value `true` is quoted, so it stays text.
 
 **Change:** `DF_CSV_DATE` once gave an `int64_t` column of Unix seconds.
 It now gives a `df_date` column of days.
