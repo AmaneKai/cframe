@@ -16,6 +16,7 @@ These functions group rows (group by) that share a key and compute one result fo
 | [`df_sum_int`](man/df_sum_int.md) | adds integers exactly |
 | [`df_min_int`](man/df_min_int.md) | returns the exact smallest integer |
 | [`df_max_int`](man/df_max_int.md) | returns the exact largest integer |
+| [`df_nunique`](man/df_nunique.md) | counts the different values of each group |
 
 ## Aggregations
 

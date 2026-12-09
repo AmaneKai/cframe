@@ -818,6 +818,74 @@ DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_si
     return df__col_checked(df->cols[idx], type, elem_size);
 }
 
+DF_API df_type df_col_type(const df_t *df, size_t idx)
+{
+    if (!df || idx >= df->ncols) {
+        df__set_error("no column at index %zu", idx);
+        return DF_T_OTHER;
+    }
+    return df__hdr(df->cols[idx])->type;
+}
+
+DF_API void df_set_failed(df_t *df, const char *message)
+{
+    df__set_error("%s", message ? message : "failed");
+    df__fail(df);
+}
+
+DF_API bool df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type)
+{
+    size_t at = SIZE_MAX;
+    for (size_t c = 0; df && name && c < df->ncols; c++) {
+        const char *other = df_col_name(df->cols[c]);
+        if (other && strcmp(other, name) == 0) {
+            at = c;
+            break;
+        }
+    }
+    if (at == SIZE_MAX) {
+        df__set_error("df_replace: no column '%s'", name ? name : "(null)");
+        df__fail(df);
+        return false;
+    }
+    /* A NULL pointer is an empty column, which fits an empty dataframe. */
+    void *made = NULL;
+    if (!col && elem_size && df_nrows(df) == 0) {
+        col = made = df__col_grow(NULL, 0, elem_size);
+        if (made) {
+            df__hdr(made)->type = type;
+            df__hdr(made)->own_ptrs = type == DF_T_STR;
+        }
+    }
+    if (col && !elem_size) {
+        elem_size = df__hdr(col)->elem_size;
+        type = df__hdr(col)->type;
+    }
+
+    df_col_hdr *h = col ? df__hdr(col) : NULL;
+    char *copy = NULL;
+    if (!h || h->in_frame || h->type != type || h->elem_size != elem_size
+        || h->len != df_nrows(df)) {
+        df__set_error("df_replace: column '%s' needs a free column of %zu rows", name, df_nrows(df));
+    } else {
+        copy = df__strdup(name);
+        if (!copy)
+            df__set_error("out of memory");
+    }
+    if (!copy) {
+        df__col_free(made);
+        df__fail(df);
+        return false;
+    }
+
+    DF_FREE(h->name);
+    h->name = copy;
+    h->in_frame = true;
+    df__col_free(df->cols[at]);
+    df->cols[at] = col;
+    return true;
+}
+
 DF_API size_t df_nrows(const df_t *df)
 {
     return (df && df->ncols > 0) ? df_len(df->cols[0]) : 0;

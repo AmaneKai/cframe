@@ -88,12 +88,14 @@
  *
  *  6. WHAT IS HERE
  *     Make       df_new df_from df_series df_push df_add df_derive df_append
- *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts] df_write_csv
+ *                df_replace df_derive_replace df_set_failed
+ *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
+ *                df_write_csv[_opts]; print with df_print[_with]
  *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
  *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
- *     Nulls      df_is_null df_set_null df_fill_null df_drop_nulls
+ *     Nulls      df_is_null df_set_null df_fill_null df_fill_null_from df_drop_nulls
  *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
  *                df_summarize df_groupby df_join df_join_on
  *     Text/dates df_str_trim/lower/upper df_parse_time df_year ... df_weekday
@@ -186,6 +188,10 @@ DF_API const char *df_error(void);
 /* False if df is NULL, or if any change to it has failed. The mark never
  * clears, so you can run several steps and check once at the end. */
 DF_API bool   df_ok(const df_t *df);
+
+/* Mark df as failed, with your message for df_error. For your own functions that
+ * check their input, so that one df_ok covers them too. */
+DF_API void   df_set_failed(df_t *df, const char *message);
 
 /* ==================== Threads ==================== */
 
@@ -290,6 +296,7 @@ typedef struct {
     bool                   infer_quoted; /* find number types in quoted fields too */
     bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
     const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
+    bool                   bad_as_null;  /* a value that does not fit its given type is null */
 } df_csv_opts;
 
 /* Lists for the options and for the multi-column functions. */
@@ -303,6 +310,23 @@ DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts
 
 /* False on failure; the file can then be incomplete. */
 DF_API bool   df_write_csv(const df_t *df, const char *path);
+
+typedef enum {
+    DF_QUOTE_TYPED,       /* also quote text that would read back as a number or null */
+    DF_QUOTE_NEEDED,      /* only text with the delimiter, a quote or a line break */
+    DF_QUOTE_ALL          /* every string */
+} df_quote;
+
+/* Every field is optional. A file written with decimals or separators does not
+ * read back as the same values. */
+typedef struct {
+    char     delim;           /* default ',' */
+    int      float_decimals;  /* 0: exact; n: that many places; -1: whole numbers */
+    char     thousands_sep;   /* such as ',': groups the digits of numbers */
+    df_quote quote;
+} df_write_opts;
+
+DF_API bool   df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
 
 /* Parquet: flat columns, uncompressed or Snappy (not Zstd, which polars writes
  * by default). Columns keep their width: read an int32 column as int32_t. */
@@ -363,6 +387,21 @@ DF_API size_t df_nrows(const df_t *df);
 
 /* Print the first max_rows rows; 0 prints all of them. */
 DF_API void   df_print(const df_t *df, size_t max_rows);
+
+typedef struct {
+    size_t max_rows;        /* 0 prints all */
+    int    float_decimals;  /* 0: the usual two; n: that many places; -1: whole numbers */
+    char   thousands_sep;   /* such as ',' */
+} df_print_opts;
+
+DF_API void   df_print_with(const df_t *df, df_print_opts opts);
+
+/* The element type of the column at idx, or DF_T_OTHER if there is none. A date
+ * column is DF_T_INT64. Compare 64-bit columns with these two names: int64_t is
+ * "long" on one system and "long long" on another. */
+DF_API df_type df_col_type(const df_t *df, size_t idx);
+#define DF_T_INT64  df__type((int64_t)0)
+#define DF_T_UINT64 df__type((uint64_t)0)
 
 /* ==================== Change values ==================== */
 
@@ -496,6 +535,37 @@ DF_API bool   df_shrink(df_t *df);
 
 DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
 
+/* Put a new column in the place of an existing one, which is freed. Its type can
+ * differ. df then owns col; on failure it is still yours. */
+#define df_replace(df, name, col) \
+    df__replace_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+                    df__type(df__elem(col)))
+
+/* df_derive onto an existing column. expr can read the old values; your pointer
+ * to the old column is invalid afterwards. */
+#define df_derive_replace_where(df, name, T, i, cond, expr) \
+    do { \
+        size_t _df_n = df_nrows(df); \
+        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
+        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) \
+            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
+        if (_df_ok) _df_ok = df_replace((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+    } while (0)
+
+#define df_derive_replace(df, name, T, i, expr) \
+    df_derive_replace_where(df, name, T, i, true, expr)
+
+/* Where `target` is null, take the value of `source` in the same row. The types
+ * must be equal, or target a float column and source numeric. */
+DF_API bool   df_fill_null_from(df_t *df, const char *target, const char *source);
+
+/* Round every float and double column to this many decimals; halves go away
+ * from zero. */
+DF_API bool   df_round(df_t *df, int decimals);
+
 /* ==================== Statistics ==================== */
 
 /* Nulls and NaN are skipped. For a column that is not numeric, the sum is 0 and
@@ -527,7 +597,8 @@ typedef enum {
     DF_AGG_SUM_INT,
     DF_AGG_MIN_INT,
     DF_AGG_MAX_INT,
-    DF_AGG_MEDIAN
+    DF_AGG_MEDIAN,
+    DF_AGG_NUNIQUE
 } df_agg_op;
 
 typedef struct {
@@ -548,6 +619,9 @@ typedef struct {
 #define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
 #define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
 #define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
+/* The number of different values that are not null. For the share of rows that
+ * pass a test, take df_mean of a bool column: the result is from 0 to 1. */
+#define df_nunique(col, alias)   ((df_agg){ (col), DF_AGG_NUNIQUE, (alias) })
 
 /* Group by one or more columns into a new dataframe that you free; df does not
  * change. NULL on failure. Groups keep the order of first appearance, and null
@@ -586,7 +660,8 @@ DF_API df_t  *df_join(const df_t *left, const df_t *right,
 typedef enum {
     DF_WIN_SUM, DF_WIN_MIN, DF_WIN_MAX,
     DF_WIN_ROW_NUMBER, DF_WIN_RANK, DF_WIN_LAG, DF_WIN_LEAD,
-    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN
+    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN,
+    DF_WIN_GROUP_SUM, DF_WIN_GROUP_MEAN, DF_WIN_GROUP_MIN, DF_WIN_GROUP_MAX
 } df_window_op;
 
 typedef struct {
@@ -605,6 +680,11 @@ typedef struct {
 #define df_lead(col, k)        ((df_window_spec){ DF_WIN_LEAD, (col), (k), DF_ASC })
 #define df_rolling_sum(col, w) ((df_window_spec){ DF_WIN_ROLLING_SUM, (col), (w), DF_ASC })
 #define df_rolling_mean(col, w) ((df_window_spec){ DF_WIN_ROLLING_MEAN, (col), (w), DF_ASC })
+/* One value for the whole group, put on every row of it (also on null rows). */
+#define df_group_sum(col)      ((df_window_spec){ DF_WIN_GROUP_SUM, (col), 0, DF_ASC })
+#define df_group_mean(col)     ((df_window_spec){ DF_WIN_GROUP_MEAN, (col), 0, DF_ASC })
+#define df_group_min(col)      ((df_window_spec){ DF_WIN_GROUP_MIN, (col), 0, DF_ASC })
+#define df_group_max(col)      ((df_window_spec){ DF_WIN_GROUP_MAX, (col), 0, DF_ASC })
 
 /* Add the column `name`. `by` lists the group columns with DF_COLS, or is NULL
  * for one group. Nulls and NaN give null and are not counted. False on failure. */
@@ -704,6 +784,9 @@ DF_API bool   df__fill_commit(void *col, const char *val_text);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
+
+/* Replace a column */
+DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 
 /* Group and join */
 DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);
@@ -881,6 +964,41 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
     else
         snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
                  (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
+}
+
+/* Put sep between groups of three digits of the whole part of a number. */
+static inline void df__group_digits(char *buf, size_t cap, char sep)
+{
+    size_t first = buf[0] == '-' ? 1 : 0, end = first;
+    while (buf[end] >= '0' && buf[end] <= '9')
+        end++;
+    if (!sep || end - first <= 3)
+        return;
+
+    size_t len = strlen(buf), extra = (end - first - 1) / 3;
+    if (len + extra + 1 > cap)
+        return;
+
+    memmove(buf + end + extra, buf + end, len - end + 1);
+    size_t from = end, to = end + extra, run = 0;
+    while (from > first) {
+        buf[--to] = buf[--from];
+        if (++run % 3 == 0 && from > first)
+            buf[--to] = sep;
+    }
+}
+
+/* A float with a chosen number of decimals: places < 0 means none. Very large
+ * values keep the short exponent form. */
+static inline void df__format_fixed(char *buf, size_t cap, double v, int places, char sep)
+{
+    if (!(v - v == 0) || v >= 1e15 || v <= -1e15) {
+        snprintf(buf, cap, "%.6g", v);
+        return;
+    }
+    places = places < 0 ? 0 : places > 17 ? 17 : places;
+    snprintf(buf, cap, "%.*f", places, v);
+    df__group_digits(buf, cap, sep);
 }
 
 #endif  /* DF_INTERNAL_H */
@@ -1704,6 +1822,74 @@ DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_si
     return df__col_checked(df->cols[idx], type, elem_size);
 }
 
+DF_API df_type df_col_type(const df_t *df, size_t idx)
+{
+    if (!df || idx >= df->ncols) {
+        df__set_error("no column at index %zu", idx);
+        return DF_T_OTHER;
+    }
+    return df__hdr(df->cols[idx])->type;
+}
+
+DF_API void df_set_failed(df_t *df, const char *message)
+{
+    df__set_error("%s", message ? message : "failed");
+    df__fail(df);
+}
+
+DF_API bool df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type)
+{
+    size_t at = SIZE_MAX;
+    for (size_t c = 0; df && name && c < df->ncols; c++) {
+        const char *other = df_col_name(df->cols[c]);
+        if (other && strcmp(other, name) == 0) {
+            at = c;
+            break;
+        }
+    }
+    if (at == SIZE_MAX) {
+        df__set_error("df_replace: no column '%s'", name ? name : "(null)");
+        df__fail(df);
+        return false;
+    }
+    /* A NULL pointer is an empty column, which fits an empty dataframe. */
+    void *made = NULL;
+    if (!col && elem_size && df_nrows(df) == 0) {
+        col = made = df__col_grow(NULL, 0, elem_size);
+        if (made) {
+            df__hdr(made)->type = type;
+            df__hdr(made)->own_ptrs = type == DF_T_STR;
+        }
+    }
+    if (col && !elem_size) {
+        elem_size = df__hdr(col)->elem_size;
+        type = df__hdr(col)->type;
+    }
+
+    df_col_hdr *h = col ? df__hdr(col) : NULL;
+    char *copy = NULL;
+    if (!h || h->in_frame || h->type != type || h->elem_size != elem_size
+        || h->len != df_nrows(df)) {
+        df__set_error("df_replace: column '%s' needs a free column of %zu rows", name, df_nrows(df));
+    } else {
+        copy = df__strdup(name);
+        if (!copy)
+            df__set_error("out of memory");
+    }
+    if (!copy) {
+        df__col_free(made);
+        df__fail(df);
+        return false;
+    }
+
+    DF_FREE(h->name);
+    h->name = copy;
+    h->in_frame = true;
+    df__col_free(df->cols[at]);
+    df->cols[at] = col;
+    return true;
+}
+
 DF_API size_t df_nrows(const df_t *df)
 {
     return (df && df->ncols > 0) ? df_len(df->cols[0]) : 0;
@@ -2152,7 +2338,8 @@ static size_t df__u8_width(const char *s)
     return w;
 }
 
-static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t cap)
+static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t cap,
+                                const df_print_opts *o)
 {
     const df_col_hdr *h = df__hdr(col);
     if (r >= h->len || df_is_null(col, r))
@@ -2173,10 +2360,15 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
     if (h->is_flt) {
         double v = (h->elem_size == 8) ? *(const double *)p : (double)*(const float *)p;
         double mag = v < 0 ? -v : v;
+        if (o->float_decimals) {
+            df__format_fixed(num_buf, cap, v, o->float_decimals, o->thousands_sep);
+            return num_buf;
+        }
         /* %.2f of a huge value needs up to 312 characters: use %g instead.
          * %.2f also shows a small value as 0.00. */
         const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
         snprintf(num_buf, cap, fmt, v);
+        df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -2187,6 +2379,8 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
                      (h->elem_size == 2) ? *(const uint16_t *)p :
                                            *(const uint8_t  *)p;
         snprintf(num_buf, cap, "%llu", (unsigned long long)v);
+        if (h->type != DF_T_BOOL)
+            df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -2196,6 +2390,7 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
                     (h->elem_size == 2) ? *(const int16_t *)p :
                                           *(const int8_t  *)p;
         snprintf(num_buf, cap, "%lld", (long long)v);
+        df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -2231,6 +2426,12 @@ static void df__print_cell(const char *s, size_t width, bool right)
 
 DF_API void df_print(const df_t *df, size_t max_rows)
 {
+    df_print_with(df, (df_print_opts){ .max_rows = max_rows });
+}
+
+DF_API void df_print_with(const df_t *df, df_print_opts opts)
+{
+    size_t max_rows = opts.max_rows;
     if (!df || !df->ncols) {
         puts("[empty dataframe]");
         return;
@@ -2241,7 +2442,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
     df__col_meta *m = (df__col_meta *)DF_CALLOC(df->ncols, sizeof(df__col_meta));
     if (!m) return;
 
-    char num_buf[64];
+    char num_buf[96];
     for (size_t c = 0; c < df->ncols; c++) {
         const void *col  = df->cols[c];
         const char *name = df_col_name(col);
@@ -2249,7 +2450,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
         m[c].right = !df__hdr(col)->own_ptrs;
 
         for (size_t r = 0; r < show; r++) {
-            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf));
+            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &opts);
             size_t w = df__u8_width(s);
             if (w > m[c].width) m[c].width = w;
         }
@@ -2265,7 +2466,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
     for (size_t r = 0; r < show; r++) {
         putchar('|');
         for (size_t c = 0; c < df->ncols; c++) {
-            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf));
+            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &opts);
             df__print_cell(s, m[c].width, m[c].right);
         }
         putchar('\n');
@@ -3994,6 +4195,7 @@ static bool df__parse_bool_span(const char *s, size_t len, bool *out)
 typedef struct {
     FILE  *fp;
     size_t n;
+    df_write_opts o;
     char   buf[65536];
 } df__out;
 
@@ -4045,7 +4247,7 @@ static void df__out_i64(df__out *w, int64_t v)
 static void df__csv_put_str(df__out *w, const char *s, bool force_quote)
 {
     if (!s) return;
-    if (!force_quote && !strpbrk(s, ",\"\r\n")) {
+    if (!force_quote && !strchr(s, w->o.delim) && !strpbrk(s, "\"\r\n")) {
         df__out_mem(w, s, strlen(s));
         return;
     }
@@ -4128,14 +4330,37 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
     const char *p = (const char *)col + r * h->elem_size;
 
     if (h->own_ptrs) {
-        df__csv_put_str(w, *(const char *const *)p,
-                        df__csv_looks_typed(*(const char *const *)p));
+        const char *s = *(const char *const *)p;
+        bool quote = w->o.quote == DF_QUOTE_ALL
+                  || (w->o.quote == DF_QUOTE_TYPED && df__csv_looks_typed(s));
+        df__csv_put_str(w, s, quote);
     } else if (h->time_kind) {
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
         df__out_mem(w, buf, strlen(buf));
-    } else if (h->is_flt) {
+    } else if (h->is_flt && !w->o.float_decimals && !w->o.thousands_sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
+    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->o.thousands_sep && df__is_int_size(h->elem_size)))) {
+        char buf[96];
+        double v = h->is_flt ? df__load_f64(p, h->elem_size) : 0;
+        if (h->is_flt && !w->o.float_decimals) {
+            /* The exact digits, then grouped. */
+            for (int d = 15; d <= 17; d++) {
+                snprintf(buf, sizeof(buf), "%.*g", d, v);
+                if (strtod(buf, NULL) == v)
+                    break;
+            }
+            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+        } else if (h->is_flt) {
+            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->o.thousands_sep);
+        } else {
+            if (h->is_uns)
+                snprintf(buf, sizeof(buf), "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
+            else
+                snprintf(buf, sizeof(buf), "%lld", (long long)df__load_i64(p, h->elem_size));
+            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+        }
+        df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
         df__out_u64(w, df__load_u64(p, h->elem_size), false);
     } else if (df__is_int_size(h->elem_size)) {
@@ -4145,6 +4370,18 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
 
 DF_API bool df_write_csv(const df_t *df, const char *path)
 {
+    return df_write_csv_opts(df, path, (df_write_opts){0});
+}
+
+DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
+{
+    if (!opts.delim)
+        opts.delim = ',';
+    if (opts.delim == '"' || opts.delim == '\n' || opts.delim == '\r'
+        || opts.thousands_sep == '"' || opts.thousands_sep == '\n' || opts.thousands_sep == '\r') {
+        df__set_error("df_write_csv: the delimiter or separator cannot be a quote or a line break");
+        return false;
+    }
     if (!df || !path || df->ncols == 0) {
         df__set_error("df_write_csv: nothing to write");
         return false;
@@ -4157,6 +4394,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     }
 
     w->n = 0;
+    w->o = opts;
     w->fp = fopen(path, "wb");
     if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));
@@ -4165,7 +4403,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     }
 
     for (size_t c = 0; c < df->ncols; c++) {
-        if (c > 0) df__out_c(w, ',');
+        if (c > 0) df__out_c(w, opts.delim);
         /* A lone empty name needs quotes: an empty line would be skipped. */
         const char *name = df_col_name(df->cols[c]);
         df__csv_put_str(w, name ? name : "", df->ncols == 1 && (!name || !*name));
@@ -4175,7 +4413,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     size_t nrows = df_nrows(df);
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < df->ncols; c++) {
-            if (c > 0) df__out_c(w, ',');
+            if (c > 0) df__out_c(w, opts.delim);
             df__csv_put_cell(w, df->cols[c], r);
         }
         df__out_c(w, '\n');
@@ -4420,6 +4658,12 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     }
 
     if (!ok) {
+        if (pc->forced && o->bad_as_null) {
+            void *next = df__col_push_null(pc->col, esz);
+            if (!next) return false;
+            pc->col = next;
+            return true;
+        }
         *bad = true;
         return false;
     }
@@ -7744,10 +7988,41 @@ static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
     return true;
 }
 
+/* Group by the keys and the value together: each such group is one distinct
+ * value inside one group. */
+static bool df__acc_nunique(df__acc *accs, void *const *keys, size_t nkeys, const void *src,
+                            const size_t *row_gid, size_t nrows)
+{
+    void **both = (void **)DF_MALLOC((nkeys + 1) * sizeof(void *));
+    size_t *pair = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    size_t *rep = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    size_t npairs = 0;
+    bool ok = both && pair && rep;
+
+    if (ok) {
+        memcpy(both, keys, nkeys * sizeof(void *));
+        both[nkeys] = (void *)src;
+        ok = df__group_rows(both, nkeys + 1, nrows, pair, rep, &npairs);
+    }
+    for (size_t p = 0; ok && p < npairs; p++) {
+        size_t r = rep[p];
+        if (!df_is_null(src, r))
+            accs[row_gid[r]].count++;
+    }
+    if (!ok)
+        df__set_error("out of memory");
+
+    DF_FREE(both);
+    DF_FREE(pair);
+    DF_FREE(rep);
+    return ok;
+}
+
 static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups,
                                const void *src)
 {
-    bool is_i64 = agg->op == DF_AGG_COUNT || df__agg_is_int(agg->op);
+    bool counts = agg->op == DF_AGG_COUNT || agg->op == DF_AGG_NUNIQUE;
+    bool is_i64 = counts || df__agg_is_int(agg->op);
     size_t esz = is_i64 ? sizeof(int64_t) : sizeof(double);
 
     void *col = df__col_grow(NULL, ngroups, esz);
@@ -7761,7 +8036,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
         h->time_kind = df__hdr(src)->time_kind;
 
     for (size_t g = 0; g < ngroups; g++) {
-        bool empty = accs[g].count == 0 && agg->op != DF_AGG_COUNT
+        bool empty = accs[g].count == 0 && !counts
                   && agg->op != DF_AGG_SUM && agg->op != DF_AGG_SUM_INT;
         if (empty) {
             void *next = df__col_push_null(col, esz);
@@ -7775,7 +8050,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
 
         /* The column has room for every group, so it does not move here. */
         size_t at = df__hdr(col)->len++;
-        if (agg->op == DF_AGG_COUNT)
+        if (counts)
             ((int64_t *)col)[at] = (int64_t)accs[g].count;
         else if (is_i64)
             ((int64_t *)col)[at] = accs[g].exact;
@@ -7817,13 +8092,18 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
         }
         if (aggs[a].op == DF_AGG_COUNT && !aggs[a].col)
             continue;
+        if ((unsigned)aggs[a].op > DF_AGG_NUNIQUE) {
+            df__set_error("group by: unknown aggregation");
+            return false;
+        }
 
         size_t ci = df__agg_find_col(df, aggs[a].col);
         if (ci == SIZE_MAX) {
             df__set_error("group by: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
             return false;
         }
-        if (aggs[a].op != DF_AGG_COUNT && !df__col_is_num(df->cols[ci])) {
+        if (aggs[a].op != DF_AGG_COUNT && aggs[a].op != DF_AGG_NUNIQUE
+            && !df__col_is_num(df->cols[ci])) {
             df__set_error("group by: column '%s' is not numeric", aggs[a].col);
             return false;
         }
@@ -7890,10 +8170,15 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
             if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
             if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
         }
-        if (ngroups > 0 && !(agg.op == DF_AGG_MEDIAN
-                             ? df__acc_median(cur, ngroups, src, row_gid, nrows)
-                             : df__acc_column(cur, &agg, src, row_gid, nrows)))
-            goto done;
+        if (ngroups > 0) {
+            bool done_ok = agg.op == DF_AGG_MEDIAN
+                         ? df__acc_median(cur, ngroups, src, row_gid, nrows)
+                         : agg.op == DF_AGG_NUNIQUE
+                         ? df__acc_nunique(cur, keycols, nkeys, src, row_gid, nrows)
+                         : df__acc_column(cur, &agg, src, row_gid, nrows);
+            if (!done_ok)
+                goto done;
+        }
 
         out[nkeys + a] = df__agg_build_col(&agg, cur, ngroups, src);
         if (!out[nkeys + a]) 
@@ -8261,6 +8546,88 @@ DF_API df_t *df_join(const df_t *left, const df_t *right,
     return df__join_on(left, right, keys, how);
 }
 
+DF_API bool df_fill_null_from(df_t *df, const char *target, const char *source)
+{
+    size_t t = df__agg_find_col(df, target), s = df__agg_find_col(df, source);
+    if (t == SIZE_MAX || s == SIZE_MAX) {
+        df__set_error("df_fill_null_from: no column '%s'",
+                      t == SIZE_MAX ? (target ? target : "(null)") : (source ? source : "(null)"));
+        df__fail(df);
+        return false;
+    }
+
+    void *to = df->cols[t];
+    const void *from = df->cols[s];
+    df_col_hdr *h = df__hdr(to);
+    const df_col_hdr *fh = df__hdr(from);
+    bool same = h->type == fh->type && h->elem_size == fh->elem_size
+             && h->own_ptrs == fh->own_ptrs && h->time_kind == fh->time_kind;
+    bool to_float = h->is_flt && df__col_is_num(from) && !fh->time_kind;
+    if (!same && !to_float) {
+        df__set_error("df_fill_null_from: '%s' and '%s' have different types", target, source);
+        df__fail(df);
+        return false;
+    }
+
+    for (size_t r = 0; h->null_count && r < h->len; r++) {
+        if (!df_is_null(to, r) || df_is_null(from, r))
+            continue;
+
+        char *out = (char *)to + r * h->elem_size;
+        if (h->own_ptrs) {
+            *(char **)out = df__str_retain(((char *const *)from)[r]);
+        } else if (same) {
+            memcpy(out, (const char *)from + r * h->elem_size, h->elem_size);
+        } else if (h->elem_size == 8) {
+            *(double *)(void *)out = df__col_val_f64(from, r);
+        } else {
+            *(float *)(void *)out = (float)df__col_val_f64(from, r);
+        }
+        h->valid[r] = 1;
+        h->null_count--;
+    }
+    return true;
+}
+
+DF_API bool df_round(df_t *df, int decimals)
+{
+    if (!df || decimals < 0 || decimals > 15) {
+        df__set_error("df_round: needs a dataframe and 0 to 15 decimals");
+        df__fail(df);
+        return false;
+    }
+
+    double scale = 1.0;
+    for (int i = 0; i < decimals; i++)
+        scale *= 10.0;
+
+    for (size_t c = 0; c < df->ncols; c++) {
+        const df_col_hdr *h = df__hdr(df->cols[c]);
+        if (!h->is_flt)
+            continue;
+
+        for (size_t r = 0; r < h->len; r++) {
+            if (df_is_null(df->cols[c], r))
+                continue;
+            double v = df__col_val_f64(df->cols[c], r);
+            double x = v * scale;
+            /* Above 2^52 a double has no decimals left; NaN and inf stay. */
+            if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+                continue;
+
+            double whole = (double)(int64_t)x, part = x - whole;
+            if (part >= 0.5) whole += 1;
+            if (part <= -0.5) whole -= 1;
+
+            if (h->elem_size == 8)
+                ((double *)df->cols[c])[r] = whole / scale;
+            else
+                ((float *)df->cols[c])[r] = (float)(whole / scale);
+        }
+    }
+    return true;
+}
+
 /* ==================== df_window.c ==================== */
 #include <math.h>
 #include <string.h>
@@ -8443,6 +8810,47 @@ static void *df__window_rolling(const void *src, df_window_op op, size_t size,
     return col;
 }
 
+/* The sum, mean, minimum or maximum of the whole group, on each of its rows. */
+static void *df__window_group(const void *src, df_window_op op, const df__groups *g, size_t n)
+{
+    bool pick = op == DF_WIN_GROUP_MIN || op == DF_WIN_GROUP_MAX;
+    bool exact = pick && df__col_is_int(src);
+    void *col = exact ? df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false)
+                      : df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
+    if (!col)
+        return NULL;
+    if (pick)
+        df__hdr(col)->time_kind = df__hdr(src)->time_kind;
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        double acc = 0.0, x;
+        int64_t iacc = 0, v = 0;
+        size_t count = 0;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            size_t r = g->rows[i];
+            if (!df__window_value(src, r, &x))
+                continue;
+            if (!pick)
+                acc += x;
+            else if (!count || (op == DF_WIN_GROUP_MIN ? x < acc : x > acc))
+                acc = x;
+            if (exact && df__col_val_i64(src, r, &v)
+                && (!count || (op == DF_WIN_GROUP_MIN ? v < iacc : v > iacc)))
+                iacc = v;
+            count++;
+        }
+        if (!count)
+            continue;                              /* the rows stay null */
+        if (op == DF_WIN_GROUP_MEAN)
+            acc /= (double)count;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++)
+            df__window_set(col, g->rows[i], exact ? (const void *)&iacc : (const void *)&acc);
+    }
+    return col;
+}
+
 /* 1 for the first value of the group in sorted order; equal values share a rank. */
 static void *df__window_rank(const void *src, df_order order, const df__groups *g, size_t n)
 {
@@ -8533,11 +8941,13 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
         src = df->cols[at];
     }
 
+    bool grouped = spec.op >= DF_WIN_GROUP_SUM;
     bool needs_number = spec.op <= DF_WIN_MAX || spec.op == DF_WIN_ROLLING_SUM
-                     || spec.op == DF_WIN_ROLLING_MEAN;
+                     || spec.op == DF_WIN_ROLLING_MEAN || grouped;
     bool adds = spec.op == DF_WIN_SUM || spec.op == DF_WIN_ROLLING_SUM
-             || spec.op == DF_WIN_ROLLING_MEAN;
-    if ((unsigned)spec.op > DF_WIN_ROLLING_MEAN
+             || spec.op == DF_WIN_ROLLING_MEAN || spec.op == DF_WIN_GROUP_SUM
+             || spec.op == DF_WIN_GROUP_MEAN;
+    if ((unsigned)spec.op > DF_WIN_GROUP_MAX
         || (needs_number && !df__col_is_num(src))
         || (adds && df__hdr(src)->time_kind)
         || ((spec.op == DF_WIN_ROLLING_SUM || spec.op == DF_WIN_ROLLING_MEAN) && spec.n == 0)) {
@@ -8562,6 +8972,12 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
         case DF_WIN_ROLLING_SUM:
         case DF_WIN_ROLLING_MEAN:
             col = df__window_rolling(src, spec.op, spec.n, &g, n);
+            break;
+        case DF_WIN_GROUP_SUM:
+        case DF_WIN_GROUP_MEAN:
+        case DF_WIN_GROUP_MIN:
+        case DF_WIN_GROUP_MAX:
+            col = df__window_group(src, spec.op, &g, n);
             break;
         case DF_WIN_RANK:
             col = df__window_rank(src, spec.order, &g, n);

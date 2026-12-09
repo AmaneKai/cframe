@@ -163,4 +163,39 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
                  (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
 }
 
+/* Put sep between groups of three digits of the whole part of a number. */
+static inline void df__group_digits(char *buf, size_t cap, char sep)
+{
+    size_t first = buf[0] == '-' ? 1 : 0, end = first;
+    while (buf[end] >= '0' && buf[end] <= '9')
+        end++;
+    if (!sep || end - first <= 3)
+        return;
+
+    size_t len = strlen(buf), extra = (end - first - 1) / 3;
+    if (len + extra + 1 > cap)
+        return;
+
+    memmove(buf + end + extra, buf + end, len - end + 1);
+    size_t from = end, to = end + extra, run = 0;
+    while (from > first) {
+        buf[--to] = buf[--from];
+        if (++run % 3 == 0 && from > first)
+            buf[--to] = sep;
+    }
+}
+
+/* A float with a chosen number of decimals: places < 0 means none. Very large
+ * values keep the short exponent form. */
+static inline void df__format_fixed(char *buf, size_t cap, double v, int places, char sep)
+{
+    if (!(v - v == 0) || v >= 1e15 || v <= -1e15) {
+        snprintf(buf, cap, "%.6g", v);
+        return;
+    }
+    places = places < 0 ? 0 : places > 17 ? 17 : places;
+    snprintf(buf, cap, "%.*f", places, v);
+    df__group_digits(buf, cap, sep);
+}
+
 #endif  /* DF_INTERNAL_H */

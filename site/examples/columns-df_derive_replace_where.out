@@ -1,0 +1,9 @@
++-------+---------+
+| city  |   sales |
++-------+---------+
+| Tokyo | 1234567 |
+| Osaka |    NULL |
+| Tokyo |    NULL |
+| Osaka |      40 |
++-------+---------+
+[4 rows x 2 cols]

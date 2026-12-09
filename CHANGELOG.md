@@ -16,6 +16,10 @@ The first release. The API can still change.
 - Top-N rows, appending, and window functions.
 - Reading files in parts, and filtering while reading.
 - Smaller CSV column types: int8, int16, int32 and float.
+- Output options: decimals, digit grouping, delimiter and quoting, for files and printing.
+- Optionally read a value that does not fit its type as null.
+- Replace a column in place, fill nulls from another column, round, and group-wide values.
+- Distinct counts, column types, and marking your own failures.
 - One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.

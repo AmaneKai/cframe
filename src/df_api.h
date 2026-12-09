@@ -54,12 +54,14 @@
  *
  *  6. WHAT IS HERE
  *     Make       df_new df_from df_series df_push df_add df_derive df_append
- *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts] df_write_csv
+ *                df_replace df_derive_replace df_set_failed
+ *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
+ *                df_write_csv[_opts]; print with df_print[_with]
  *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
  *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
- *     Nulls      df_is_null df_set_null df_fill_null df_drop_nulls
+ *     Nulls      df_is_null df_set_null df_fill_null df_fill_null_from df_drop_nulls
  *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
  *                df_summarize df_groupby df_join df_join_on
  *     Text/dates df_str_trim/lower/upper df_parse_time df_year ... df_weekday
@@ -152,6 +154,10 @@ DF_API const char *df_error(void);
 /* False if df is NULL, or if any change to it has failed. The mark never
  * clears, so you can run several steps and check once at the end. */
 DF_API bool   df_ok(const df_t *df);
+
+/* Mark df as failed, with your message for df_error. For your own functions that
+ * check their input, so that one df_ok covers them too. */
+DF_API void   df_set_failed(df_t *df, const char *message);
 
 /* ==================== Threads ==================== */
 
@@ -256,6 +262,7 @@ typedef struct {
     bool                   infer_quoted; /* find number types in quoted fields too */
     bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
     const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
+    bool                   bad_as_null;  /* a value that does not fit its given type is null */
 } df_csv_opts;
 
 /* Lists for the options and for the multi-column functions. */
@@ -269,6 +276,23 @@ DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts
 
 /* False on failure; the file can then be incomplete. */
 DF_API bool   df_write_csv(const df_t *df, const char *path);
+
+typedef enum {
+    DF_QUOTE_TYPED,       /* also quote text that would read back as a number or null */
+    DF_QUOTE_NEEDED,      /* only text with the delimiter, a quote or a line break */
+    DF_QUOTE_ALL          /* every string */
+} df_quote;
+
+/* Every field is optional. A file written with decimals or separators does not
+ * read back as the same values. */
+typedef struct {
+    char     delim;           /* default ',' */
+    int      float_decimals;  /* 0: exact; n: that many places; -1: whole numbers */
+    char     thousands_sep;   /* such as ',': groups the digits of numbers */
+    df_quote quote;
+} df_write_opts;
+
+DF_API bool   df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
 
 /* Parquet: flat columns, uncompressed or Snappy (not Zstd, which polars writes
  * by default). Columns keep their width: read an int32 column as int32_t. */
@@ -329,6 +353,21 @@ DF_API size_t df_nrows(const df_t *df);
 
 /* Print the first max_rows rows; 0 prints all of them. */
 DF_API void   df_print(const df_t *df, size_t max_rows);
+
+typedef struct {
+    size_t max_rows;        /* 0 prints all */
+    int    float_decimals;  /* 0: the usual two; n: that many places; -1: whole numbers */
+    char   thousands_sep;   /* such as ',' */
+} df_print_opts;
+
+DF_API void   df_print_with(const df_t *df, df_print_opts opts);
+
+/* The element type of the column at idx, or DF_T_OTHER if there is none. A date
+ * column is DF_T_INT64. Compare 64-bit columns with these two names: int64_t is
+ * "long" on one system and "long long" on another. */
+DF_API df_type df_col_type(const df_t *df, size_t idx);
+#define DF_T_INT64  df__type((int64_t)0)
+#define DF_T_UINT64 df__type((uint64_t)0)
 
 /* ==================== Change values ==================== */
 
@@ -462,6 +501,37 @@ DF_API bool   df_shrink(df_t *df);
 
 DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
 
+/* Put a new column in the place of an existing one, which is freed. Its type can
+ * differ. df then owns col; on failure it is still yours. */
+#define df_replace(df, name, col) \
+    df__replace_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
+                    df__type(df__elem(col)))
+
+/* df_derive onto an existing column. expr can read the old values; your pointer
+ * to the old column is invalid afterwards. */
+#define df_derive_replace_where(df, name, T, i, cond, expr) \
+    do { \
+        size_t _df_n = df_nrows(df); \
+        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
+        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) \
+            _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
+        if (_df_ok) _df_ok = df_replace((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+    } while (0)
+
+#define df_derive_replace(df, name, T, i, expr) \
+    df_derive_replace_where(df, name, T, i, true, expr)
+
+/* Where `target` is null, take the value of `source` in the same row. The types
+ * must be equal, or target a float column and source numeric. */
+DF_API bool   df_fill_null_from(df_t *df, const char *target, const char *source);
+
+/* Round every float and double column to this many decimals; halves go away
+ * from zero. */
+DF_API bool   df_round(df_t *df, int decimals);
+
 /* ==================== Statistics ==================== */
 
 /* Nulls and NaN are skipped. For a column that is not numeric, the sum is 0 and
@@ -493,7 +563,8 @@ typedef enum {
     DF_AGG_SUM_INT,
     DF_AGG_MIN_INT,
     DF_AGG_MAX_INT,
-    DF_AGG_MEDIAN
+    DF_AGG_MEDIAN,
+    DF_AGG_NUNIQUE
 } df_agg_op;
 
 typedef struct {
@@ -514,6 +585,9 @@ typedef struct {
 #define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
 #define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
 #define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
+/* The number of different values that are not null. For the share of rows that
+ * pass a test, take df_mean of a bool column: the result is from 0 to 1. */
+#define df_nunique(col, alias)   ((df_agg){ (col), DF_AGG_NUNIQUE, (alias) })
 
 /* Group by one or more columns into a new dataframe that you free; df does not
  * change. NULL on failure. Groups keep the order of first appearance, and null
@@ -552,7 +626,8 @@ DF_API df_t  *df_join(const df_t *left, const df_t *right,
 typedef enum {
     DF_WIN_SUM, DF_WIN_MIN, DF_WIN_MAX,
     DF_WIN_ROW_NUMBER, DF_WIN_RANK, DF_WIN_LAG, DF_WIN_LEAD,
-    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN
+    DF_WIN_ROLLING_SUM, DF_WIN_ROLLING_MEAN,
+    DF_WIN_GROUP_SUM, DF_WIN_GROUP_MEAN, DF_WIN_GROUP_MIN, DF_WIN_GROUP_MAX
 } df_window_op;
 
 typedef struct {
@@ -571,6 +646,11 @@ typedef struct {
 #define df_lead(col, k)        ((df_window_spec){ DF_WIN_LEAD, (col), (k), DF_ASC })
 #define df_rolling_sum(col, w) ((df_window_spec){ DF_WIN_ROLLING_SUM, (col), (w), DF_ASC })
 #define df_rolling_mean(col, w) ((df_window_spec){ DF_WIN_ROLLING_MEAN, (col), (w), DF_ASC })
+/* One value for the whole group, put on every row of it (also on null rows). */
+#define df_group_sum(col)      ((df_window_spec){ DF_WIN_GROUP_SUM, (col), 0, DF_ASC })
+#define df_group_mean(col)     ((df_window_spec){ DF_WIN_GROUP_MEAN, (col), 0, DF_ASC })
+#define df_group_min(col)      ((df_window_spec){ DF_WIN_GROUP_MIN, (col), 0, DF_ASC })
+#define df_group_max(col)      ((df_window_spec){ DF_WIN_GROUP_MAX, (col), 0, DF_ASC })
 
 /* Add the column `name`. `by` lists the group columns with DF_COLS, or is NULL
  * for one group. Nulls and NaN give null and are not counted. False on failure. */
@@ -670,6 +750,9 @@ DF_API bool   df__fill_commit(void *col, const char *val_text);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
+
+/* Replace a column */
+DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 
 /* Group and join */
 DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);

@@ -6,6 +6,7 @@ Two functions report what went wrong.
 |---|---|
 | [`df_error`](man/df_error.md) | returns a message about the latest failure in this thread |
 | [`df_ok`](man/df_ok.md) | returns `false` if any change to the dataframe failed |
+| [`df_set_failed`](man/df_set_failed.md) | marks a dataframe as failed with your message |
 
 ## Mistakes that stop the program
 

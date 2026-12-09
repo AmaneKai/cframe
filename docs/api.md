@@ -768,6 +768,28 @@ With `where` or `df_chunks_csv`, CFrames first reads a CSV file once to find the
 Give every loaded column a type in `types` to skip that read.
 `df_chunks_parquet` returns one row group at a time, and skips groups that cannot match.
 
+## Output, messy input and replacing
+
+```c
+df_write_csv_opts(df, "out.csv", (df_write_opts){
+    .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED });
+df_print_with(df, (df_print_opts){ .float_decimals = 2, .thousands_sep = ',' });
+
+df_t *in = df_read_csv_opts("in.csv", (df_csv_opts){
+    .types = DF_TYPES({"price", DF_CSV_FLOAT}), .bad_as_null = true });
+
+char **raw = df_col(df, "price", char *);
+df_derive_replace(df, "price", double, i, raw[i] ? strtod(raw[i], NULL) : 0);
+
+df_window(df, "avg", df_group_mean("lat"), DF_COLS("province"));
+df_fill_null_from(df, "lat", "avg");
+df_round(df, 2);
+```
+
+Also: `df_replace`, `df_nunique`, `df_group_sum`, `df_group_min`, `df_group_max`,
+`df_col_type` (with `DF_T_INT64` and `DF_T_UINT64`) and `df_set_failed`.
+For the share of rows that pass a test, take `df_mean` of a `bool` column.
+
 ## Memory and ownership
 
 | Object | Who frees it |

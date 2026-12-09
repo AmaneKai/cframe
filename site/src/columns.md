@@ -12,3 +12,6 @@ A name can be used once. On failure, `df_ok` returns `false` after that.
 | [`df_select`](man/df_select.md) | keeps only the named columns, in your order |
 | [`df_drop`](man/df_drop.md) | removes the named columns |
 | [`df_rename`](man/df_rename.md) | changes the name of one column |
+| [`df_replace`](man/df_replace.md) | puts a new column in the place of an old one |
+| [`df_derive_replace`](man/df_derive_replace.md) | computes new values for an existing column |
+| [`df_derive_replace_where`](man/df_derive_replace_where.md) | computes new values for an existing column, with nulls where a condition is false |

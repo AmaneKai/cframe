@@ -13,3 +13,5 @@ These functions and macros get information from dataframes and columns.
 | [`df_col_name`](man/df_col_name.md) | returns the name of a column |
 | [`df_is_null`](man/df_is_null.md) | returns `true` if row `i` is null |
 | [`df_print`](man/df_print.md) | prints a table |
+| [`df_print_with`](man/df_print_with.md) | prints a table with your number format |
+| [`df_col_type`](man/df_col_type.md) | returns the element type of a column |

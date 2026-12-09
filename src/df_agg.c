@@ -975,10 +975,41 @@ static bool df__acc_median(df__acc *accs, size_t ngroups, const void *src,
     return true;
 }
 
+/* Group by the keys and the value together: each such group is one distinct
+ * value inside one group. */
+static bool df__acc_nunique(df__acc *accs, void *const *keys, size_t nkeys, const void *src,
+                            const size_t *row_gid, size_t nrows)
+{
+    void **both = (void **)DF_MALLOC((nkeys + 1) * sizeof(void *));
+    size_t *pair = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    size_t *rep = (size_t *)DF_MALLOC(nrows * sizeof(size_t));
+    size_t npairs = 0;
+    bool ok = both && pair && rep;
+
+    if (ok) {
+        memcpy(both, keys, nkeys * sizeof(void *));
+        both[nkeys] = (void *)src;
+        ok = df__group_rows(both, nkeys + 1, nrows, pair, rep, &npairs);
+    }
+    for (size_t p = 0; ok && p < npairs; p++) {
+        size_t r = rep[p];
+        if (!df_is_null(src, r))
+            accs[row_gid[r]].count++;
+    }
+    if (!ok)
+        df__set_error("out of memory");
+
+    DF_FREE(both);
+    DF_FREE(pair);
+    DF_FREE(rep);
+    return ok;
+}
+
 static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ngroups,
                                const void *src)
 {
-    bool is_i64 = agg->op == DF_AGG_COUNT || df__agg_is_int(agg->op);
+    bool counts = agg->op == DF_AGG_COUNT || agg->op == DF_AGG_NUNIQUE;
+    bool is_i64 = counts || df__agg_is_int(agg->op);
     size_t esz = is_i64 ? sizeof(int64_t) : sizeof(double);
 
     void *col = df__col_grow(NULL, ngroups, esz);
@@ -992,7 +1023,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
         h->time_kind = df__hdr(src)->time_kind;
 
     for (size_t g = 0; g < ngroups; g++) {
-        bool empty = accs[g].count == 0 && agg->op != DF_AGG_COUNT
+        bool empty = accs[g].count == 0 && !counts
                   && agg->op != DF_AGG_SUM && agg->op != DF_AGG_SUM_INT;
         if (empty) {
             void *next = df__col_push_null(col, esz);
@@ -1006,7 +1037,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
 
         /* The column has room for every group, so it does not move here. */
         size_t at = df__hdr(col)->len++;
-        if (agg->op == DF_AGG_COUNT)
+        if (counts)
             ((int64_t *)col)[at] = (int64_t)accs[g].count;
         else if (is_i64)
             ((int64_t *)col)[at] = accs[g].exact;
@@ -1048,13 +1079,18 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
         }
         if (aggs[a].op == DF_AGG_COUNT && !aggs[a].col)
             continue;
+        if ((unsigned)aggs[a].op > DF_AGG_NUNIQUE) {
+            df__set_error("group by: unknown aggregation");
+            return false;
+        }
 
         size_t ci = df__agg_find_col(df, aggs[a].col);
         if (ci == SIZE_MAX) {
             df__set_error("group by: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
             return false;
         }
-        if (aggs[a].op != DF_AGG_COUNT && !df__col_is_num(df->cols[ci])) {
+        if (aggs[a].op != DF_AGG_COUNT && aggs[a].op != DF_AGG_NUNIQUE
+            && !df__col_is_num(df->cols[ci])) {
             df__set_error("group by: column '%s' is not numeric", aggs[a].col);
             return false;
         }
@@ -1121,10 +1157,15 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
             if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
             if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
         }
-        if (ngroups > 0 && !(agg.op == DF_AGG_MEDIAN
-                             ? df__acc_median(cur, ngroups, src, row_gid, nrows)
-                             : df__acc_column(cur, &agg, src, row_gid, nrows)))
-            goto done;
+        if (ngroups > 0) {
+            bool done_ok = agg.op == DF_AGG_MEDIAN
+                         ? df__acc_median(cur, ngroups, src, row_gid, nrows)
+                         : agg.op == DF_AGG_NUNIQUE
+                         ? df__acc_nunique(cur, keycols, nkeys, src, row_gid, nrows)
+                         : df__acc_column(cur, &agg, src, row_gid, nrows);
+            if (!done_ok)
+                goto done;
+        }
 
         out[nkeys + a] = df__agg_build_col(&agg, cur, ngroups, src);
         if (!out[nkeys + a]) 
@@ -1490,4 +1531,86 @@ DF_API df_t *df_join(const df_t *left, const df_t *right,
 {
     const char *keys[] = { key_col, NULL };
     return df__join_on(left, right, keys, how);
+}
+
+DF_API bool df_fill_null_from(df_t *df, const char *target, const char *source)
+{
+    size_t t = df__agg_find_col(df, target), s = df__agg_find_col(df, source);
+    if (t == SIZE_MAX || s == SIZE_MAX) {
+        df__set_error("df_fill_null_from: no column '%s'",
+                      t == SIZE_MAX ? (target ? target : "(null)") : (source ? source : "(null)"));
+        df__fail(df);
+        return false;
+    }
+
+    void *to = df->cols[t];
+    const void *from = df->cols[s];
+    df_col_hdr *h = df__hdr(to);
+    const df_col_hdr *fh = df__hdr(from);
+    bool same = h->type == fh->type && h->elem_size == fh->elem_size
+             && h->own_ptrs == fh->own_ptrs && h->time_kind == fh->time_kind;
+    bool to_float = h->is_flt && df__col_is_num(from) && !fh->time_kind;
+    if (!same && !to_float) {
+        df__set_error("df_fill_null_from: '%s' and '%s' have different types", target, source);
+        df__fail(df);
+        return false;
+    }
+
+    for (size_t r = 0; h->null_count && r < h->len; r++) {
+        if (!df_is_null(to, r) || df_is_null(from, r))
+            continue;
+
+        char *out = (char *)to + r * h->elem_size;
+        if (h->own_ptrs) {
+            *(char **)out = df__str_retain(((char *const *)from)[r]);
+        } else if (same) {
+            memcpy(out, (const char *)from + r * h->elem_size, h->elem_size);
+        } else if (h->elem_size == 8) {
+            *(double *)(void *)out = df__col_val_f64(from, r);
+        } else {
+            *(float *)(void *)out = (float)df__col_val_f64(from, r);
+        }
+        h->valid[r] = 1;
+        h->null_count--;
+    }
+    return true;
+}
+
+DF_API bool df_round(df_t *df, int decimals)
+{
+    if (!df || decimals < 0 || decimals > 15) {
+        df__set_error("df_round: needs a dataframe and 0 to 15 decimals");
+        df__fail(df);
+        return false;
+    }
+
+    double scale = 1.0;
+    for (int i = 0; i < decimals; i++)
+        scale *= 10.0;
+
+    for (size_t c = 0; c < df->ncols; c++) {
+        const df_col_hdr *h = df__hdr(df->cols[c]);
+        if (!h->is_flt)
+            continue;
+
+        for (size_t r = 0; r < h->len; r++) {
+            if (df_is_null(df->cols[c], r))
+                continue;
+            double v = df__col_val_f64(df->cols[c], r);
+            double x = v * scale;
+            /* Above 2^52 a double has no decimals left; NaN and inf stay. */
+            if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+                continue;
+
+            double whole = (double)(int64_t)x, part = x - whole;
+            if (part >= 0.5) whole += 1;
+            if (part <= -0.5) whole -= 1;
+
+            if (h->elem_size == 8)
+                ((double *)df->cols[c])[r] = whole / scale;
+            else
+                ((float *)df->cols[c])[r] = (float)(whole / scale);
+        }
+    }
+    return true;
 }

@@ -181,6 +181,47 @@ static void *df__window_rolling(const void *src, df_window_op op, size_t size,
     return col;
 }
 
+/* The sum, mean, minimum or maximum of the whole group, on each of its rows. */
+static void *df__window_group(const void *src, df_window_op op, const df__groups *g, size_t n)
+{
+    bool pick = op == DF_WIN_GROUP_MIN || op == DF_WIN_GROUP_MAX;
+    bool exact = pick && df__col_is_int(src);
+    void *col = exact ? df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false)
+                      : df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
+    if (!col)
+        return NULL;
+    if (pick)
+        df__hdr(col)->time_kind = df__hdr(src)->time_kind;
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        double acc = 0.0, x;
+        int64_t iacc = 0, v = 0;
+        size_t count = 0;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            size_t r = g->rows[i];
+            if (!df__window_value(src, r, &x))
+                continue;
+            if (!pick)
+                acc += x;
+            else if (!count || (op == DF_WIN_GROUP_MIN ? x < acc : x > acc))
+                acc = x;
+            if (exact && df__col_val_i64(src, r, &v)
+                && (!count || (op == DF_WIN_GROUP_MIN ? v < iacc : v > iacc)))
+                iacc = v;
+            count++;
+        }
+        if (!count)
+            continue;                              /* the rows stay null */
+        if (op == DF_WIN_GROUP_MEAN)
+            acc /= (double)count;
+
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++)
+            df__window_set(col, g->rows[i], exact ? (const void *)&iacc : (const void *)&acc);
+    }
+    return col;
+}
+
 /* 1 for the first value of the group in sorted order; equal values share a rank. */
 static void *df__window_rank(const void *src, df_order order, const df__groups *g, size_t n)
 {
@@ -271,11 +312,13 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
         src = df->cols[at];
     }
 
+    bool grouped = spec.op >= DF_WIN_GROUP_SUM;
     bool needs_number = spec.op <= DF_WIN_MAX || spec.op == DF_WIN_ROLLING_SUM
-                     || spec.op == DF_WIN_ROLLING_MEAN;
+                     || spec.op == DF_WIN_ROLLING_MEAN || grouped;
     bool adds = spec.op == DF_WIN_SUM || spec.op == DF_WIN_ROLLING_SUM
-             || spec.op == DF_WIN_ROLLING_MEAN;
-    if ((unsigned)spec.op > DF_WIN_ROLLING_MEAN
+             || spec.op == DF_WIN_ROLLING_MEAN || spec.op == DF_WIN_GROUP_SUM
+             || spec.op == DF_WIN_GROUP_MEAN;
+    if ((unsigned)spec.op > DF_WIN_GROUP_MAX
         || (needs_number && !df__col_is_num(src))
         || (adds && df__hdr(src)->time_kind)
         || ((spec.op == DF_WIN_ROLLING_SUM || spec.op == DF_WIN_ROLLING_MEAN) && spec.n == 0)) {
@@ -300,6 +343,12 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
         case DF_WIN_ROLLING_SUM:
         case DF_WIN_ROLLING_MEAN:
             col = df__window_rolling(src, spec.op, spec.n, &g, n);
+            break;
+        case DF_WIN_GROUP_SUM:
+        case DF_WIN_GROUP_MEAN:
+        case DF_WIN_GROUP_MIN:
+        case DF_WIN_GROUP_MAX:
+            col = df__window_group(src, spec.op, &g, n);
             break;
         case DF_WIN_RANK:
             col = df__window_rank(src, spec.order, &g, n);

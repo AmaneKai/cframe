@@ -2031,6 +2031,136 @@ static void test_where_and_chunks(void)
     }
 }
 
+static char *file_text(const char *path)
+{
+    static char text[512];
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    text[n] = '\0';
+    fclose(f);
+    remove(path);
+    return text;
+}
+
+static void test_write_options(void)
+{
+    const char *path = "build_test_opts.csv";
+    df_t *df = df_from(df_series("s", char *, "274.59", "a;b", "plain"),
+                       df_series("x", double, 1234567.891, -1000.0, 0.5),
+                       df_series("n", int, 1000000, -5, DF_NULL));
+
+    assert(df_write_csv_opts(df, path, (df_write_opts){ .quote = DF_QUOTE_NEEDED }));
+    assert(strcmp(file_text(path), "s,x,n\n274.59,1234567.891,1000000\na;b,-1000.0,-5\nplain,0.5,\n") == 0);
+
+    assert(df_write_csv_opts(df, path, (df_write_opts){
+        .delim = ';', .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED }));
+    assert(strcmp(file_text(path), "s;x;n\n274.59;1,234,567.89;1,000,000\n\"a;b\";-1,000.00;-5\nplain;0.50;\n") == 0);
+
+    /* A separator equal to the delimiter makes the number quoted. */
+    assert(df_write_csv_opts(df, path, (df_write_opts){ .float_decimals = -1, .thousands_sep = ',' }));
+    assert(strstr(file_text(path), "\"274.59\",\"1,234,568\",\"1,000,000\""));
+
+    assert(df_write_csv_opts(df, path, (df_write_opts){ .quote = DF_QUOTE_ALL }));
+    assert(strstr(file_text(path), "\"plain\",0.5,"));
+    assert(!df_write_csv_opts(df, path, (df_write_opts){ .delim = '"' }));
+
+    capture_begin();
+    df_print_with(df, (df_print_opts){ .float_decimals = 1, .thousands_sep = ',' });
+    char out[2048];
+    capture_end(out, sizeof(out));
+    assert(strstr(out, "1,234,567.9") && strstr(out, "1,000,000") && strstr(out, "-1,000.0"));
+    df_free(df);
+}
+
+static void test_bad_as_null(void)
+{
+    df_csv_opts o = { .types = DF_TYPES({"x", DF_CSV_FLOAT}, {"n", DF_CSV_INT8},
+                                        {"d", DF_CSV_DATE}) };
+    const char *text = "x,n,d\n1.5,2,2021-02-28\noops,300,2021-02-30\n3,x,\n";
+    assert(!csv_opts_of(text, o));
+    o.bad_as_null = true;
+    df_t *df = csv_opts_of(text, o);
+    assert(df && df_nrows(df) == 3);
+    assert(df_null_count(df_col(df, "x", double)) == 1 && df_col(df, "x", double)[2] == 3);
+    assert(df_null_count(df_col(df, "n", int8_t)) == 2);
+    assert(df_null_count(df_col(df, "d", int64_t)) == 2);
+    df_free(df);
+}
+
+static void test_replace_fill_round(void)
+{
+    df_t *df = df_from(df_series("a", char *, "1", "2"), df_series("b", int, 10, 20),
+                       df_series("c", int, 7, 8));
+    char **a = df_col(df, "a", char *);
+    df_derive_replace(df, "a", double, i, strtod(a[i], NULL) * 2);
+    assert(df_ok(df) && df->ncols == 3 && df_col_at(df, 0, double));       /* same place */
+    assert(df_col(df, "a", double)[1] == 4);
+
+    int *b = df_col(df, "b", int);
+    df_derive_replace_where(df, "b", int, i, b[i] > 10, b[i]);
+    assert(df_is_null(df_col(df, "b", int), 0) && df_col(df, "b", int)[1] == 20);
+
+    int *x = df_series("x", int, 1);
+    assert(!df_replace(df, "b", x) && strstr(df_error(), "rows"));
+    assert(!df_replace(df, "zz", x) && strstr(df_error(), "zz"));
+    df_col_free(x);
+    df_free(df);
+
+    df = df_from(df_series("lat", double, 1.0, DF_NULL, 3.0, DF_NULL),
+                 df_series("prov", char *, "a", "a", "a", "b"));
+    assert(df_window(df, "avg", df_group_mean("lat"), DF_COLS("prov")));
+    assert(df_col(df, "avg", double)[1] == 2.0 && df_is_null(df_col(df, "avg", double), 3));
+    assert(df_window(df, "sum", df_group_sum("lat"), DF_COLS("prov")));
+    assert(df_window(df, "lo", df_group_min("lat"), NULL) && df_window(df, "hi", df_group_max("lat"), NULL));
+    assert(df_col(df, "sum", double)[0] == 4 && df_col(df, "lo", double)[3] == 1
+           && df_col(df, "hi", double)[0] == 3);
+    assert(df_fill_null_from(df, "lat", "avg"));
+    assert(df_col(df, "lat", double)[1] == 2.0 && df_is_null(df_col(df, "lat", double), 3));
+    assert(df_null_count(df_col(df, "lat", double)) == 1);
+    assert(!df_fill_null_from(df, "prov", "avg") && strstr(df_error(), "types"));
+    df_free(df);
+
+    df = df_from(df_series("x", double, 2.345, -2.5, 1e300), df_series("f", float, 1.25f, 0, 0),
+                 df_series("n", int, 5, 6, 7));
+    assert(df_round(df, 0) && df_col(df, "x", double)[1] == -3 && df_col(df, "x", double)[2] == 1e300);
+    assert(df_col(df, "f", float)[0] == 1 && df_col(df, "n", int)[0] == 5);
+    assert(!df_round(df, -1));
+    df_free(df);
+}
+
+static void test_nunique_share_and_types(void)
+{
+    df_t *df = df_from(df_series("g", int, 1, 1, 1, 2, 2),
+                       df_series("v", char *, "a", "b", "a", DF_NULL, DF_NULL),
+                       df_series("big", bool, true, false, true, true, true));
+    df_t *s = df_summarize(df, DF_COLS("g"), df_nunique("v", "n"), df_mean("big", "share"));
+    assert(s && df_col(s, "n", int64_t)[0] == 2 && df_col(s, "n", int64_t)[1] == 0);
+    assert(df_col(s, "share", double)[0] > 0.66 && df_col(s, "share", double)[0] < 0.67);
+    assert(df_col(s, "share", double)[1] == 1.0);
+    df_free(s);
+
+    assert(df_col_type(df, 0) == DF_T_INT && df_col_type(df, 1) == DF_T_STR);
+    assert(df_col_type(df, 2) == DF_T_BOOL && df_col_type(df, 9) == DF_T_OTHER);
+    df_t *c = csv_of("n\n1\n");
+    assert(df_col_type(c, 0) == DF_T_INT64);
+    df_free(c);
+
+    assert(df_ok(df));
+    df_set_failed(df, "my check failed");
+    assert(!df_ok(df) && strcmp(df_error(), "my check failed") == 0);
+    df_set_failed(NULL, "nothing");
+
+    for (long k = 0; k < 25; k++) {
+        long blocks = live_blocks;
+        fail_after = k;
+        df_free(df_summarize(df, DF_COLS("g"), df_nunique("v", "n")));
+        fail_after = -1;
+        assert(live_blocks == blocks);
+    }
+    df_free(df);
+}
+
 int main(void)
 {
     char version[16];
@@ -2102,6 +2232,10 @@ int main(void)
     test_csv_narrow_types();
     test_window();
     test_where_and_chunks();
+    test_write_options();
+    test_bad_as_null();
+    test_replace_fill_round();
+    test_nunique_share_and_types();
     assert(live_blocks == 0);
     assert(live_blocks == 0);
 

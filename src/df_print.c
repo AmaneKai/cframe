@@ -67,7 +67,8 @@ static size_t df__u8_width(const char *s)
     return w;
 }
 
-static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t cap)
+static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t cap,
+                                const df_print_opts *o)
 {
     const df_col_hdr *h = df__hdr(col);
     if (r >= h->len || df_is_null(col, r))
@@ -88,10 +89,15 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
     if (h->is_flt) {
         double v = (h->elem_size == 8) ? *(const double *)p : (double)*(const float *)p;
         double mag = v < 0 ? -v : v;
+        if (o->float_decimals) {
+            df__format_fixed(num_buf, cap, v, o->float_decimals, o->thousands_sep);
+            return num_buf;
+        }
         /* %.2f of a huge value needs up to 312 characters: use %g instead.
          * %.2f also shows a small value as 0.00. */
         const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
         snprintf(num_buf, cap, fmt, v);
+        df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -102,6 +108,8 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
                      (h->elem_size == 2) ? *(const uint16_t *)p :
                                            *(const uint8_t  *)p;
         snprintf(num_buf, cap, "%llu", (unsigned long long)v);
+        if (h->type != DF_T_BOOL)
+            df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -111,6 +119,7 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
                     (h->elem_size == 2) ? *(const int16_t *)p :
                                           *(const int8_t  *)p;
         snprintf(num_buf, cap, "%lld", (long long)v);
+        df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
@@ -146,6 +155,12 @@ static void df__print_cell(const char *s, size_t width, bool right)
 
 DF_API void df_print(const df_t *df, size_t max_rows)
 {
+    df_print_with(df, (df_print_opts){ .max_rows = max_rows });
+}
+
+DF_API void df_print_with(const df_t *df, df_print_opts opts)
+{
+    size_t max_rows = opts.max_rows;
     if (!df || !df->ncols) {
         puts("[empty dataframe]");
         return;
@@ -156,7 +171,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
     df__col_meta *m = (df__col_meta *)DF_CALLOC(df->ncols, sizeof(df__col_meta));
     if (!m) return;
 
-    char num_buf[64];
+    char num_buf[96];
     for (size_t c = 0; c < df->ncols; c++) {
         const void *col  = df->cols[c];
         const char *name = df_col_name(col);
@@ -164,7 +179,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
         m[c].right = !df__hdr(col)->own_ptrs;
 
         for (size_t r = 0; r < show; r++) {
-            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf));
+            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &opts);
             size_t w = df__u8_width(s);
             if (w > m[c].width) m[c].width = w;
         }
@@ -180,7 +195,7 @@ DF_API void df_print(const df_t *df, size_t max_rows)
     for (size_t r = 0; r < show; r++) {
         putchar('|');
         for (size_t c = 0; c < df->ncols; c++) {
-            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf));
+            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &opts);
             df__print_cell(s, m[c].width, m[c].right);
         }
         putchar('\n');

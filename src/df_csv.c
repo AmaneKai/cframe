@@ -512,6 +512,7 @@ static bool df__parse_bool_span(const char *s, size_t len, bool *out)
 typedef struct {
     FILE  *fp;
     size_t n;
+    df_write_opts o;
     char   buf[65536];
 } df__out;
 
@@ -563,7 +564,7 @@ static void df__out_i64(df__out *w, int64_t v)
 static void df__csv_put_str(df__out *w, const char *s, bool force_quote)
 {
     if (!s) return;
-    if (!force_quote && !strpbrk(s, ",\"\r\n")) {
+    if (!force_quote && !strchr(s, w->o.delim) && !strpbrk(s, "\"\r\n")) {
         df__out_mem(w, s, strlen(s));
         return;
     }
@@ -646,14 +647,37 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
     const char *p = (const char *)col + r * h->elem_size;
 
     if (h->own_ptrs) {
-        df__csv_put_str(w, *(const char *const *)p,
-                        df__csv_looks_typed(*(const char *const *)p));
+        const char *s = *(const char *const *)p;
+        bool quote = w->o.quote == DF_QUOTE_ALL
+                  || (w->o.quote == DF_QUOTE_TYPED && df__csv_looks_typed(s));
+        df__csv_put_str(w, s, quote);
     } else if (h->time_kind) {
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
         df__out_mem(w, buf, strlen(buf));
-    } else if (h->is_flt) {
+    } else if (h->is_flt && !w->o.float_decimals && !w->o.thousands_sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
+    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->o.thousands_sep && df__is_int_size(h->elem_size)))) {
+        char buf[96];
+        double v = h->is_flt ? df__load_f64(p, h->elem_size) : 0;
+        if (h->is_flt && !w->o.float_decimals) {
+            /* The exact digits, then grouped. */
+            for (int d = 15; d <= 17; d++) {
+                snprintf(buf, sizeof(buf), "%.*g", d, v);
+                if (strtod(buf, NULL) == v)
+                    break;
+            }
+            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+        } else if (h->is_flt) {
+            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->o.thousands_sep);
+        } else {
+            if (h->is_uns)
+                snprintf(buf, sizeof(buf), "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
+            else
+                snprintf(buf, sizeof(buf), "%lld", (long long)df__load_i64(p, h->elem_size));
+            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+        }
+        df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
         df__out_u64(w, df__load_u64(p, h->elem_size), false);
     } else if (df__is_int_size(h->elem_size)) {
@@ -663,6 +687,18 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
 
 DF_API bool df_write_csv(const df_t *df, const char *path)
 {
+    return df_write_csv_opts(df, path, (df_write_opts){0});
+}
+
+DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
+{
+    if (!opts.delim)
+        opts.delim = ',';
+    if (opts.delim == '"' || opts.delim == '\n' || opts.delim == '\r'
+        || opts.thousands_sep == '"' || opts.thousands_sep == '\n' || opts.thousands_sep == '\r') {
+        df__set_error("df_write_csv: the delimiter or separator cannot be a quote or a line break");
+        return false;
+    }
     if (!df || !path || df->ncols == 0) {
         df__set_error("df_write_csv: nothing to write");
         return false;
@@ -675,6 +711,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     }
 
     w->n = 0;
+    w->o = opts;
     w->fp = fopen(path, "wb");
     if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));
@@ -683,7 +720,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     }
 
     for (size_t c = 0; c < df->ncols; c++) {
-        if (c > 0) df__out_c(w, ',');
+        if (c > 0) df__out_c(w, opts.delim);
         /* A lone empty name needs quotes: an empty line would be skipped. */
         const char *name = df_col_name(df->cols[c]);
         df__csv_put_str(w, name ? name : "", df->ncols == 1 && (!name || !*name));
@@ -693,7 +730,7 @@ DF_API bool df_write_csv(const df_t *df, const char *path)
     size_t nrows = df_nrows(df);
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < df->ncols; c++) {
-            if (c > 0) df__out_c(w, ',');
+            if (c > 0) df__out_c(w, opts.delim);
             df__csv_put_cell(w, df->cols[c], r);
         }
         df__out_c(w, '\n');
@@ -938,6 +975,12 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
     }
 
     if (!ok) {
+        if (pc->forced && o->bad_as_null) {
+            void *next = df__col_push_null(pc->col, esz);
+            if (!next) return false;
+            pc->col = next;
+            return true;
+        }
         *bad = true;
         return false;
     }

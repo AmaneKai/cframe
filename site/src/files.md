@@ -13,6 +13,7 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | [`DF_TYPES`](man/DF_TYPES.md) | sets the type of some columns |
 | [`df_read_csv_mem_opts`](man/df_read_csv_mem_opts.md) | reads CSV text in memory, with options |
 | [`df_write_csv`](man/df_write_csv.md) | writes a dataframe to a CSV file |
+| [`df_write_csv_opts`](man/df_write_csv_opts.md) | writes a CSV file in a chosen form |
 
 ## Options
 
@@ -27,6 +28,7 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | `skip_space` | Ignore spaces before each field. |
 | `infer_quoted` | Find number types in quoted fields too. |
 | `where` | Keep only rows that pass. Write it with `DF_WHERE`. |
+| `bad_as_null` | A value that does not fit its given type becomes a null. |
 | `drop_fraction` | Accept `12:00:00.123` and drop the fraction. |
 
 | Type | Column type | Accepts |

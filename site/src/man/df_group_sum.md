@@ -1,0 +1,47 @@
+# df_group_sum
+
+## NAME
+
+`df_group_sum` - puts the sum of a group on each of its rows
+
+## SYNOPSIS
+
+```c
+#include "df.h"
+
+df_window_spec df_group_sum(const char *col)
+```
+
+## DESCRIPTION
+
+`df_group_sum` puts the sum of a group on each of its rows.
+Rows with a null get it too.
+Pass it to `df_window`.
+
+| Argument | Meaning |
+|---|---|
+| `col` | The column to read. |
+
+## RETURN VALUE
+
+A description for `df_window`.
+
+## ERRORS
+
+This function does not report errors.
+
+## EXAMPLES
+
+```c
+{{#include ../../examples/window-df_group_sum.c}}
+```
+
+Output:
+
+```text
+{{#include ../../examples/window-df_group_sum.out}}
+```
+
+## SEE ALSO
+
+[Window functions](../window.md)
