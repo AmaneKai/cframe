@@ -54,7 +54,7 @@
  *
  *  6. WHAT IS HERE
  *     Make       df_new df_from df_series df_push df_add df_derive df_append
- *                df_replace df_derive_replace df_set_failed
+ *                df_replace df_derive_replace df_derive_format df_set_failed
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
  *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
@@ -288,8 +288,10 @@ typedef enum {
 typedef struct {
     char     delim;           /* default ',' */
     int      float_decimals;  /* 0: exact; n: that many places; -1: whole numbers */
-    char     thousands_sep;   /* such as ',': groups the digits of numbers */
+    char     thousands_sep;   /* such as ',': groups the digits of float columns */
     df_quote quote;
+    const char *const *group_cols;  /* DF_COLS(...): group exactly these columns,
+                                     * integers too, instead of the float ones */
 } df_write_opts;
 
 DF_API bool   df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
@@ -348,6 +350,11 @@ DF_API size_t df_nrows(const df_t *df);
  * column or it does not hold T, so check it before use. */
 #define df_col(df, name, T) \
     ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
+/* df_col, and mark df as failed if the column is missing or has another type.
+ * df_derive does nothing on a failed df, so fetch every column with this, then
+ * derive, then check df_ok once. */
+#define df_require_col(df, name, T) \
+    ((T *)df__col_require((df), (name), df__type(*(T *)0), sizeof(T)))
 #define df_col_at(df, idx, T) \
     ((T *)df__col_at((df), (idx), df__type(*(T *)0), sizeof(T)))
 
@@ -357,7 +364,8 @@ DF_API void   df_print(const df_t *df, size_t max_rows);
 typedef struct {
     size_t max_rows;        /* 0 prints all */
     int    float_decimals;  /* 0: the usual two; n: that many places; -1: whole numbers */
-    char   thousands_sep;   /* such as ',' */
+    char   thousands_sep;   /* such as ',': groups the digits of float columns */
+    const char *const *group_cols;  /* DF_COLS(...): group exactly these instead */
 } df_print_opts;
 
 DF_API void   df_print_with(const df_t *df, df_print_opts opts);
@@ -478,9 +486,10 @@ DF_API bool   df_shrink(df_t *df);
  * df_derive_where makes the row null where cond is false. */
 #define df_derive_where(df, name, T, i, cond, expr) \
     do { \
+        bool _df_ok = df_ok(df);   /* after a failure, expr is never evaluated */ \
         size_t _df_n = df_nrows(df); \
-        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
-        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
         if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
@@ -489,6 +498,31 @@ DF_API bool   df_shrink(df_t *df);
     } while (0)
 
 #define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+
+/* A new text column made with a printf format, for example
+ * df_derive_format(df, "label", i, "%d-%s", year[i], code[i]). Any length fits.
+ * A null number reads as 0 and a null string as NULL: use the _where form. */
+#define df_derive_format_where(df, name, i, cond, ...) \
+    do { \
+        df__text _df_text = { NULL, 0 }; \
+        bool _df_ok = df_ok(df); \
+        size_t _df_n = df_nrows(df); \
+        char **_df_new = _df_ok ? (char **)df__col_reserve(_df_n, sizeof(char *), DF_T_STR) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
+            if (cond) \
+                _df_ok = df__format(&_df_text, __VA_ARGS__) && df_push(_df_new, _df_text.p); \
+            else \
+                _df_ok = df_push_null(_df_new); \
+        } \
+        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+        df__text_free(&_df_text); \
+    } while (0)
+
+#define df_derive_format(df, name, i, ...) \
+    df_derive_format_where(df, name, i, true, __VA_ARGS__)
 
 /* Keep only these columns, in this order, or remove these columns. */
 #define df_select(df, ...) \
@@ -511,9 +545,10 @@ DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
  * to the old column is invalid afterwards. */
 #define df_derive_replace_where(df, name, T, i, cond, expr) \
     do { \
+        bool _df_ok = df_ok(df); \
         size_t _df_n = df_nrows(df); \
-        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
-        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
         if (_df_ok) _df_ok = df_replace((df), (name), _df_new); \
@@ -542,6 +577,11 @@ DF_API double df_col_min(const void *col);
 DF_API double df_col_max(const void *col);
 DF_API double df_col_std(const void *col);       /* sample: divides by n - 1 */
 DF_API double df_col_median(const void *col);
+
+/* The number of different values that are not null. 0 on failure. Unlike
+ * n_unique in Polars, null is not a value: add 1 if df_null_count(col) > 0 to
+ * get the Polars number. df_nunique counts the same way. */
+DF_API size_t df_col_nunique(const void *col);
 DF_API double df_col_quantile(const void *col, double q);   /* q from 0 to 1 */
 
 /* Exact results for integer columns; the double versions round above 2^53.
@@ -750,6 +790,15 @@ DF_API bool   df__fill_commit(void *col, const char *val_text);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
+
+/* A growing buffer for df_derive_format */
+typedef struct { char *p; size_t cap; } df__text;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+DF_API bool   df__format(df__text *t, const char *fmt, ...);
+DF_API void   df__text_free(df__text *t);
+DF_API void  *df__col_require(df_t *df, const char *name, df_type type, size_t elem_size);
 
 /* Replace a column */
 DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);

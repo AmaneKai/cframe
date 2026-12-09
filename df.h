@@ -88,7 +88,7 @@
  *
  *  6. WHAT IS HERE
  *     Make       df_new df_from df_series df_push df_add df_derive df_append
- *                df_replace df_derive_replace df_set_failed
+ *                df_replace df_derive_replace df_derive_format df_set_failed
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
  *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
@@ -322,8 +322,10 @@ typedef enum {
 typedef struct {
     char     delim;           /* default ',' */
     int      float_decimals;  /* 0: exact; n: that many places; -1: whole numbers */
-    char     thousands_sep;   /* such as ',': groups the digits of numbers */
+    char     thousands_sep;   /* such as ',': groups the digits of float columns */
     df_quote quote;
+    const char *const *group_cols;  /* DF_COLS(...): group exactly these columns,
+                                     * integers too, instead of the float ones */
 } df_write_opts;
 
 DF_API bool   df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
@@ -382,6 +384,11 @@ DF_API size_t df_nrows(const df_t *df);
  * column or it does not hold T, so check it before use. */
 #define df_col(df, name, T) \
     ((T *)df__col_find((df), (name), df__type(*(T *)0), sizeof(T)))
+/* df_col, and mark df as failed if the column is missing or has another type.
+ * df_derive does nothing on a failed df, so fetch every column with this, then
+ * derive, then check df_ok once. */
+#define df_require_col(df, name, T) \
+    ((T *)df__col_require((df), (name), df__type(*(T *)0), sizeof(T)))
 #define df_col_at(df, idx, T) \
     ((T *)df__col_at((df), (idx), df__type(*(T *)0), sizeof(T)))
 
@@ -391,7 +398,8 @@ DF_API void   df_print(const df_t *df, size_t max_rows);
 typedef struct {
     size_t max_rows;        /* 0 prints all */
     int    float_decimals;  /* 0: the usual two; n: that many places; -1: whole numbers */
-    char   thousands_sep;   /* such as ',' */
+    char   thousands_sep;   /* such as ',': groups the digits of float columns */
+    const char *const *group_cols;  /* DF_COLS(...): group exactly these instead */
 } df_print_opts;
 
 DF_API void   df_print_with(const df_t *df, df_print_opts opts);
@@ -512,9 +520,10 @@ DF_API bool   df_shrink(df_t *df);
  * df_derive_where makes the row null where cond is false. */
 #define df_derive_where(df, name, T, i, cond, expr) \
     do { \
+        bool _df_ok = df_ok(df);   /* after a failure, expr is never evaluated */ \
         size_t _df_n = df_nrows(df); \
-        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
-        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
         if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
@@ -523,6 +532,31 @@ DF_API bool   df_shrink(df_t *df);
     } while (0)
 
 #define df_derive(df, name, T, i, expr) df_derive_where(df, name, T, i, true, expr)
+
+/* A new text column made with a printf format, for example
+ * df_derive_format(df, "label", i, "%d-%s", year[i], code[i]). Any length fits.
+ * A null number reads as 0 and a null string as NULL: use the _where form. */
+#define df_derive_format_where(df, name, i, cond, ...) \
+    do { \
+        df__text _df_text = { NULL, 0 }; \
+        bool _df_ok = df_ok(df); \
+        size_t _df_n = df_nrows(df); \
+        char **_df_new = _df_ok ? (char **)df__col_reserve(_df_n, sizeof(char *), DF_T_STR) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
+        for (size_t i = 0; _df_ok && i < _df_n; i++) { \
+            if (cond) \
+                _df_ok = df__format(&_df_text, __VA_ARGS__) && df_push(_df_new, _df_text.p); \
+            else \
+                _df_ok = df_push_null(_df_new); \
+        } \
+        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
+        else df__fail(df); \
+        if (!_df_ok) df_col_free(_df_new); \
+        df__text_free(&_df_text); \
+    } while (0)
+
+#define df_derive_format(df, name, i, ...) \
+    df_derive_format_where(df, name, i, true, __VA_ARGS__)
 
 /* Keep only these columns, in this order, or remove these columns. */
 #define df_select(df, ...) \
@@ -545,9 +579,10 @@ DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
  * to the old column is invalid afterwards. */
 #define df_derive_replace_where(df, name, T, i, cond, expr) \
     do { \
+        bool _df_ok = df_ok(df); \
         size_t _df_n = df_nrows(df); \
-        T *_df_new = (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)); \
-        bool _df_ok = (df) != NULL && (_df_n == 0 || _df_new != NULL); \
+        T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
+        _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
         if (_df_ok) _df_ok = df_replace((df), (name), _df_new); \
@@ -576,6 +611,11 @@ DF_API double df_col_min(const void *col);
 DF_API double df_col_max(const void *col);
 DF_API double df_col_std(const void *col);       /* sample: divides by n - 1 */
 DF_API double df_col_median(const void *col);
+
+/* The number of different values that are not null. 0 on failure. Unlike
+ * n_unique in Polars, null is not a value: add 1 if df_null_count(col) > 0 to
+ * get the Polars number. df_nunique counts the same way. */
+DF_API size_t df_col_nunique(const void *col);
 DF_API double df_col_quantile(const void *col, double q);   /* q from 0 to 1 */
 
 /* Exact results for integer columns; the double versions round above 2^53.
@@ -785,6 +825,15 @@ DF_API bool   df__fill_commit(void *col, const char *val_text);
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
 
+/* A growing buffer for df_derive_format */
+typedef struct { char *p; size_t cap; } df__text;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+DF_API bool   df__format(df__text *t, const char *fmt, ...);
+DF_API void   df__text_free(df__text *t);
+DF_API void  *df__col_require(df_t *df, const char *name, df_type type, size_t elem_size);
+
 /* Replace a column */
 DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
 
@@ -809,6 +858,7 @@ DF_API df_t  *df__join_on(const df_t *left, const df_t *right,
 #include <string.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 #ifndef DF_PRIV
     # define DF_PRIV
@@ -964,6 +1014,22 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
     else
         snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
                  (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
+}
+
+/* Digit grouping applies to float columns, so that years and IDs stay whole,
+ * or to exactly the columns that the caller names. */
+static inline bool df__groups_digits(const void *col, const char *const *names)
+{
+    const df_col_hdr *h = df__hdr(col);
+    if (h->own_ptrs || h->time_kind || h->type == DF_T_BOOL)
+        return false;
+    if (!names)
+        return h->is_flt;
+    for (; *names; names++) {
+        if (h->name && strcmp(h->name, *names) == 0)
+            return true;
+    }
+    return false;
 }
 
 /* Put sep between groups of three digits of the whole part of a number. */
@@ -1822,6 +1888,45 @@ DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_si
     return df__col_checked(df->cols[idx], type, elem_size);
 }
 
+DF_API void *df__col_require(df_t *df, const char *name, df_type type, size_t elem_size)
+{
+    void *col = df__col_find(df, name, type, elem_size);
+    if (!col)
+        df__fail(df);
+    return col;
+}
+
+DF_API bool df__format(df__text *t, const char *fmt, ...)
+{
+    for (;;) {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(t->p, t->cap, fmt, ap);
+        va_end(ap);
+        if (n < 0) {
+            df__set_error("df_derive_format: bad format");
+            return false;
+        }
+        if ((size_t)n < t->cap)
+            return true;
+
+        char *p = (char *)DF_REALLOC(t->p, (size_t)n + 1);
+        if (!p) {
+            df__set_error("out of memory");
+            return false;
+        }
+        t->p = p;
+        t->cap = (size_t)n + 1;
+    }
+}
+
+DF_API void df__text_free(df__text *t)
+{
+    DF_FREE(t->p);
+    t->p = NULL;
+    t->cap = 0;
+}
+
 DF_API df_type df_col_type(const df_t *df, size_t idx)
 {
     if (!df || idx >= df->ncols) {
@@ -2449,8 +2554,11 @@ DF_API void df_print_with(const df_t *df, df_print_opts opts)
         m[c].width = df__u8_width(name ? name : "");
         m[c].right = !df__hdr(col)->own_ptrs;
 
+        df_print_opts one = opts;
+        if (!df__groups_digits(col, opts.group_cols))
+            one.thousands_sep = 0;
         for (size_t r = 0; r < show; r++) {
-            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &opts);
+            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &one);
             size_t w = df__u8_width(s);
             if (w > m[c].width) m[c].width = w;
         }
@@ -2466,7 +2574,10 @@ DF_API void df_print_with(const df_t *df, df_print_opts opts)
     for (size_t r = 0; r < show; r++) {
         putchar('|');
         for (size_t c = 0; c < df->ncols; c++) {
-            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &opts);
+            df_print_opts one = opts;
+            if (!df__groups_digits(df->cols[c], opts.group_cols))
+                one.thousands_sep = 0;
+            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &one);
             df__print_cell(s, m[c].width, m[c].right);
         }
         putchar('\n');
@@ -4196,6 +4307,7 @@ typedef struct {
     FILE  *fp;
     size_t n;
     df_write_opts o;
+    char   sep;             /* the thousands separator of the current column */
     char   buf[65536];
 } df__out;
 
@@ -4338,9 +4450,9 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
         df__out_mem(w, buf, strlen(buf));
-    } else if (h->is_flt && !w->o.float_decimals && !w->o.thousands_sep) {
+    } else if (h->is_flt && !w->o.float_decimals && !w->sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
-    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->o.thousands_sep && df__is_int_size(h->elem_size)))) {
+    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->sep && df__is_int_size(h->elem_size)))) {
         char buf[96];
         double v = h->is_flt ? df__load_f64(p, h->elem_size) : 0;
         if (h->is_flt && !w->o.float_decimals) {
@@ -4350,15 +4462,15 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
                 if (strtod(buf, NULL) == v)
                     break;
             }
-            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+            df__group_digits(buf, sizeof(buf), w->sep);
         } else if (h->is_flt) {
-            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->o.thousands_sep);
+            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->sep);
         } else {
             if (h->is_uns)
                 snprintf(buf, sizeof(buf), "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
             else
                 snprintf(buf, sizeof(buf), "%lld", (long long)df__load_i64(p, h->elem_size));
-            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+            df__group_digits(buf, sizeof(buf), w->sep);
         }
         df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
@@ -4387,11 +4499,29 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
         return false;
     }
 
+    for (const char *const *g = opts.group_cols; g && *g; g++) {
+        size_t c = 0;
+        for (; c < df->ncols; c++) {
+            const char *name = df_col_name(df->cols[c]);
+            if (name && strcmp(name, *g) == 0)
+                break;
+        }
+        if (c == df->ncols) {
+            df__set_error("df_write_csv: no column '%s' to group", *g);
+            return false;
+        }
+    }
+
     df__out *w = (df__out *)DF_MALLOC(sizeof(df__out));
-    if (!w) {
+    bool *grouped = (bool *)DF_MALLOC(df->ncols * sizeof(bool));
+    if (!w || !grouped) {
+        DF_FREE(w);
+        DF_FREE(grouped);
         df__set_error("df_write_csv: out of memory");
         return false;
     }
+    for (size_t c = 0; c < df->ncols; c++)
+        grouped[c] = opts.thousands_sep && df__groups_digits(df->cols[c], opts.group_cols);
 
     w->n = 0;
     w->o = opts;
@@ -4399,6 +4529,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));
         DF_FREE(w);
+        DF_FREE(grouped);
         return false;
     }
 
@@ -4414,6 +4545,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < df->ncols; c++) {
             if (c > 0) df__out_c(w, opts.delim);
+            w->sep = grouped[c] ? opts.thousands_sep : 0;
             df__csv_put_cell(w, df->cols[c], r);
         }
         df__out_c(w, '\n');
@@ -4423,6 +4555,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     bool ok = !ferror(w->fp);
     ok = fclose(w->fp) == 0 && ok;
     DF_FREE(w);
+    DF_FREE(grouped);
     if (!ok)
         df__set_error("df_write_csv: cannot write '%s'", path);
 
@@ -8618,6 +8751,7 @@ DF_API bool df_round(df_t *df, int decimals)
             double whole = (double)(int64_t)x, part = x - whole;
             if (part >= 0.5) whole += 1;
             if (part <= -0.5) whole -= 1;
+            if (whole == 0) whole = x * 0.0;        /* -0.001 rounds to -0.0, as round() does */
 
             if (h->elem_size == 8)
                 ((double *)df->cols[c])[r] = whole / scale;
@@ -8626,6 +8760,32 @@ DF_API bool df_round(df_t *df, int decimals)
         }
     }
     return true;
+}
+
+DF_API size_t df_col_nunique(const void *col)
+{
+    if (!col) {
+        df__set_error("df_col_nunique: no column");
+        return 0;
+    }
+
+    size_t n = df__hdr(col)->len, ngroups = 0, count = 0;
+    if (n == 0)
+        return 0;
+
+    void *key = (void *)col;
+    size_t *gid = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    size_t *rep = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    if (gid && rep && df__group_rows(&key, 1, n, gid, rep, &ngroups)) {
+        for (size_t g = 0; g < ngroups; g++)
+            count += !df_is_null(col, rep[g]);
+    } else {
+        df__set_error("df_col_nunique: out of memory");
+    }
+
+    DF_FREE(gid);
+    DF_FREE(rep);
+    return count;
 }
 
 /* ==================== df_window.c ==================== */

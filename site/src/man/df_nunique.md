@@ -32,6 +32,10 @@ An `int64_t` column.
 
 This function does not report errors.
 
+## CAVEATS
+
+Null is not counted. Polars `n_unique` counts null as one value.
+
 ## EXAMPLES
 
 ```c

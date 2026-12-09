@@ -27,6 +27,8 @@ Get your column pointer again afterwards.
 | `i` | A name for the row number. |
 | `expression` | The new value of one row. |
 
+It does nothing if the dataframe has already failed.
+
 ## RETURN VALUE
 
 Nothing. Check `df_ok`.

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 #ifndef DF_PRIV
     # define DF_PRIV
@@ -161,6 +162,22 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
     else
         snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
                  (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
+}
+
+/* Digit grouping applies to float columns, so that years and IDs stay whole,
+ * or to exactly the columns that the caller names. */
+static inline bool df__groups_digits(const void *col, const char *const *names)
+{
+    const df_col_hdr *h = df__hdr(col);
+    if (h->own_ptrs || h->time_kind || h->type == DF_T_BOOL)
+        return false;
+    if (!names)
+        return h->is_flt;
+    for (; *names; names++) {
+        if (h->name && strcmp(h->name, *names) == 0)
+            return true;
+    }
+    return false;
 }
 
 /* Put sep between groups of three digits of the whole part of a number. */

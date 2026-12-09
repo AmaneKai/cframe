@@ -16,3 +16,4 @@ For a column that is not numeric, the sum is 0 and the others are NaN.
 | [`df_col_min_int`](man/df_col_min_int.md) | returns the smallest value exactly |
 | [`df_col_max_int`](man/df_col_max_int.md) | returns the largest value exactly |
 | [`df_describe`](man/df_describe.md) | prints a summary of every column |
+| [`df_col_nunique`](man/df_col_nunique.md) | counts the different values of a column |

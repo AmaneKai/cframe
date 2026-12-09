@@ -15,3 +15,5 @@ A name can be used once. On failure, `df_ok` returns `false` after that.
 | [`df_replace`](man/df_replace.md) | puts a new column in the place of an old one |
 | [`df_derive_replace`](man/df_derive_replace.md) | computes new values for an existing column |
 | [`df_derive_replace_where`](man/df_derive_replace_where.md) | computes new values for an existing column, with nulls where a condition is false |
+| [`df_derive_format`](man/df_derive_format.md) | makes a text column with a printf format |
+| [`df_derive_format_where`](man/df_derive_format_where.md) | makes a text column with a printf format, with nulls where a condition is false |

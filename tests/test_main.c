@@ -2055,11 +2055,14 @@ static void test_write_options(void)
 
     assert(df_write_csv_opts(df, path, (df_write_opts){
         .delim = ';', .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED }));
-    assert(strcmp(file_text(path), "s;x;n\n274.59;1,234,567.89;1,000,000\n\"a;b\";-1,000.00;-5\nplain;0.50;\n") == 0);
+    assert(strcmp(file_text(path), "s;x;n\n274.59;1,234,567.89;1000000\n\"a;b\";-1,000.00;-5\nplain;0.50;\n") == 0);
 
     /* A separator equal to the delimiter makes the number quoted. */
     assert(df_write_csv_opts(df, path, (df_write_opts){ .float_decimals = -1, .thousands_sep = ',' }));
-    assert(strstr(file_text(path), "\"274.59\",\"1,234,568\",\"1,000,000\""));
+    assert(strstr(file_text(path), "\"274.59\",\"1,234,568\",1000000"));
+    assert(df_write_csv_opts(df, path, (df_write_opts){ .thousands_sep = ',',
+                                                        .group_cols = DF_COLS("n") }));
+    assert(strstr(file_text(path), "1234567.891,\"1,000,000\""));
 
     assert(df_write_csv_opts(df, path, (df_write_opts){ .quote = DF_QUOTE_ALL }));
     assert(strstr(file_text(path), "\"plain\",0.5,"));
@@ -2069,7 +2072,15 @@ static void test_write_options(void)
     df_print_with(df, (df_print_opts){ .float_decimals = 1, .thousands_sep = ',' });
     char out[2048];
     capture_end(out, sizeof(out));
-    assert(strstr(out, "1,234,567.9") && strstr(out, "1,000,000") && strstr(out, "-1,000.0"));
+    assert(strstr(out, "1,234,567.9") && strstr(out, "-1,000.0"));
+    assert(strstr(out, "1000000") && !strstr(out, "1,000,000"));    /* integers stay whole */
+
+    capture_begin();
+    df_print_with(df, (df_print_opts){ .thousands_sep = ',', .group_cols = DF_COLS("n") });
+    capture_end(out, sizeof(out));
+    assert(strstr(out, "1,000,000") && strstr(out, "1234567.89"));
+    assert(!df_write_csv_opts(df, path, (df_write_opts){ .thousands_sep = ',',
+                                                         .group_cols = DF_COLS("zz") }));
     df_free(df);
 }
 
@@ -2161,6 +2172,55 @@ static void test_nunique_share_and_types(void)
     df_free(df);
 }
 
+static void test_require_format_nunique(void)
+{
+    df_t *df = df_from(df_series("y", int, 2021, 2022), df_series("c", char *, "a", "b"),
+                       df_series("z", double, -0.001, -0.0));
+    int *y = df_require_col(df, "y", int);
+    char **c = df_require_col(df, "c", char *);
+    assert(y && c && df_ok(df));
+    df_derive_format(df, "label", i, "%d-%s", y[i], c[i]);
+    df_derive_format_where(df, "late", i, y[i] > 2021, "%0300d", y[i]);   /* longer than any buffer */
+    assert(df_ok(df) && strcmp(df_col(df, "label", char *)[1], "2022-b") == 0);
+    assert(df_is_null(df_col(df, "late", char *), 0) && strlen(df_col(df, "late", char *)[1]) == 300);
+
+    assert(df_round(df, 2));
+    double *z = df_col(df, "z", double);
+    assert(z[0] == 0 && 1 / z[0] < 0 && 1 / z[1] < 0);         /* the sign stays */
+
+    assert(df_col_nunique(c) == 2 && df_col_nunique(y) == 2 && df_col_nunique(z) == 1);
+    int *holes = df_series("h", int, 5, DF_NULL, 5, DF_NULL);
+    assert(df_col_nunique(holes) == 1 && df_col_nunique(NULL) == 0);
+    df_col_free(holes);
+
+    size_t cols = df->ncols;
+    double *missing = df_require_col(df, "nope", double);
+    assert(!missing && !df_ok(df) && strstr(df_error(), "nope"));
+    int evaluated = 0;
+    df_derive(df, "x", double, i, (evaluated++, missing[i]));  /* must not run */
+    df_derive_replace(df, "y", double, i, missing[i]);
+    df_derive_format(df, "t", i, "%f", missing[i]);
+    assert(evaluated == 0 && df->ncols == cols && strstr(df_error(), "nope"));
+    df_free(df);
+
+    df = df_from(df_series("y", int, 1));
+    assert(!df_require_col(df, "y", double) && !df_ok(df));    /* wrong type */
+    df_free(df);
+    assert(!df_require_col((df_t *)NULL, "y", int));
+
+    df = df_from(df_series("y", int, 1, 2));
+    for (long k = 0; k < 12; k++) {
+        long blocks = live_blocks;
+        df_t *d = df_from(df_series("y", int, 1, 2));
+        fail_after = k;
+        df_derive_format(d, "t", i, "%zu", i);
+        fail_after = -1;
+        df_free(d);
+        assert(live_blocks == blocks);
+    }
+    df_free(df);
+}
+
 int main(void)
 {
     char version[16];
@@ -2236,6 +2296,7 @@ int main(void)
     test_bad_as_null();
     test_replace_fill_round();
     test_nunique_share_and_types();
+    test_require_format_nunique();
     assert(live_blocks == 0);
     assert(live_blocks == 0);
 

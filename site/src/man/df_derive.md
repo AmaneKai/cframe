@@ -26,6 +26,8 @@ Check `df_ok` after it.
 | `i` | A name for the row number. |
 | `expression` | The value of one row. |
 
+It does nothing if the dataframe has already failed.
+
 ## RETURN VALUE
 
 Nothing. Check `df_ok`.

@@ -790,6 +790,21 @@ Also: `df_replace`, `df_nunique`, `df_group_sum`, `df_group_min`, `df_group_max`
 `df_col_type` (with `DF_T_INT64` and `DF_T_UINT64`) and `df_set_failed`.
 For the share of rows that pass a test, take `df_mean` of a `bool` column.
 
+`thousands_sep` groups float columns only. Name columns in `group_cols` to group exactly those.
+
+## Checking columns once
+
+```c
+double *cost = df_require_col(df, "cost", double);
+int    *year = df_require_col(df, "year", int);
+df_derive_format(df, "label", i, "%d: %.2f", year[i], cost[i]);
+if (!df_ok(df))
+    puts(df_error());
+```
+
+`df_require_col` marks the dataframe as failed. Every `df_derive` macro then does nothing.
+Your own loops still need the check. `df_col_nunique` counts the different values of a column.
+
 ## Memory and ownership
 
 | Object | Who frees it |

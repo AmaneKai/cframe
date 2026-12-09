@@ -26,6 +26,7 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_col_min`](man/df_col_min.md) | returns the minimum, the smallest value |
 | [`df_col_min_int`](man/df_col_min_int.md) | returns the smallest value exactly |
 | [`df_col_name`](man/df_col_name.md) | returns the name of a column |
+| [`df_col_nunique`](man/df_col_nunique.md) | counts the different values of a column |
 | [`df_col_quantile`](man/df_col_quantile.md) | returns the quantile at position `q`, from 0 to 1 |
 | [`df_col_std`](man/df_col_std.md) | returns the sample standard deviation |
 | [`df_col_sum`](man/df_col_sum.md) | returns the sum of the values |
@@ -39,6 +40,8 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_cumsum`](man/df_cumsum.md) | adds up the values so far |
 | [`df_day`](man/df_day.md) | returns the day of the month |
 | [`df_derive`](man/df_derive.md) | adds a column that it computes row by row |
+| [`df_derive_format`](man/df_derive_format.md) | makes a text column with a printf format |
+| [`df_derive_format_where`](man/df_derive_format_where.md) | makes a text column with a printf format, with nulls where a condition is false |
 | [`df_derive_replace`](man/df_derive_replace.md) | computes new values for an existing column |
 | [`df_derive_replace_where`](man/df_derive_replace_where.md) | computes new values for an existing column, with nulls where a condition is false |
 | [`df_derive_where`](man/df_derive_where.md) | adds a computed column with nulls where a condition is false |
@@ -99,6 +102,7 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_read_parquet_opts`](man/df_read_parquet_opts.md) | reads some columns or some rows |
 | [`df_rename`](man/df_rename.md) | changes the name of one column |
 | [`df_replace`](man/df_replace.md) | puts a new column in the place of an old one |
+| [`df_require_col`](man/df_require_col.md) | returns a column, or marks the dataframe as failed |
 | [`df_rolling_mean`](man/df_rolling_mean.md) | gives the mean of the last rows |
 | [`df_rolling_sum`](man/df_rolling_sum.md) | gives the sum of the last rows |
 | [`df_round`](man/df_round.md) | rounds every decimal column |

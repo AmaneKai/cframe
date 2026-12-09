@@ -1605,6 +1605,7 @@ DF_API bool df_round(df_t *df, int decimals)
             double whole = (double)(int64_t)x, part = x - whole;
             if (part >= 0.5) whole += 1;
             if (part <= -0.5) whole -= 1;
+            if (whole == 0) whole = x * 0.0;        /* -0.001 rounds to -0.0, as round() does */
 
             if (h->elem_size == 8)
                 ((double *)df->cols[c])[r] = whole / scale;
@@ -1613,4 +1614,30 @@ DF_API bool df_round(df_t *df, int decimals)
         }
     }
     return true;
+}
+
+DF_API size_t df_col_nunique(const void *col)
+{
+    if (!col) {
+        df__set_error("df_col_nunique: no column");
+        return 0;
+    }
+
+    size_t n = df__hdr(col)->len, ngroups = 0, count = 0;
+    if (n == 0)
+        return 0;
+
+    void *key = (void *)col;
+    size_t *gid = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    size_t *rep = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    if (gid && rep && df__group_rows(&key, 1, n, gid, rep, &ngroups)) {
+        for (size_t g = 0; g < ngroups; g++)
+            count += !df_is_null(col, rep[g]);
+    } else {
+        df__set_error("df_col_nunique: out of memory");
+    }
+
+    DF_FREE(gid);
+    DF_FREE(rep);
+    return count;
 }

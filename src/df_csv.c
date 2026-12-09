@@ -513,6 +513,7 @@ typedef struct {
     FILE  *fp;
     size_t n;
     df_write_opts o;
+    char   sep;             /* the thousands separator of the current column */
     char   buf[65536];
 } df__out;
 
@@ -655,9 +656,9 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
         df__out_mem(w, buf, strlen(buf));
-    } else if (h->is_flt && !w->o.float_decimals && !w->o.thousands_sep) {
+    } else if (h->is_flt && !w->o.float_decimals && !w->sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
-    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->o.thousands_sep && df__is_int_size(h->elem_size)))) {
+    } else if (h->type != DF_T_BOOL && (h->is_flt || (w->sep && df__is_int_size(h->elem_size)))) {
         char buf[96];
         double v = h->is_flt ? df__load_f64(p, h->elem_size) : 0;
         if (h->is_flt && !w->o.float_decimals) {
@@ -667,15 +668,15 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
                 if (strtod(buf, NULL) == v)
                     break;
             }
-            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+            df__group_digits(buf, sizeof(buf), w->sep);
         } else if (h->is_flt) {
-            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->o.thousands_sep);
+            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->sep);
         } else {
             if (h->is_uns)
                 snprintf(buf, sizeof(buf), "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
             else
                 snprintf(buf, sizeof(buf), "%lld", (long long)df__load_i64(p, h->elem_size));
-            df__group_digits(buf, sizeof(buf), w->o.thousands_sep);
+            df__group_digits(buf, sizeof(buf), w->sep);
         }
         df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
@@ -704,11 +705,29 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
         return false;
     }
 
+    for (const char *const *g = opts.group_cols; g && *g; g++) {
+        size_t c = 0;
+        for (; c < df->ncols; c++) {
+            const char *name = df_col_name(df->cols[c]);
+            if (name && strcmp(name, *g) == 0)
+                break;
+        }
+        if (c == df->ncols) {
+            df__set_error("df_write_csv: no column '%s' to group", *g);
+            return false;
+        }
+    }
+
     df__out *w = (df__out *)DF_MALLOC(sizeof(df__out));
-    if (!w) {
+    bool *grouped = (bool *)DF_MALLOC(df->ncols * sizeof(bool));
+    if (!w || !grouped) {
+        DF_FREE(w);
+        DF_FREE(grouped);
         df__set_error("df_write_csv: out of memory");
         return false;
     }
+    for (size_t c = 0; c < df->ncols; c++)
+        grouped[c] = opts.thousands_sep && df__groups_digits(df->cols[c], opts.group_cols);
 
     w->n = 0;
     w->o = opts;
@@ -716,6 +735,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));
         DF_FREE(w);
+        DF_FREE(grouped);
         return false;
     }
 
@@ -731,6 +751,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < df->ncols; c++) {
             if (c > 0) df__out_c(w, opts.delim);
+            w->sep = grouped[c] ? opts.thousands_sep : 0;
             df__csv_put_cell(w, df->cols[c], r);
         }
         df__out_c(w, '\n');
@@ -740,6 +761,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
     bool ok = !ferror(w->fp);
     ok = fclose(w->fp) == 0 && ok;
     DF_FREE(w);
+    DF_FREE(grouped);
     if (!ok)
         df__set_error("df_write_csv: cannot write '%s'", path);
 

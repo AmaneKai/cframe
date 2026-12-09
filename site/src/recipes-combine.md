@@ -57,3 +57,24 @@ Output:
 ```text
 {{#include ../examples/recipes-combine-Pass-a-table-to-your-own-function.out}}
 ```
+
+## Free the steps of a report
+
+`df_summarize` and `df_join` return new dataframes. You free each one.
+
+- Set every result to `NULL` first.
+- Check each step, and jump to one cleanup label.
+- Free everything there. `df_free(NULL)` does nothing.
+
+Check after each step, not only at the end.
+A later call on `NULL` replaces the message in `df_error`.
+
+```c
+{{#include ../examples/recipes-combine-Free-the-steps-of-a-report.c}}
+```
+
+Output:
+
+```text
+{{#include ../examples/recipes-combine-Free-the-steps-of-a-report.out}}
+```

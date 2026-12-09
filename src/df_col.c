@@ -818,6 +818,45 @@ DF_API void *df__col_at(const df_t *df, size_t idx, df_type type, size_t elem_si
     return df__col_checked(df->cols[idx], type, elem_size);
 }
 
+DF_API void *df__col_require(df_t *df, const char *name, df_type type, size_t elem_size)
+{
+    void *col = df__col_find(df, name, type, elem_size);
+    if (!col)
+        df__fail(df);
+    return col;
+}
+
+DF_API bool df__format(df__text *t, const char *fmt, ...)
+{
+    for (;;) {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(t->p, t->cap, fmt, ap);
+        va_end(ap);
+        if (n < 0) {
+            df__set_error("df_derive_format: bad format");
+            return false;
+        }
+        if ((size_t)n < t->cap)
+            return true;
+
+        char *p = (char *)DF_REALLOC(t->p, (size_t)n + 1);
+        if (!p) {
+            df__set_error("out of memory");
+            return false;
+        }
+        t->p = p;
+        t->cap = (size_t)n + 1;
+    }
+}
+
+DF_API void df__text_free(df__text *t)
+{
+    DF_FREE(t->p);
+    t->p = NULL;
+    t->cap = 0;
+}
+
 DF_API df_type df_col_type(const df_t *df, size_t idx)
 {
     if (!df || idx >= df->ncols) {

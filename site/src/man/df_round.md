@@ -16,6 +16,7 @@ bool df_round(df_t *df, int decimals)
 
 `df_round` rounds every `float` and `double` column.
 Halves go away from zero.
+A negative value that rounds to zero stays negative zero.
 Other columns do not change.
 
 | Argument | Meaning |

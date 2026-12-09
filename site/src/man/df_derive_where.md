@@ -26,6 +26,8 @@ In all other ways it works like `df_derive`.
 | `condition` | Where it is false, the value is null. |
 | `expression` | The value of one row. |
 
+It does nothing if the dataframe has already failed.
+
 ## RETURN VALUE
 
 Nothing. Check `df_ok`.

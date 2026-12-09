@@ -20,6 +20,7 @@ The first release. The API can still change.
 - Optionally read a value that does not fit its type as null.
 - Replace a column in place, fill nulls from another column, round, and group-wide values.
 - Distinct counts, column types, and marking your own failures.
+- Check many columns once with `df_require_col`. Text columns from a `printf` format.
 - One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.

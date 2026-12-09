@@ -16,7 +16,8 @@ void df_print_with(const df_t *df, df_print_opts opts)
 
 `df_print_with` prints a table with your number format.
 `max_rows` limits the rows. `float_decimals` sets the decimal places.
-`thousands_sep` groups the digits.
+`thousands_sep` groups the digits of float columns.
+`group_cols` names the columns to group instead.
 
 | Argument | Meaning |
 |---|---|

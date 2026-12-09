@@ -1,0 +1,8 @@
++-------+-------+--------+
+| city  | total | region |
++-------+-------+--------+
+| Tokyo | 40.00 | Kanto  |
+| Osaka | 20.00 | Kansai |
++-------+-------+--------+
+[2 rows x 3 cols]
+report failed: group by: no column 'amount'

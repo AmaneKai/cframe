@@ -28,6 +28,8 @@ Get your column pointer again afterwards.
 | `condition` | Where it is false, the value is null. |
 | `expression` | The new value of one row. |
 
+It does nothing if the dataframe has already failed.
+
 ## RETURN VALUE
 
 Nothing. Check `df_ok`.

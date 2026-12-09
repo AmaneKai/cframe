@@ -178,8 +178,11 @@ DF_API void df_print_with(const df_t *df, df_print_opts opts)
         m[c].width = df__u8_width(name ? name : "");
         m[c].right = !df__hdr(col)->own_ptrs;
 
+        df_print_opts one = opts;
+        if (!df__groups_digits(col, opts.group_cols))
+            one.thousands_sep = 0;
         for (size_t r = 0; r < show; r++) {
-            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &opts);
+            const char *s = df__cell_str(col, r, num_buf, sizeof(num_buf), &one);
             size_t w = df__u8_width(s);
             if (w > m[c].width) m[c].width = w;
         }
@@ -195,7 +198,10 @@ DF_API void df_print_with(const df_t *df, df_print_opts opts)
     for (size_t r = 0; r < show; r++) {
         putchar('|');
         for (size_t c = 0; c < df->ncols; c++) {
-            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &opts);
+            df_print_opts one = opts;
+            if (!df__groups_digits(df->cols[c], opts.group_cols))
+                one.thousands_sep = 0;
+            const char *s = df__cell_str(df->cols[c], r, num_buf, sizeof(num_buf), &one);
             df__print_cell(s, m[c].width, m[c].right);
         }
         putchar('\n');
