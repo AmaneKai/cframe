@@ -20,8 +20,8 @@ Then one `df_ok` covers your checks too.
 
 | Argument | Meaning |
 |---|---|
-| `df` | The dataframe. |
-| `message` | The text for `df_error`. |
+| `df` | The dataframe. It may be `NULL`: then only `df_error` changes. |
+| `message` | The text for `df_error` and `df_error_of`. |
 
 ## RETURN VALUE
 

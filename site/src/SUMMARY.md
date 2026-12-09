@@ -34,6 +34,7 @@
   - [df_col_free](man/df_col_free.md)
 - [Errors](errors.md)
   - [df_error](man/df_error.md)
+  - [df_error_of](man/df_error_of.md)
   - [df_ok](man/df_ok.md)
   - [df_set_failed](man/df_set_failed.md)
 - [Files: CSV](files.md)

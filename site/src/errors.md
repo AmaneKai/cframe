@@ -1,10 +1,11 @@
 # Errors
 
-Two functions report what went wrong.
+These functions report what went wrong.
 
 | Name | What it does |
 |---|---|
 | [`df_error`](man/df_error.md) | returns a message about the latest failure in this thread |
+| [`df_error_of`](man/df_error_of.md) | returns why a dataframe failed first, and keeps it |
 | [`df_ok`](man/df_ok.md) | returns `false` if any change to the dataframe failed |
 | [`df_set_failed`](man/df_set_failed.md) | marks a dataframe as failed with your message |
 

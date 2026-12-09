@@ -734,8 +734,17 @@ DF_API bool df_ok(const df_t *df)
 
 DF_API void df__fail(df_t *df)
 {
-    if (df)
-        df->failed = true;
+    if (!df)
+        return;
+
+    if (!df->failed)
+        snprintf(df->error, sizeof(df->error), "%s", df__errbuf);
+    df->failed = true;
+}
+
+DF_API const char *df_error_of(const df_t *df)
+{
+    return df ? df->error : df__errbuf;
 }
 
 static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_size,

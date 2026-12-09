@@ -93,12 +93,14 @@ This alignment makes every element type safe to store.
 `df__col_grow(col, needed, elem_size)` makes room for `needed` elements.
 
 1. If `cap` is already `needed` or more, it returns at once.
-2. Otherwise it doubles `cap`. The first capacity is 16.
-3. If the doubled value is still too small, it uses `needed`.
+2. Otherwise it calls `df__grow_cap`. The helper doubles `cap` until it reaches `needed`.
+   The first capacity is 16.
+3. If doubling would overflow `size_t`, the helper uses `needed`.
 4. It checks the byte count for overflow. On overflow it returns `NULL`.
 5. It grows the `valid` array first, then it calls `DF_REALLOC` on the block.
 6. It sets the new null flags to `1`, which means "not null".
 
+The column list of a dataframe grows the same way. Its first capacity is 8.
 The function returns the new `data` pointer.
 The block can move, so every caller must store the result.
 The push macros do this. They change the column variable only on success.

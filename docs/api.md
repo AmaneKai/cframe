@@ -507,6 +507,13 @@ Returns a message about the latest failure in this thread, or `""` if there was 
 Read it only after a function reports a failure. A later success does not clear it.
 Every failure sets a message.
 
+### `const char *df_error_of(const df_t *df)`
+
+Returns the message of the first failure of `df`, or `""` if it has not failed.
+The message stays with `df`, so later calls do not replace it.
+For `NULL` it returns `df_error()`.
+Use it when you check `df_ok` once, after several steps.
+
 ## CSV
 
 ### `df_t *df_read_csv(const char *path)`
@@ -571,6 +578,9 @@ Neither has a time zone. Read a column with the type: `df_col(df, "day", df_date
 `df_col_type` gives `DF_T_DATE` or `DF_T_DATETIME`.
 `df_print` and `df_write_csv` show them as dates. CFrames never guesses this type:
 ask for it in `types`, also when you read a file that you wrote.
+
+**Change:** `DF_CSV_DATE` once gave an `int64_t` column of Unix seconds. It now gives a `df_date` column of days.
+Old code that asks for `int64_t` still compiles, but `df_col` returns `NULL` at run time.
 
 The accepted forms are `YYYY-MM-DD`, then optionally `HH:MM`, `HH:MM:SS` or `HH:MM:SS.ffffff`
 after a space or `T`. A time can end in `Z`, `+09:00` or `+0900`. CFrames converts it to UTC.
@@ -818,6 +828,7 @@ df_round(df, 2);
 
 Also: `df_replace`, `df_nunique`, `df_group_sum`, `df_group_min`, `df_group_max`,
 `df_col_type` (with `DF_T_INT64` and `DF_T_UINT64`) and `df_set_failed`.
+`df_set_failed(NULL, message)` is allowed: it sets `df_error` only.
 For the share of rows that pass a test, take `df_mean` of a `bool` column.
 
 `thousands_sep` groups float columns only. Name columns in `group_cols` to group exactly those.

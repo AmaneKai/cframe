@@ -57,6 +57,7 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_drop_any_null`](man/df_drop_any_null.md) | removes rows that have a null in any column |
 | [`df_drop_nulls`](man/df_drop_nulls.md) | removes rows that have a null in the named columns |
 | [`df_error`](man/df_error.md) | returns a message about the latest failure in this thread |
+| [`df_error_of`](man/df_error_of.md) | returns why a dataframe failed first |
 | [`df_fill_null`](man/df_fill_null.md) | replaces every null in a column with one value |
 | [`df_fill_null_from`](man/df_fill_null_from.md) | fills nulls with the values of another column |
 | [`df_filter`](man/df_filter.md) | keeps the rows where the expression is true |

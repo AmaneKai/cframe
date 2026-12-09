@@ -15,6 +15,7 @@ bool df_add(df_t *df, const char *name, col)
 ## DESCRIPTION
 
 `df_add` moves a column into a dataframe. The dataframe then owns it.
+A column you built with `df_push` has no name until you add it.
 The length must match the other columns. On failure, the column stays yours.
 
 | Argument | Meaning |

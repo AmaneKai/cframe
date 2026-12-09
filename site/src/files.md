@@ -42,3 +42,8 @@ A reader returns `NULL` on failure, and `df_error` says why.
 | `DF_CSV_INT8`, `DF_CSV_INT16`, `DF_CSV_INT32` | `int8_t`, `int16_t`, `int32_t` | Whole numbers that fit. |
 | `DF_CSV_FLOAT32` | `float` | Numbers, with less precision. |
 | `DF_CSV_AUTO` | Found from the values. | Anything. |
+
+**Change:** `DF_CSV_DATE` once gave an `int64_t` column of Unix seconds.
+It now gives a `df_date` column of days.
+Old code that asks for `int64_t` still compiles, but `df_col` returns `NULL` at run time.
+Use `df_col(df, "day", df_date)`.

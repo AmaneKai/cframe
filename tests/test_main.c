@@ -2207,6 +2207,27 @@ static void test_nunique_share_and_types(void)
     df_free(df);
 }
 
+static void test_error_of(void)
+{
+    df_t *df = df_from(df_series("y", int64_t, 1, 2, 3));
+    assert(df_error_of(df)[0] == '\0');
+
+    int *bad = df_require_col(df, "y", int);               /* the wrong type */
+    assert(!bad && !df_ok(df));
+    assert(strstr(df_error_of(df), "holds int64_t"));
+
+    /* Later calls replace df_error, but not the message kept on df. */
+    assert(!df_col(df, "nope", double));
+    assert(!df_window(df, "w", df_cumsum("missing"), NULL));
+    assert(strstr(df_error_of(df), "holds int64_t"));
+
+    df_set_failed(NULL, "mine");                           /* NULL df is allowed */
+    assert(strcmp(df_error(), "mine") == 0 && strcmp(df_error_of(NULL), "mine") == 0);
+    df_set_failed(df, "second");                           /* the first message stays */
+    assert(strstr(df_error_of(df), "holds int64_t"));
+    df_free(df);
+}
+
 static void test_require_format_nunique(void)
 {
     df_t *df = df_from(df_series("y", int, 2021, 2022), df_series("c", char *, "a", "b"),
@@ -3422,6 +3443,7 @@ int main(void)
     test_bad_as_null();
     test_replace_fill_round();
     test_nunique_share_and_types();
+    test_error_of();
     test_require_format_nunique();
     test_keep_any();
     test_time_types();

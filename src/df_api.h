@@ -66,6 +66,7 @@
  *  6. WHAT IS HERE
  *     Make       df_new df_from df_series df_push df_add df_derive df_append
  *                df_replace df_derive_replace df_derive_format df_set_failed
+ *                df_error_of
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
  *     Rows       df_filter df_keep_where df_keep_any df_head df_tail df_slice df_sort df_top
@@ -81,7 +82,7 @@
  *     Options before the include: DF_EXIT_ON_ERROR (see 4 above), DF_STATIC,
  *     DF_ASSERT, and DF_MALLOC,
  *     DF_REALLOC, DF_CALLOC, DF_FREE (define all four together).
- *     Full reference: docs/api.md.
+ *     Full reference: https://github.com/AmaneKai/cframe/blob/master/docs/api.md
  * ============================================================================
  */
 
@@ -120,6 +121,7 @@ typedef struct {
     size_t ncols;
     size_t cols_cap;
     bool failed;          /* see df_ok */
+    char error[256];      /* the first failure message, see df_error_of */
 } df_t;
 
 /* The element type of a column. All other types, such as structs, are DF_T_OTHER. */
@@ -171,12 +173,17 @@ typedef struct {
  * clear it, so read it only after a function reports a failure. */
 DF_API const char *df_error(void);
 
+/* Why df failed first: the message df_error had then. It stays with df, so later
+ * calls do not replace it. Empty if df has not failed. For NULL, it is df_error. */
+DF_API const char *df_error_of(const df_t *df);
+
 /* False if df is NULL, or if any change to it has failed. The mark never
  * clears, so you can run several steps and check once at the end. */
 DF_API bool   df_ok(const df_t *df);
 
 /* Mark df as failed, with your message for df_error. For your own functions that
- * check their input, so that one df_ok covers them too. */
+ * check their input, so that one df_ok covers them too. df may be NULL: then only
+ * df_error changes. */
 DF_API void   df_set_failed(df_t *df, const char *message);
 
 /* ==================== Threads ==================== */
@@ -403,7 +410,7 @@ typedef struct {
 DF_API void   df_print_with(const df_t *df, df_print_opts opts);
 
 /* The element type of the column at idx, or DF_T_OTHER if there is none. A date
- * column is DF_T_INT64. Compare 64-bit columns with these two names: int64_t is
+ * column is DF_T_DATE, and a datetime column is DF_T_DATETIME. Compare 64-bit columns with these two names: int64_t is
  * "long" on one system and "long long" on another. */
 DF_API df_type df_col_type(const df_t *df, size_t idx);
 #define DF_T_INT64  df__type((int64_t)0)
@@ -506,8 +513,9 @@ DF_API bool   df_shrink(df_t *df);
 /* These change df in place. On failure they return false and df_ok(df) becomes
  * false. A name can be used once. */
 
-/* Move a column into df under this name. df then owns it: do not push to it or
- * free it. On failure it is still yours. */
+/* Move a column into df under this name. A column you built with df_push has no
+ * name until you do this. df then owns it: do not push to it or free it. On
+ * failure it is still yours. */
 #define df_add(df, name, col) \
     df__add_col((df), (name), df__col_arg(col), df__is_void(col) ? 0 : sizeof(df__elem(col)), \
                 df__type(df__elem(col)))

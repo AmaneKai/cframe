@@ -39,4 +39,4 @@ Output:
 
 ## SEE ALSO
 
-[`df_ok`](df_ok.md), [Errors](../errors.md)
+[`df_error_of`](df_error_of.md), [`df_ok`](df_ok.md), [Errors](../errors.md)
