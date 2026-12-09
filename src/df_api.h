@@ -74,7 +74,7 @@
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
  *     Nulls      df_is_null df_set_null df_fill_null df_fill_null_from df_drop_nulls
- *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
+ *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile (all give a df_val)
  *                df_summarize df_groupby df_join df_join_on
  *     Text/dates df_str_trim/lower/upper df_date df_datetime df_parse_date
  *                df_parse_datetime df_year ... df_weekday
@@ -90,6 +90,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdalign.h>
+#include <math.h>
 
 #define DF_VERSION_MAJOR 0
 #define DF_VERSION_MINOR 0
@@ -609,26 +610,55 @@ DF_API bool   df_round(df_t *df, int decimals);
 
 /* ==================== Statistics ==================== */
 
-/* Nulls and NaN are skipped. For a column that is not numeric, the sum is 0 and
- * the others are NaN. */
-DF_API double df_col_sum(const void *col);
-DF_API double df_col_mean(const void *col);
-DF_API double df_col_min(const void *col);
-DF_API double df_col_max(const void *col);
-DF_API double df_col_std(const void *col);       /* sample: divides by n - 1 */
-DF_API double df_col_median(const void *col);
+/* A number that is exact: a whole number from an integer or date column, a
+ * double from any other number column, or null when there is none. */
+typedef enum { DF_VAL_NULL, DF_VAL_INT, DF_VAL_FLOAT } df_val_type;
+
+typedef struct {
+    df_val_type type;
+    union {
+        int64_t i;
+        double  f;
+    };
+} df_val;
+
+static inline bool df_val_is_null(df_val v) { return v.type == DF_VAL_NULL; }
+
+/* As a double: a whole number rounds above 2^53, and null is NaN. */
+static inline double df_val_f64(df_val v)
+{
+    return v.type == DF_VAL_FLOAT ? v.f : v.type == DF_VAL_INT ? (double)v.i : (double)NAN;
+}
+
+/* As an int64_t: a double is cut at the point, and one out of range or null is 0. */
+static inline int64_t df_val_i64(df_val v)
+{
+    if (v.type == DF_VAL_INT)
+        return v.i;
+    return v.type == DF_VAL_FLOAT && v.f > -9.2e18 && v.f < 9.2e18 ? (int64_t)v.f : 0;
+}
+
+/* These give DF_VAL_FLOAT, or null for a column that is not numeric or has no
+ * value. Nulls and NaN are skipped. */
+DF_API df_val df_col_mean(const void *col);
+DF_API df_val df_col_std(const void *col);       /* sample: divides by n - 1 */
+DF_API df_val df_col_median(const void *col);
 
 /* The number of different values that are not null. 0 on failure. Unlike
  * n_unique in Polars, null is not a value: add 1 if df_null_count(col) > 0 to
  * get the Polars number. df_nunique counts the same way. */
 DF_API size_t df_col_nunique(const void *col);
-DF_API double df_col_quantile(const void *col, double q);   /* q from 0 to 1 */
+DF_API df_val df_col_quantile(const void *col, double q);   /* q from 0 to 1 */
 
-/* Exact results for integer columns; the double versions round above 2^53.
- * False on overflow, and for min and max when there is no value. */
-DF_API bool   df_col_sum_int(const void *col, int64_t *out);
-DF_API bool   df_col_min_int(const void *col, int64_t *out);
-DF_API bool   df_col_max_int(const void *col, int64_t *out);
+/* The sum, minimum and maximum of a column. Nulls and NaN are skipped.
+ * An integer or date column gives DF_VAL_INT, exact; any other number column
+ * gives DF_VAL_FLOAT. The result is null for a column that is not numeric, and
+ * for min and max when there is no value. The sum of no values is 0. If the
+ * exact sum does not fit int64_t, or an unsigned value is above INT64_MAX, the
+ * result is null and df_error says why. */
+DF_API df_val df_col_sum(const void *col);
+DF_API df_val df_col_min(const void *col);
+DF_API df_val df_col_max(const void *col);
 
 DF_API void   df_describe(const df_t *df);
 

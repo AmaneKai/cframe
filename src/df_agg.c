@@ -61,7 +61,7 @@ static double df__sqrt(double x)
     return sub ? g / 134217728.0 : g;
 }
 
-DF_API double df_col_sum(const void *col)
+static double df__col_sum_f64(const void *col)
 {
     if (!df__col_is_num(col))
         return 0.0;
@@ -80,7 +80,7 @@ DF_API double df_col_sum(const void *col)
     return sum;
 }
 
-DF_API double df_col_mean(const void *col)
+static double df__col_mean_f64(const void *col)
 {
     if (!df__col_is_num(col))
         return (double)NAN;
@@ -102,7 +102,7 @@ DF_API double df_col_mean(const void *col)
     return n > 0 ? sum / (double)n : (double)NAN;
 }
 
-DF_API double df_col_min(const void *col)
+static double df__col_min_f64(const void *col)
 {
     if (!df__col_is_num(col))
         return (double)NAN;
@@ -128,7 +128,7 @@ DF_API double df_col_min(const void *col)
     return found ? best : (double)NAN;
 }
 
-DF_API double df_col_max(const void *col)
+static double df__col_max_f64(const void *col)
 {
     if (!df__col_is_num(col))
         return (double)NAN;
@@ -154,7 +154,7 @@ DF_API double df_col_max(const void *col)
     return found ? best : (double)NAN;
 }
 
-DF_API double df_col_std(const void *col)
+static double df__col_std_f64(const void *col)
 {
     if (!df__col_is_num(col))
         return (double)NAN;
@@ -214,52 +214,99 @@ static bool df__add_i64(int64_t *sum, int64_t v)
     return true;
 }
 
-/* op is DF_AGG_SUM_INT, DF_AGG_MIN_INT or DF_AGG_MAX_INT. */
-static bool df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
+typedef enum { DF__INT_OK, DF__INT_EMPTY, DF__INT_OVERFLOW } df__int_result;
+
+/* The smallest or largest value of an unsigned column. It must fit int64_t. */
+static df__int_result df__col_uns_extreme(const void *col, bool want_min, int64_t *out)
 {
-    if (!df__col_is_int(col) || !out) {
-        df__set_error("this function needs an integer column");
-        return false;
+    const df_col_hdr *h = df__hdr(col);
+    uint64_t best = 0;
+    size_t n = 0;
+
+    for (size_t r = 0; r < df_len(col); r++) {
+        if (df_is_null(col, r))
+            continue;
+
+        uint64_t u = df__load_u64((const char *)col + r * h->elem_size, h->elem_size);
+        if (n == 0 || (want_min ? u < best : u > best))
+            best = u;
+        n++;
     }
+
+    if (n == 0)
+        return DF__INT_EMPTY;
+    if (best > INT64_MAX)
+        return DF__INT_OVERFLOW;
+
+    *out = (int64_t)best;
+    return DF__INT_OK;
+}
+
+/* op is DF_AGG_SUM_INT, DF_AGG_MIN_INT or DF_AGG_MAX_INT. Sets no message. */
+static df__int_result df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
+{
+    if (op != DF_AGG_SUM_INT && df__hdr(col)->is_uns)
+        return df__col_uns_extreme(col, op == DF_AGG_MIN_INT, out);
 
     int64_t acc = 0, v = 0;
     size_t n = 0;
     for (size_t r = 0; r < df_len(col); r++) {
         if (df_is_null(col, r))
             continue;
-        if (!df__col_val_i64(col, r, &v) || (op == DF_AGG_SUM_INT && !df__add_i64(&acc, v))) {
-            df__set_error("integer overflow");
-            return false;
-        }
+        if (!df__col_val_i64(col, r, &v) || (op == DF_AGG_SUM_INT && !df__add_i64(&acc, v)))
+            return DF__INT_OVERFLOW;
         if (op != DF_AGG_SUM_INT && (n == 0 || (op == DF_AGG_MIN_INT ? v < acc : v > acc)))
             acc = v;
 
         n++;
     }
 
-    if (n == 0 && op != DF_AGG_SUM_INT) {
-        df__set_error("the column has no values");
-        return false;
-    }
+    if (n == 0 && op != DF_AGG_SUM_INT)
+        return DF__INT_EMPTY;
 
     *out = acc;
-    return true;
+    return DF__INT_OK;
 }
 
-DF_API bool df_col_sum_int(const void *col, int64_t *out) 
-{ 
-    return df__col_int_stat(col, DF_AGG_SUM_INT, out); 
+/* Exact for an integer column, a double for any other number column. */
+static df_val df__col_num(const void *col, df_agg_op int_op, double f)
+{
+    df_val r = { DF_VAL_NULL, { 0 } };
+    if (!df__col_is_num(col))
+        return r;
+
+    if (!df__col_is_int(col)) {
+        if (f == f) {
+            r.type = DF_VAL_FLOAT;
+            r.f = f;
+        }
+        return r;
+    }
+
+    int64_t exact = 0;
+    df__int_result res = df__col_int_stat(col, int_op, &exact);
+    if (res == DF__INT_OVERFLOW)
+        df__set_error("integer overflow: the exact result does not fit in int64_t");
+    if (res == DF__INT_OK) {
+        r.type = DF_VAL_INT;
+        r.i = exact;
+    }
+    return r;
 }
 
-
-DF_API bool df_col_min_int(const void *col, int64_t *out) 
-{ 
-    return df__col_int_stat(col, DF_AGG_MIN_INT, out); 
+DF_API df_val df_col_sum(const void *col)
+{
+    return df__col_num(col, DF_AGG_SUM_INT, df__col_sum_f64(col));
 }
 
-DF_API bool df_col_max_int(const void *col, int64_t *out) 
-{ 
-    return df__col_int_stat(col, DF_AGG_MAX_INT, out); 
+DF_API df_val df_col_min(const void *col)
+{
+    return df__col_num(col, DF_AGG_MIN_INT, df__col_min_f64(col));
+}
+
+DF_API df_val df_col_max(const void *col)
+{
+    return df__col_num(col, DF_AGG_MAX_INT, df__col_max_f64(col));
 }
 
 typedef struct {
@@ -470,7 +517,7 @@ static double df__quantile_select(double *v, size_t n, double q)
     return (1.0 - frac) * v[k] + frac * next;
 }
 
-DF_API double df_col_quantile(const void *col, double q)
+static double df__col_quantile_f64(const void *col, double q)
 {
     if (!df__col_is_num(col) || !(q >= 0.0 && q <= 1.0)) {
         df__set_error("a quantile needs a numeric column and q from 0 to 1");
@@ -501,9 +548,35 @@ DF_API double df_col_quantile(const void *col, double q)
     return result;
 }
 
-DF_API double df_col_median(const void *col)
+/* A double result: NaN means there is no value. */
+static df_val df__val_f64(double v)
 {
-    return df_col_quantile(col, 0.5);
+    df_val r = { DF_VAL_NULL, { 0 } };
+    if (v == v) {
+        r.type = DF_VAL_FLOAT;
+        r.f = v;
+    }
+    return r;
+}
+
+DF_API df_val df_col_mean(const void *col)
+{
+    return df__val_f64(df__col_mean_f64(col));
+}
+
+DF_API df_val df_col_std(const void *col)
+{
+    return df__val_f64(df__col_std_f64(col));
+}
+
+DF_API df_val df_col_quantile(const void *col, double q)
+{
+    return df__val_f64(df__col_quantile_f64(col, q));
+}
+
+DF_API df_val df_col_median(const void *col)
+{
+    return df__val_f64(df__col_quantile_f64(col, 0.5));
 }
 
 static bool df__describe_push_minmax(const void *col, bool has, bool is_date, bool dates,
@@ -518,7 +591,10 @@ static bool df__describe_push_minmax(const void *col, bool has, bool is_date, bo
         return df_push_null(*lo_text) && df_push_null(*hi_text);
     if (is_date) {
         int64_t dlo = 0, dhi = 0;
-        return df_col_min_int(col, &dlo) && df_col_max_int(col, &dhi)
+        df_val vmin = df_col_min(col), vmax = df_col_max(col);
+        dlo = df_val_i64(vmin);
+        dhi = df_val_i64(vmax);
+        return !df_val_is_null(vmin) && !df_val_is_null(vmax)
             && df__describe_time(lo_text, df__hdr(col)->time_kind, dlo)
             && df__describe_time(hi_text, df__hdr(col)->time_kind, dhi);
     }

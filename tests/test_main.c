@@ -774,20 +774,21 @@ static void test_stats_and_describe(void)
     assert(df);
 
     int64_t *x = df_col(df, "x", int64_t);
-    assert(df_col_sum(x)  == 40.0);
-    assert(df_col_mean(x) == 5.0);
-    assert(df_col_min(x)  == 2.0);
-    assert(df_col_max(x)  == 9.0);
-    double sd = df_col_std(x);
+    assert(df_col_sum(x).type == DF_VAL_INT && df_col_sum(x).i == 40);
+    assert(df_col_mean(x).type == DF_VAL_FLOAT && df_col_mean(x).f == 5.0);
+    assert(df_col_min(x).i  == 2);
+    assert(df_col_max(x).i  == 9);
+    double sd = df_val_f64(df_col_std(x));
     assert(sd > 2.138089 && sd < 2.138091);   /* sample std: sqrt(32 / 7) */
 
     printf("\n--- df_describe ---\n");
     df_describe(df);
 
-    /* Non-numeric column returns NaN for mean/min/max/std */
+    /* A non-numeric column gives null for every statistic */
     char **n = df_col(df, "name", char *);
-    double nm = df_col_mean(n);
-    assert(nm != nm);
+    assert(df_val_is_null(df_col_mean(n)) && df_val_is_null(df_col_sum(n)));
+    assert(df_val_is_null(df_col_min(n)) && df_val_is_null(df_col_median(n)));
+    assert(df_val_f64(df_col_mean(n)) != df_val_f64(df_col_mean(n)));
 
     /* OOM during df_describe leaks zero blocks */
     for (long k = 0; k < 15; k++) {
@@ -983,13 +984,13 @@ static void test_nan_is_missing_in_stats(void)
 {
     double zero = 0.0, nan = zero / zero;
     double *x = df_series("x", double, 1.0, nan, 3.0);
-    assert(df_col_sum(x) == 4.0 && df_col_mean(x) == 2.0);
-    assert(df_col_min(x) == 1.0 && df_col_max(x) == 3.0);
-    assert(df_col_std(x) > 1.41421 && df_col_std(x) < 1.41422);
+    assert(df_col_sum(x).type == DF_VAL_FLOAT && df_col_sum(x).f == 4.0 && df_col_mean(x).f == 2.0);
+    assert(df_col_min(x).f == 1.0 && df_col_max(x).f == 3.0);
+    assert(df_col_std(x).f > 1.41421 && df_col_std(x).f < 1.41422);
     df_col_free(x);
 
     double *one = df_series("one", double, 5.0);
-    assert(df_col_std(one) != df_col_std(one));   /* NaN for one value */
+    assert(df_val_is_null(df_col_std(one)));      /* no spread from one value */
     df_col_free(one);
 }
 
@@ -1319,11 +1320,19 @@ static void test_summarize_and_keys(void)
 
 static void test_exact_integers(void)
 {
+    int64_t *none = df_series("n", int64_t, DF_NULL);
+    df__clear_error();
+    assert(df_val_is_null(df_col_min(none)) && df_col_sum(none).type == DF_VAL_INT
+           && df_col_sum(none).i == 0);
+    assert(df_error()[0] == '\0');                       /* no value is not an error */
+    df_col_free(none);
+
     df_t *df = csv_of("k,v\na,9007199254740993\na,0\nb,\n");
-    int64_t out = 0;
-    assert(df_col_sum_int(df_col(df, "v", int64_t), &out) && out == 9007199254740993LL);
-    assert(df_col_max_int(df_col(df, "v", int64_t), &out) && out == 9007199254740993LL);
-    assert(df_col_min_int(df_col(df, "v", int64_t), &out) && out == 0);
+    int64_t *vals = df_col(df, "v", int64_t);
+    assert(df_col_sum(vals).i == 9007199254740993LL);
+    assert(df_col_max(vals).i == 9007199254740993LL);
+    assert(df_col_min(vals).i == 0);
+    assert(df_val_f64(df_col_sum(vals)) == 9007199254740992.0);   /* as a double it rounds */
 
     df_t *g = df_summarize(df, DF_COLS("k"), df_sum_int("v", "s"), df_max_int("v", "m"),
                            df_min_int("v", "lo"));
@@ -1333,7 +1342,7 @@ static void test_exact_integers(void)
     df_free(g); df_free(df);
 
     df = csv_of("v\n9223372036854775807\n1\n");
-    assert(!df_col_sum_int(df_col(df, "v", int64_t), &out) && strstr(df_error(), "overflow"));
+    assert(df_val_is_null(df_col_sum(df_col(df, "v", int64_t))) && strstr(df_error(), "overflow"));
     assert(!df_summarize(df, DF_COLS("v"), df_sum_int("zz", "s")));
     df_free(df);
 }
@@ -1590,10 +1599,10 @@ static void test_median(void)
 {
     double zero = 0.0;
     double *x = df_series("x", double, 5, 1, DF_NULL, 3, zero / zero, 2);
-    assert(df_col_median(x) == 2.5);
-    assert(df_col_quantile(x, 0.0) == 1 && df_col_quantile(x, 1.0) == 5);
-    assert(df_col_quantile(x, 0.25) == 1.75);
-    assert(df_col_quantile(x, 1.5) != df_col_quantile(x, 1.5));
+    assert(df_col_median(x).f == 2.5);
+    assert(df_col_quantile(x, 0.0).f == 1 && df_col_quantile(x, 1.0).f == 5);
+    assert(df_col_quantile(x, 0.25).f == 1.75);
+    assert(df_val_is_null(df_col_quantile(x, 1.5)));
     assert(x[0] == 5 && x[1] == 1);                        /* not reordered */
     df_col_free(x);
 
@@ -1784,7 +1793,7 @@ static void test_sort_structs_and_oom(void)
     Pair *p = df_series("p", Pair, {1, 2}, {3, 4});
     df_t *d = df_new();
     assert(df_add(d, "p", p));
-    assert(df_col_sum(p) == 0.0);                       /* a struct is not a number */
+    assert(df_val_is_null(df_col_sum(p)) && df_val_is_null(df_col_min(p)));       /* a struct is not a number */
     assert(!df_summarize(d, DF_COLS("p"), df_sum("p", "s")));
     df_free(d);
 
@@ -2425,10 +2434,10 @@ static void test_core_regressions(void)
         df_series("price", double, 1.5, -10.0),
         df_series("u64", uint64_t, UINT64_MAX, 100ULL));
     assert(df_append(df, more));
-    assert(df_col_sum(df_col(df, "price", double)) == -8.5);
-    assert(df_col_min(df_col(df, "u64", uint64_t)) == 100.0);
-    int64_t exact = 0;
-    assert(!df_col_sum_int(df_col(df, "price", double), &exact));
+    assert(df_col_sum(df_col(df, "price", double)).type == DF_VAL_FLOAT);
+    assert(df_col_sum(df_col(df, "price", double)).f == -8.5);
+    assert(df_col_min(df_col(df, "u64", uint64_t)).i == 100);
+    assert(df_val_is_null(df_col_max(df_col(df, "u64", uint64_t))));   /* UINT64_MAX is too big */
     assert(df_sort(df, "price", DF_ASC));
     assert(df_col(df, "price", double)[0] == -10.0 && df_col(df, "price", double)[1] == 1.5);
     assert(df_sort(df, "u64", DF_ASC));
@@ -2445,8 +2454,8 @@ static void test_core_regressions(void)
     df_derive_replace(df, "d", double, i, (double)i);
     more = df_from(df_series("d", double, 2.5), df_series("u8", uint8_t, (uint8_t)200));
     assert(df_append(df, more));
-    assert(df_col_sum(df_col(df, "d", double)) == 2.5);
-    assert(df_col_sum(df_col(df, "u8", uint8_t)) == 200.0);
+    assert(df_col_sum(df_col(df, "d", double)).f == 2.5);
+    assert(df_col_sum(df_col(df, "u8", uint8_t)).i == 200);
     df_free(df);
     df_free(more);
 
@@ -2724,20 +2733,20 @@ static void test_agg_window_regressions(void)
 
     /* Quantile / median on equal infinities and [-DBL_MAX, +DBL_MAX]. */
     double *qi = df_series("x", double, inf, inf);
-    assert(df_col_median(qi) == inf);
+    assert(df_col_median(qi).f == inf);
     df_col_free(qi);
     double *qni = df_series("x", double, -inf, -inf);
-    assert(df_col_median(qni) == -inf);
+    assert(df_col_median(qni).f == -inf);
     df_col_free(qni);
     double *qm = df_series("x", double, -DBL_MAX, DBL_MAX);
-    assert(df_col_median(qm) == 0.0);
-    double q25 = df_col_quantile(qm, 0.25);
+    assert(df_col_median(qm).f == 0.0);
+    double q25 = df_col_quantile(qm, 0.25).f;
     assert(q25 < -8e307 && q25 > -1e308);
     df_col_free(qm);
 
     /* Subnormal std / sqrt accuracy. */
     double *sub = df_series("x", double, 0.0, 1e-161);
-    double sd = df_col_std(sub);
+    double sd = df_col_std(sub).f;
     assert(sd > 6.9e-162 && sd < 7.2e-162); /* variance is subnormal: few bits */
     df_col_free(sub);
 

@@ -608,7 +608,7 @@ df_hour(t); df_microsecond(t);        /* parts of a datetime */
 A null date is made with `df_push_null`, because `DF_NULL` does not fit in a struct.
 In `df_groupby` and `df_summarize`, `df_min` and `df_max` of a date column give a date.
 A sum, mean or median of a date column fails. A date key does not join to a plain integer.
-`df_col_min` and `df_col_max` return the day count or the microseconds, as a `double`.
+`df_col_min` and `df_col_max` return the day count or the microseconds, exact, in `i`.
 
 A column of Unix seconds is an `int64_t` column. Turn it into datetimes:
 
@@ -731,10 +731,17 @@ df_derive(df, "weekday", int, i, df_weekday(pickup[i]));
 
 ## Statistics, group-by and joins
 
-`df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max` and `df_col_std` return a `double`.
+`df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max`, `df_col_std`, `df_col_median` and
+`df_col_quantile` return a `df_val`: a whole number (`DF_VAL_INT`, read `i`), a decimal
+(`DF_VAL_FLOAT`, read `f`) or null (`DF_VAL_NULL`).
+Sum, min and max of an integer or date column are exact whole numbers.
+A sum that does not fit `int64_t` is null, and `df_error` says why.
+A column that is not numeric, or has no value, gives null. The sum of no values is 0.
+`df_val_f64(v)` gives a `double`, with NaN for null. `df_val_i64(v)` gives an `int64_t`, with 0 for null.
+`df_val_is_null(v)` tests for null.
 They skip nulls and NaN.
 `df_col_std` is the sample standard deviation (it divides by n - 1).
-It returns NaN for fewer than two values.
+It returns null for fewer than two values.
 `df_describe(df)` prints the count, null count, mean, std, min and max of every column.
 Its count includes NaN values; the other statistics skip them.
 `df_col_median(col)` and `df_col_quantile(col, q)` interpolate between values, as pandas does.
@@ -757,9 +764,8 @@ df_t *g = df_summarize(df, DF_COLS("city", "year"),
 
 `df_count` counts rows. `df_count_col` counts the values that are not null.
 
-Sum, min and max return `double`, which is not exact above 2^53.
-For integer columns, `df_sum_int`, `df_min_int` and `df_max_int` give `int64_t` columns,
-and `df_col_sum_int`, `df_col_min_int` and `df_col_max_int` do the same for one column.
+In a group, sum, min and max return `double`, which is not exact above 2^53.
+For integer columns, `df_sum_int`, `df_min_int` and `df_max_int` give exact `int64_t` columns.
 They fail on overflow.
 
 ```c

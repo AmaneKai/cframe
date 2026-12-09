@@ -4,7 +4,7 @@
 
 static double mean_of(const df_t *df, const char *name)
 {
-    return df_col_mean(df_col(df, name, double));
+    return df_val_f64(df_col_mean(df_col(df, name, double)));
 }
 
 int main(void)

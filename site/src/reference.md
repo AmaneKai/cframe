@@ -20,17 +20,14 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_col_at`](man/df_col_at.md) | returns the column at a position |
 | [`df_col_free`](man/df_col_free.md) | frees a column that is not in a dataframe |
 | [`df_col_max`](man/df_col_max.md) | returns the maximum, the largest value |
-| [`df_col_max_int`](man/df_col_max_int.md) | returns the largest value exactly |
 | [`df_col_mean`](man/df_col_mean.md) | returns the mean, or average |
 | [`df_col_median`](man/df_col_median.md) | returns the median, the middle value |
 | [`df_col_min`](man/df_col_min.md) | returns the minimum, the smallest value |
-| [`df_col_min_int`](man/df_col_min_int.md) | returns the smallest value exactly |
 | [`df_col_name`](man/df_col_name.md) | returns the name of a column |
 | [`df_col_nunique`](man/df_col_nunique.md) | counts the different values of a column |
 | [`df_col_quantile`](man/df_col_quantile.md) | returns the quantile at position `q`, from 0 to 1 |
 | [`df_col_std`](man/df_col_std.md) | returns the sample standard deviation |
 | [`df_col_sum`](man/df_col_sum.md) | returns the sum of the values |
-| [`df_col_sum_int`](man/df_col_sum_int.md) | adds an integer column exactly |
 | [`df_col_type`](man/df_col_type.md) | returns the element type of a column |
 | [`DF_COLS`](man/DF_COLS.md) | writes a list of names |
 | [`df_count`](man/df_count.md) | returns the count of rows in each group |

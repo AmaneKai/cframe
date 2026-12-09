@@ -5,7 +5,7 @@
 int main(void)
 {
     int64_t *x = df_series("x", int64_t, 4, 1, DF_NULL, 3, 2);
-    printf("%g\n", df_col_mean(x));
+    printf("%g\n", df_val_f64(df_col_mean(x)));
     df_col_free(x);
     return 0;
 }
