@@ -242,40 +242,95 @@ static df__int_result df__col_uns_extreme(const void *col, bool want_min, int64_
     return DF__INT_OK;
 }
 
-/* op is DF__AGG_SUM_INT, DF__AGG_MIN_INT or DF__AGG_MAX_INT. Sets no message. */
-static df__int_result df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
-{
-    if (op != DF__AGG_SUM_INT && df__hdr(col)->is_uns)
-        return df__col_uns_extreme(col, op == DF__AGG_MIN_INT, out);
+typedef df__int_result (*df__int_fn)(const void *col, int64_t *out);
+typedef double (*df__f64_fn)(const void *col);
 
+/* One step of an exact sum, min or max. acc holds the result so far over n earlier values.
+ * False if the step overflows. The group code uses these too. */
+typedef bool (*df__step_fn)(int64_t *acc, size_t n, int64_t v);
+
+static bool df__step_sum(int64_t *acc, size_t n, int64_t v)
+{
+    (void)n;
+    return df__add_i64(acc, v);
+}
+
+static bool df__step_min(int64_t *acc, size_t n, int64_t v)
+{
+    if (n == 0 || v < *acc)
+        *acc = v;
+    return true;
+}
+
+static bool df__step_max(int64_t *acc, size_t n, int64_t v)
+{
+    if (n == 0 || v > *acc)
+        *acc = v;
+    return true;
+}
+
+/* NULL for an operation that is not an exact integer one. */
+static df__step_fn df__step_for(df_agg_op op)
+{
+    switch (op) {
+    case DF__AGG_SUM_INT: return df__step_sum;
+    case DF__AGG_MIN_INT: return df__step_min;
+    case DF__AGG_MAX_INT: return df__step_max;
+    default:              return NULL;
+    }
+}
+
+/* Apply step to every value of an integer column. Sets no message. */
+static df__int_result df__int_fold(const void *col, df__step_fn step, bool empty_ok, int64_t *out)
+{
     int64_t acc = 0, v = 0;
     size_t n = 0;
     for (size_t r = 0; r < df_len(col); r++) {
         if (df_is_null(col, r))
             continue;
-        if (!df__col_val_i64(col, r, &v) || (op == DF__AGG_SUM_INT && !df__add_i64(&acc, v)))
+        if (!df__col_val_i64(col, r, &v) || !step(&acc, n, v))
             return DF__INT_OVERFLOW;
-        if (op != DF__AGG_SUM_INT && (n == 0 || (op == DF__AGG_MIN_INT ? v < acc : v > acc)))
-            acc = v;
-
         n++;
     }
 
-    if (n == 0 && op != DF__AGG_SUM_INT)
+    if (n == 0 && !empty_ok)
         return DF__INT_EMPTY;
 
     *out = acc;
     return DF__INT_OK;
 }
 
+typedef double (*df__f64_fn)(const void *col);
+
+/* The sum of no values is 0. */
+static df__int_result df__int_sum(const void *col, int64_t *out)
+{
+    return df__int_fold(col, df__step_sum, true, out);
+}
+
+static df__int_result df__int_min(const void *col, int64_t *out)
+{
+    if (df__hdr(col)->is_uns)
+        return df__col_uns_extreme(col, true, out);
+    return df__int_fold(col, df__step_min, false, out);
+}
+
+static df__int_result df__int_max(const void *col, int64_t *out)
+{
+    if (df__hdr(col)->is_uns)
+        return df__col_uns_extreme(col, false, out);
+    return df__int_fold(col, df__step_max, false, out);
+}
+
 /* Exact for an integer column, a double for any other number column. */
-static df_val df__col_num(const void *col, df_agg_op int_op, double f)
+static df_val df__col_num(const void *col, df__int_fn exact, df__f64_fn approx)
 {
     df_val r = { DF_VAL_NULL, { 0 } };
     if (!df__col_is_num(col))
         return r;
 
     if (!df__col_is_int(col)) {
+        double f = approx(col);
         if (f == f) {
             r.type = DF_VAL_FLOAT;
             r.f = f;
@@ -283,30 +338,30 @@ static df_val df__col_num(const void *col, df_agg_op int_op, double f)
         return r;
     }
 
-    int64_t exact = 0;
-    df__int_result res = df__col_int_stat(col, int_op, &exact);
+    int64_t value = 0;
+    df__int_result res = exact(col, &value);
     if (res == DF__INT_OVERFLOW)
         df__set_error("integer overflow: the exact result does not fit in int64_t");
     if (res == DF__INT_OK) {
         r.type = DF_VAL_INT;
-        r.i = exact;
+        r.i = value;
     }
     return r;
 }
 
 DF_API df_val df_col_sum(const void *col)
 {
-    return df__col_num(col, DF__AGG_SUM_INT, df__col_sum_f64(col));
+    return df__col_num(col, df__int_sum, df__col_sum_f64);
 }
 
 DF_API df_val df_col_min(const void *col)
 {
-    return df__col_num(col, DF__AGG_MIN_INT, df__col_min_f64(col));
+    return df__col_num(col, df__int_min, df__col_min_f64);
 }
 
 DF_API df_val df_col_max(const void *col)
 {
-    return df__col_num(col, DF__AGG_MAX_INT, df__col_max_f64(col));
+    return df__col_num(col, df__int_max, df__col_max_f64);
 }
 
 typedef struct {
@@ -1145,6 +1200,8 @@ static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
     if (df__acc_fast(accs, agg->op, src, row_gid, nrows))
         return true;
 
+    df__step_fn step = df__step_for(agg->op);
+
     for (size_t r = 0; r < nrows; r++) {
         df__acc *a = &accs[row_gid[r]];
         if (agg->op == DF_AGG_COUNT) {
@@ -1157,16 +1214,12 @@ static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
         if (df_is_null(src, r)) 
             continue;
 
-        if (df__agg_is_int(agg->op)) {
+        if (step) {
             int64_t v = 0;
-            if (!df__col_val_i64(src, r, &v)
-                || (agg->op == DF__AGG_SUM_INT && !df__add_i64(&a->exact, v))) {
+            if (!df__col_val_i64(src, r, &v) || !step(&a->exact, a->count, v)) {
                 df__set_error("integer overflow in '%s'", agg->alias);
                 return false;
             }
-            if (agg->op != DF__AGG_SUM_INT
-                && (a->count == 0 || (agg->op == DF__AGG_MIN_INT ? v < a->exact : v > a->exact)))
-                a->exact = v;
             a->count++;
             continue;
         }
@@ -1337,6 +1390,10 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
         size_t ci = df__agg_find_col(df, aggs[a].col);
         if (ci == SIZE_MAX) {
             df__set_error("group by: no column '%s'", aggs[a].col ? aggs[a].col : "(null)");
+            return false;
+        }
+        if ((int)aggs[a].op < 0 || aggs[a].op > DF_AGG_NUNIQUE) {
+            df__set_error("group by: unknown aggregation for '%s'", aggs[a].alias);
             return false;
         }
         if (aggs[a].op != DF_AGG_COUNT && aggs[a].op != DF_AGG_NUNIQUE

@@ -9,7 +9,7 @@
 ```c
 #include "df.h"
 
-df_t *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts)
+df_t *df_read_csv_mem_opts(buf, len, ...)
 ```
 
 ## DESCRIPTION
@@ -21,7 +21,7 @@ Here `infer_quoted` reads a file that puts quotes around every value.
 |---|---|
 | `buf` | The CSV text. |
 | `len` | Its length in bytes. |
-| `opts` | The options. |
+| `...` | Options to set, such as `.delim = ';'`. At least one. |
 
 ## RETURN VALUE
 

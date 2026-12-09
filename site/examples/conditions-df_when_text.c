@@ -13,9 +13,8 @@ int main(void)
         "dan,blue,60\n"
         "eve,red,\n";
 
-    df_t *df = df_read_csv_mem_opts(csv, strlen(csv), (df_csv_opts){
-        .where = DF_WHERE(df_when_text("name", DF_GT, "bob")),
-    });
+    df_t *df = df_read_csv_mem_opts(csv, strlen(csv),
+        .where = DF_WHERE(df_when_text("name", DF_GT, "bob")));
     df_print(df, 0);
     df_free(df);
     return 0;

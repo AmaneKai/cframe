@@ -855,10 +855,10 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
 
 DF_API bool df_write_csv(const df_t *df, const char *path)
 {
-    return df_write_csv_opts(df, path, (df_write_opts){0});
+    return df__write_csv_opts(df, path, (df_write_opts){0});
 }
 
-DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
+DF_API bool df__write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
 {
     if (!opts.delim)
         opts.delim = ',';
@@ -1670,7 +1670,7 @@ done:
     return df;
 }
 
-DF_API df_t *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts)
+DF_API df_t *df__read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts)
 {
     if (!buf || len == 0) {
         df__set_error("CSV: the input is empty");
@@ -1681,7 +1681,7 @@ DF_API df_t *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts)
     return df__csv_read(&s, opts);
 }
 
-DF_API df_t *df_read_csv_opts(const char *path, df_csv_opts opts)
+DF_API df_t *df__read_csv_opts(const char *path, df_csv_opts opts)
 {
     if (!path) {
         df__set_error("CSV: no path");
@@ -1700,10 +1700,10 @@ DF_API df_t *df_read_csv_opts(const char *path, df_csv_opts opts)
 
 DF_API df_t *df_read_csv_mem(const char *buf, size_t len)
 {
-    return df_read_csv_mem_opts(buf, len, (df_csv_opts){0});
+    return df__read_csv_mem_opts(buf, len, (df_csv_opts){0});
 }
 
 DF_API df_t *df_read_csv(const char *path)
 {
-    return df_read_csv_opts(path, (df_csv_opts){0});
+    return df__read_csv_opts(path, (df_csv_opts){0});
 }

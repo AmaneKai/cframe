@@ -9,7 +9,7 @@
 ```c
 #include "df.h"
 
-df_t *df_read_parquet_opts(const char *path, df_parquet_opts opts)
+df_read_parquet_opts(path, ...)
 ```
 
 ## DESCRIPTION

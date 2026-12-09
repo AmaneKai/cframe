@@ -9,7 +9,7 @@
 ```c
 #include "df.h"
 
-bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
+df_write_csv_opts(df, path, ...)
 ```
 
 ## DESCRIPTION
@@ -25,7 +25,7 @@ bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts)
 |---|---|
 | `df` | The dataframe. |
 | `path` | The file name. |
-| `opts` | The options. |
+| `...` | Options to set, such as `.delim = ';'`. At least one. |
 
 ## RETURN VALUE
 

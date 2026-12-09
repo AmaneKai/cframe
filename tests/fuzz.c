@@ -113,7 +113,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             .skip_rows = (mode & 128) ? 1u : 0u,
             .where = (mode & 6) == 6 ? DF_WHERE(df_when("b", DF_GT, 0)) : NULL,
         };
-        df = df_read_csv_mem_opts((const char *)body, n, o);
+        df = df__read_csv_mem_opts((const char *)body, n, o);
     }
 
     df_free(df);

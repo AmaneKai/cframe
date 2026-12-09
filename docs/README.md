@@ -90,10 +90,9 @@ Run it from `examples/titanic/`.
 
 int main(void)
 {
-    df_t *df = df_read_csv_opts("titanic.csv", (df_csv_opts){
+    df_t *df = df_read_csv_opts("titanic.csv",
         .usecols = DF_COLS("sex", "age", "fare", "survived"),
-        .types   = DF_TYPES({"age", DF_CSV_FLOAT}),
-    });
+        .types   = DF_TYPES({"age", DF_CSV_FLOAT}));
     if (!df) {
         puts(df_error());
         return 1;

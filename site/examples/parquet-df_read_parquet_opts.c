@@ -4,10 +4,9 @@
 
 int main(void)
 {
-    df_t *df = df_read_parquet_opts("data/sample.parquet", (df_parquet_opts){
+    df_t *df = df_read_parquet_opts("data/sample.parquet",
         .usecols  = DF_COLS("s", "f64"),
-        .max_rows = 4,
-    });
+        .max_rows = 4);
     df_print(df, 0);
     df_free(df);
     return 0;

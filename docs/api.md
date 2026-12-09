@@ -539,13 +539,14 @@ a NUL byte in a field that CFrames reads, or UTF-16 input.
 Warning: unquoted values are converted. `00501` becomes the number 501,
 and the country code `NA` becomes a null.
 
-### `df_read_csv_opts(path, opts)` and `df_read_csv_mem_opts(buf, len, opts)`
+### `df_read_csv_opts(path, ...)` and `df_read_csv_mem_opts(buf, len, ...)`
+
+The `_opts` forms are macros. Name the options you need, such as `.delim = ';'`. They need at least one option; with none, call `df_read_csv` or `df_read_csv_mem`.
 
 ```c
-df_t *df = df_read_csv_opts("trips.csv", (df_csv_opts){
+df_t *df = df_read_csv_opts("trips.csv",
     .usecols = DF_COLS("zip", "pickup", "fare"),
-    .types   = DF_TYPES({"zip", DF_CSV_STRING}, {"pickup", DF_CSV_DATETIME}),
-});
+    .types   = DF_TYPES({"zip", DF_CSV_STRING}, {"pickup", DF_CSV_DATETIME}));
 if (!df) puts(df_error());
 ```
 
@@ -637,13 +638,12 @@ A round trip does not keep these:
 
 Reads a CSV or a Parquet file. A Parquet file starts with the bytes `PAR1`. Any other file is read as CSV.
 
-### `df_read_parquet(path)`, `df_read_parquet_opts(path, opts)`, `df_read_parquet_mem(buf, len, opts)`
+### `df_read_parquet(path)`, `df_read_parquet_opts(path, ...)`, `df_read_parquet_mem(buf, len, opts)`
 
 ```c
-df_t *df = df_read_parquet_opts("trips.parquet", (df_parquet_opts){
+df_t *df = df_read_parquet_opts("trips.parquet",
     .usecols  = DF_COLS("pickup", "fare"),
-    .max_rows = 1000,
-});
+    .max_rows = 1000);
 if (!df) puts(df_error());
 ```
 
@@ -804,9 +804,8 @@ A rolling sum stays correct after an infinity or a huge value leaves the window.
 ## Conditions and large files
 
 ```c
-df_t *df = df_read_csv_opts("sales.csv", (df_csv_opts){
-    .where = DF_WHERE(df_when("amount", DF_GT, 100), df_when_text("city", DF_EQ, "Tokyo")),
-});
+df_t *df = df_read_csv_opts("sales.csv",
+    .where = DF_WHERE(df_when("amount", DF_GT, 100), df_when_text("city", DF_EQ, "Tokyo")));
 
 df_chunks *it = df_chunks_csv("huge.csv", (df_csv_opts){0}, 100000);
 for (df_t *part; (part = df_chunks_next(it)); df_free(part)) {
@@ -825,12 +824,12 @@ Give every loaded column a type in `types` to skip that read.
 ## Output, messy input and replacing
 
 ```c
-df_write_csv_opts(df, "out.csv", (df_write_opts){
-    .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED });
-df_print_with(df, (df_print_opts){ .float_decimals = 2, .thousands_sep = ',' });
+df_write_csv_opts(df, "out.csv",
+    .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED);
+df_print_with(df, .float_decimals = 2, .thousands_sep = ',');
 
-df_t *in = df_read_csv_opts("in.csv", (df_csv_opts){
-    .types = DF_TYPES({"price", DF_CSV_FLOAT}), .bad_as_null = true });
+df_t *in = df_read_csv_opts("in.csv",
+    .types = DF_TYPES({"price", DF_CSV_FLOAT}), .bad_as_null = true);
 
 char **raw = df_col(df, "price", char *);
 df_derive_replace(df, "price", double, i, raw[i] ? strtod(raw[i], NULL) : 0);

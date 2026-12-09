@@ -153,10 +153,10 @@ static void df__print_cell(const char *s, size_t width, bool right)
 
 DF_API void df_print(const df_t *df, size_t max_rows)
 {
-    df_print_with(df, (df_print_opts){ .max_rows = max_rows });
+    df__print_with(df, (df_print_opts){ .max_rows = max_rows });
 }
 
-DF_API void df_print_with(const df_t *df, df_print_opts opts)
+DF_API void df__print_with(const df_t *df, df_print_opts opts)
 {
     size_t max_rows = opts.max_rows;
     if (!df || !df->ncols) {

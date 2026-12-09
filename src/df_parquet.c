@@ -2016,7 +2016,7 @@ static df_t *df__pq_read(df__src *s, df_parquet_opts o)
     return df;
 }
 
-DF_API df_t *df_read_parquet_opts(const char *path, df_parquet_opts opts)
+DF_API df_t *df__read_parquet_opts(const char *path, df_parquet_opts opts)
 {
     df__src s;
     if (!df__src_open(&s, path, "df_read_parquet_mem"))
@@ -2030,7 +2030,7 @@ DF_API df_t *df_read_parquet_opts(const char *path, df_parquet_opts opts)
 
 DF_API df_t *df_read_parquet(const char *path)
 {
-    return df_read_parquet_opts(path, (df_parquet_opts){0});
+    return df__read_parquet_opts(path, (df_parquet_opts){0});
 }
 
 DF_API df_t *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts)

@@ -1081,7 +1081,7 @@ static void test_print_small_float(void)
     df_free(df);
 }
 
-static df_t *csv_opts_of(const char *s, df_csv_opts o) { return df_read_csv_mem_opts(s, strlen(s), o); }
+static df_t *csv_opts_of(const char *s, df_csv_opts o) { return df__read_csv_mem_opts(s, strlen(s), o); }
 
 static void test_fill_null_refuses_df_null(void)
 {
@@ -1173,7 +1173,7 @@ static void test_csv_bool_and_time(void)
 
     const char *path = "build_test_time.csv";
     assert(df_write_csv(copy, path));
-    df_t *back = df_read_csv_opts(path, o);
+    df_t *back = df__read_csv_opts(path, o);
     remove(path);
     assert(back && df_col(back, "t", df_datetime)[0].us == t[0].us && df_col(back, "d", df_date)[1].days == -1);
     df_free(df); df_free(copy); df_free(back);
@@ -1679,8 +1679,7 @@ static void test_parquet(void)
     check_parquet_types(df, 0);
     df_free(df);
 
-    df = df_read_parquet_opts("tests/data/types_v2.parquet",
-                              (df_parquet_opts){ .usecols = DF_COLS("s", "i32"), .max_rows = 20 });
+    df = df_read_parquet_opts("tests/data/types_v2.parquet", .usecols = DF_COLS("s", "i32"), .max_rows = 20);
     assert(df && df->ncols == 2 && df_nrows(df) == 20 && df_col(df, "i32", int32_t)[18] == 17993
            && df_is_null(df_col(df, "i32", int32_t), 19));
     df_free(df);
@@ -1707,11 +1706,10 @@ static void test_parquet(void)
 
     assert(!df_read_parquet("tests/data/zstd.parquet") && strstr(df_error(), "ZSTD"));
     assert(!df_read_parquet("tests/data/nested.parquet") && strstr(df_error(), "nested"));
-    df = df_read_parquet_opts("tests/data/nested.parquet", (df_parquet_opts){ .usecols = DF_COLS("x") });
+    df = df_read_parquet_opts("tests/data/nested.parquet", .usecols = DF_COLS("x"));
     assert(df && df_nrows(df) == 2);
     df_free(df);
-    assert(!df_read_parquet_opts("tests/data/types_v2.parquet",
-                                 (df_parquet_opts){ .usecols = DF_COLS("zz") }) && strstr(df_error(), "zz"));
+    assert(!df_read_parquet_opts("tests/data/types_v2.parquet", .usecols = DF_COLS("zz")) && strstr(df_error(), "zz"));
     assert(!df_read_parquet("tests/test_main.c") && strstr(df_error(), "not a Parquet"));
 
     /* Damaged files fail or load, but never crash. Failed allocations leak nothing. */
@@ -2128,32 +2126,32 @@ static void test_where_and_chunks(void)
     assert(df_chunks_ok(quick) && rows == 250);
     df_chunks_close(quick);
 
-    df_t *w = df_read_csv_opts(path, (df_csv_opts){
-        .where = DF_WHERE(df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")) });
+    df_t *w = df_read_csv_opts(path,
+        .where = DF_WHERE(df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));
     assert(keep_where(whole, df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));
     assert(w && df_nrows(w) == df_nrows(whole) && df_nrows(w) == 50);
     assert(df_col(w, "id", int64_t)[0] == df_col(whole, "id", int64_t)[0]);
     df_free(w);
 
-    w = df_read_csv_opts(path, (df_csv_opts){ .where = DF_WHERE(df_when("id", DF_GT, 1e9)) });
+    w = df_read_csv_opts(path, .where = DF_WHERE(df_when("id", DF_GT, 1e9)));
     assert(w && df_nrows(w) == 0 && w->ncols == 3 && df_col(w, "price", double));
     df_free(w);
-    w = df_read_csv_opts(path, (df_csv_opts){ .max_rows = 10, .where = DF_WHERE(df_when("id", DF_LT, 5)) });
+    w = df_read_csv_opts(path, .max_rows = 10, .where = DF_WHERE(df_when("id", DF_LT, 5)));
     assert(w && df_nrows(w) == 5);
     df_free(w);
 
     /* A null passes no condition; the wrong kind of condition is refused. */
     assert(keep_where(whole, df_when("price", DF_NE, 99)) && df_null_count(df_col(whole, "price", double)) == 0);
     assert(!keep_where(whole, df_when("city", DF_EQ, 1)) && strstr(df_error(), "city"));
-    assert(!df_read_csv_opts(path, (df_csv_opts){ .where = DF_WHERE(df_when("zz", DF_EQ, 1)) })
+    assert(!df_read_csv_opts(path, .where = DF_WHERE(df_when("zz", DF_EQ, 1)))
            && strstr(df_error(), "zz"));
     df_free(whole);
 
     long blocks = live_blocks;
     for (long k = 0; k < 60; k++) {
         fail_after = k;
-        df_t *x = df_read_csv_opts(path, (df_csv_opts){ .na_values = DF_COLS("NA"),
-                                   .where = DF_WHERE(df_when_text("city", DF_EQ, "Tokyo")) });
+        df_t *x = df_read_csv_opts(path, .na_values = DF_COLS("NA"),
+                                   .where = DF_WHERE(df_when_text("city", DF_EQ, "Tokyo")));
         fail_after = -1;
         df_free(x);
         assert(live_blocks == blocks);
@@ -2175,20 +2173,18 @@ static void test_where_and_chunks(void)
     assert(!df_chunks_next(it) && df_chunks_ok(it) && df_chunks_skipped(it) == 3);
     df_chunks_close(it);
 
-    df_t *p = df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
-        .where = DF_WHERE(df_when("n", DF_LT, 30), df_when_text("s", DF_NE, "row0")) });
+    df_t *p = df_read_parquet_opts("tests/data/groups.parquet",
+        .where = DF_WHERE(df_when("n", DF_LT, 30), df_when_text("s", DF_NE, "row0")));
     assert(p && df_nrows(p) == 29 && df_col(p, "n", int32_t)[28] == 29);
     df_free(p);
-    p = df_read_parquet_opts("tests/data/groups.parquet",
-                             (df_parquet_opts){ .where = DF_WHERE(df_when("n", DF_GT, 1000)) });
+    p = df_read_parquet_opts("tests/data/groups.parquet", .where = DF_WHERE(df_when("n", DF_GT, 1000)));
     assert(p && df_nrows(p) == 0 && p->ncols == 2);
     df_free(p);
 
     blocks = live_blocks;
     for (long k = 0; k < 80; k++) {
         fail_after = k;
-        df_t *x = df_read_parquet_opts("tests/data/groups.parquet",
-                                       (df_parquet_opts){ .where = DF_WHERE(df_when("n", DF_GE, 40)) });
+        df_t *x = df_read_parquet_opts("tests/data/groups.parquet", .where = DF_WHERE(df_when("n", DF_GE, 40)));
         fail_after = -1;
         df_free(x);
         assert(live_blocks == blocks);
@@ -2214,37 +2210,37 @@ static void test_write_options(void)
                        df_series("x", double, 1234567.891, -1000.0, 0.5),
                        df_series("n", int, 1000000, -5, DF_NULL));
 
-    assert(df_write_csv_opts(df, path, (df_write_opts){ .quote = DF_QUOTE_NEEDED }));
+    assert(df_write_csv_opts(df, path, .quote = DF_QUOTE_NEEDED));
     assert(strcmp(file_text(path), "s,x,n\n274.59,1234567.891,1000000\na;b,-1000.0,-5\nplain,0.5,\n") == 0);
 
-    assert(df_write_csv_opts(df, path, (df_write_opts){
-        .delim = ';', .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED }));
+    assert(df_write_csv_opts(df, path,
+        .delim = ';', .float_decimals = 2, .thousands_sep = ',', .quote = DF_QUOTE_NEEDED));
     assert(strcmp(file_text(path), "s;x;n\n274.59;1,234,567.89;1000000\n\"a;b\";-1,000.00;-5\nplain;0.50;\n") == 0);
 
     /* A separator equal to the delimiter makes the number quoted. */
-    assert(df_write_csv_opts(df, path, (df_write_opts){ .float_decimals = -1, .thousands_sep = ',' }));
+    assert(df_write_csv_opts(df, path, .float_decimals = -1, .thousands_sep = ','));
     assert(strstr(file_text(path), "\"274.59\",\"1,234,568\",1000000"));
-    assert(df_write_csv_opts(df, path, (df_write_opts){ .thousands_sep = ',',
-                                                        .group_cols = DF_COLS("n") }));
+    assert(df_write_csv_opts(df, path, .thousands_sep = ',',
+                                                        .group_cols = DF_COLS("n")));
     assert(strstr(file_text(path), "1234567.891,\"1,000,000\""));
 
-    assert(df_write_csv_opts(df, path, (df_write_opts){ .quote = DF_QUOTE_ALL }));
+    assert(df_write_csv_opts(df, path, .quote = DF_QUOTE_ALL));
     assert(strstr(file_text(path), "\"plain\",0.5,"));
-    assert(!df_write_csv_opts(df, path, (df_write_opts){ .delim = '"' }));
+    assert(!df_write_csv_opts(df, path, .delim = '"'));
 
     capture_begin();
-    df_print_with(df, (df_print_opts){ .float_decimals = 1, .thousands_sep = ',' });
+    df_print_with(df, .float_decimals = 1, .thousands_sep = ',');
     char out[2048];
     capture_end(out, sizeof(out));
     assert(strstr(out, "1,234,567.9") && strstr(out, "-1,000.0"));
     assert(strstr(out, "1000000") && !strstr(out, "1,000,000"));    /* integers stay whole */
 
     capture_begin();
-    df_print_with(df, (df_print_opts){ .thousands_sep = ',', .group_cols = DF_COLS("n") });
+    df_print_with(df, .thousands_sep = ',', .group_cols = DF_COLS("n"));
     capture_end(out, sizeof(out));
     assert(strstr(out, "1,000,000") && strstr(out, "1234567.89"));
-    assert(!df_write_csv_opts(df, path, (df_write_opts){ .thousands_sep = ',',
-                                                         .group_cols = DF_COLS("zz") }));
+    assert(!df_write_csv_opts(df, path, .thousands_sep = ',',
+                                                         .group_cols = DF_COLS("zz")));
     df_free(df);
 }
 
@@ -2775,34 +2771,29 @@ static void test_csv_stream_regressions(void)
     }
 
     /* Parquet max_rows + where counts pruned row groups against max_rows. */
-    df_t *pq = df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
-        .max_rows = 20, .where = DF_WHERE(df_when("n", DF_GE, 80))
-    });
+    df_t *pq = df_read_parquet_opts("tests/data/groups.parquet",
+        .max_rows = 20, .where = DF_WHERE(df_when("n", DF_GE, 80)));
     assert(pq && df_nrows(pq) == 0);
     df_free(pq);
 
     /* Invalid where is rejected even on header-only CSV and fully pruned Parquet. */
-    assert(!df_read_csv_mem_opts("a,b\n", 4, (df_csv_opts){
-        .where = DF_WHERE(df_when("missing", DF_GT, 0))
-    }));
-    assert(!df_read_csv_mem_opts("a,b\n", 4, (df_csv_opts){
+    assert(!df_read_csv_mem_opts("a,b\n", 4,
+        .where = DF_WHERE(df_when("missing", DF_GT, 0))));
+    assert(!df_read_csv_mem_opts("a,b\n", 4,
         .where = DF_WHERE(df_when_text("a", DF_EQ, "x")),
-        .types = DF_TYPES({ "a", DF_CSV_INT })
-    }));
-    assert(!df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
-        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("missing", DF_GT, 0))
-    }));
-    assert(!df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
-        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("s", DF_EQ, 1))
-    }));
+        .types = DF_TYPES({ "a", DF_CSV_INT })));
+    assert(!df_read_parquet_opts("tests/data/groups.parquet",
+        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("missing", DF_GT, 0))));
+    assert(!df_read_parquet_opts("tests/data/groups.parquet",
+        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("s", DF_EQ, 1))));
 
     /* df_write_csv_opts quotes datetimes / dates / numbers containing custom delimiters. */
     df_datetime *dt = df_series("ts", df_datetime, df_datetime_from_unix(1705321800LL));
     df_t *wdf = df_from(dt, df_series("n", int64_t, -5), df_series("f", double, 1.5));
     char delims[] = { ' ', '-', '.' };
     for (size_t i = 0; i < sizeof(delims); i++) {
-        assert(df_write_csv_opts(wdf, "build_test_delim.csv", (df_write_opts){ .delim = delims[i] }));
-        df_t *back = df_read_csv_opts("build_test_delim.csv", (df_csv_opts){ .delim = delims[i], .infer_quoted = true });
+        assert(df_write_csv_opts(wdf, "build_test_delim.csv", .delim = delims[i]));
+        df_t *back = df_read_csv_opts("build_test_delim.csv", .delim = delims[i], .infer_quoted = true);
         assert(back && df_nrows(back) == 1);
         assert(strcmp(df_col(back, "ts", char *)[0], "2024-01-15 12:30:00") == 0);
         assert(df_col(back, "n", int64_t)[0] == -5);
@@ -2832,9 +2823,8 @@ static void test_csv_stream_regressions(void)
     size_t pos = (size_t)snprintf(big, cap, "x,,\n");
     for (size_t i = 0; i < nrows; i++)
         pos += (size_t)snprintf(big + pos, cap - pos, "%zu,%zu,%zu\n", i, i + 1000000, i + 2000000);
-    df_t *bdf = df_read_csv_mem_opts(big, pos, (df_csv_opts){
-        .where = DF_WHERE(df_when("x", DF_GE, 0))
-    });
+    df_t *bdf = df_read_csv_mem_opts(big, pos,
+        .where = DF_WHERE(df_when("x", DF_GE, 0)));
     assert(bdf && df_nrows(bdf) == nrows);
     assert(df_col_at(bdf, 1, int64_t)[65536] == 1065536);
     assert(df_col_at(bdf, 2, int64_t)[65536] == 2065536);
@@ -3350,8 +3340,8 @@ static void test_time_types(void)
     assert(!keep_where(df, df_when_date("ms", DF_GE, df_date_ymd(1970, 1, 1)))
            && strstr(df_error(), "df_when_datetime"));
     assert(!keep_where(df, df_when_text("d", DF_EQ, "1970-01-01")));
-    assert(!df_read_parquet_opts("tests/data/times.parquet", (df_parquet_opts){
-        .where = DF_WHERE(df_when("d", DF_GE, 1)) }) && strstr(df_error(), "df_when_date"));
+    assert(!df_read_parquet_opts("tests/data/times.parquet",
+        .where = DF_WHERE(df_when("d", DF_GE, 1))) && strstr(df_error(), "df_when_date"));
     df_free(df);
 
     /* A time that does not fit in microseconds is an error, not a wrong value. */
@@ -3433,7 +3423,7 @@ static void test_time_types(void)
     assert(strstr(text, "2024-01-15 12:30:00\n") && strstr(text, "2024-01-15 12:30:00.123456\n")
            && strstr(text, "2024-01-15 12:30:00.5\n") && strstr(text, "1969-12-31 23:59:59.999999\n"));
     assert(df_write_csv(t, path));
-    df_t *back = df_read_csv_opts(path, (df_csv_opts){ .types = DF_TYPES({"t", DF_CSV_DATETIME}) });
+    df_t *back = df_read_csv_opts(path, .types = DF_TYPES({"t", DF_CSV_DATETIME}));
     remove(path);
     assert(back && df_col(back, "t", df_datetime)[1].us == 1705321800123456LL
            && df_col(back, "t", df_datetime)[3].us == -1);
@@ -3443,11 +3433,11 @@ static void test_time_types(void)
     const char *csv = "id,d\n1,2026-01-05\n2,2026-03-01\n3,\n4,2026-02-10\n";
     df_csv_opts typed = { .types = DF_TYPES({"id", DF_CSV_INT}, {"d", DF_CSV_DATE}),
                           .where = DF_WHERE(df_when_date("d", DF_GE, df_date_ymd(2026, 2, 1))) };
-    back = df_read_csv_mem_opts(csv, strlen(csv), typed);
+    back = df__read_csv_mem_opts(csv, strlen(csv), typed);
     assert(back && df_nrows(back) == 2 && df_col(back, "id", int64_t)[1] == 4);
     df_free(back);
     typed.where = DF_WHERE(df_when("d", DF_GE, 1));
-    assert(!df_read_csv_mem_opts(csv, strlen(csv), typed) && strstr(df_error(), "df_when_date"));
+    assert(!df__read_csv_mem_opts(csv, strlen(csv), typed) && strstr(df_error(), "df_when_date"));
 
     /* Memory runs out at every step. */
     for (long step = 0; step < 60; step++) {

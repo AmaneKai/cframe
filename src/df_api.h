@@ -305,8 +305,14 @@ typedef struct {
 
 DF_API df_t  *df_read_csv(const char *path);
 DF_API df_t  *df_read_csv_mem(const char *buf, size_t len);
-DF_API df_t  *df_read_csv_opts(const char *path, df_csv_opts opts);
-DF_API df_t  *df_read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts);
+DF_API df_t  *df__read_csv_opts(const char *path, df_csv_opts opts);
+DF_API df_t  *df__read_csv_mem_opts(const char *buf, size_t len, df_csv_opts opts);
+/* With options. Name the ones you need: df_read_csv_opts(path, .delim = ';'). The
+ * macros need at least one option; with none, call df_read_csv or df_read_csv_mem. */
+#define df_read_csv_opts(path, ...) \
+    df__read_csv_opts((path), (df_csv_opts){ __VA_ARGS__ })
+#define df_read_csv_mem_opts(buf, len, ...) \
+    df__read_csv_mem_opts((buf), (len), (df_csv_opts){ __VA_ARGS__ })
 
 /* False on failure; the file can then be incomplete. */
 DF_API bool   df_write_csv(const df_t *df, const char *path);
@@ -328,7 +334,9 @@ typedef struct {
                                      * integers too, instead of the float ones */
 } df_write_opts;
 
-DF_API bool   df_write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
+DF_API bool   df__write_csv_opts(const df_t *df, const char *path, df_write_opts opts);
+#define df_write_csv_opts(df, path, ...) \
+    df__write_csv_opts((df), (path), (df_write_opts){ __VA_ARGS__ })
 
 /* Parquet: flat columns, uncompressed or Snappy (not Zstd, which polars writes
  * by default). Columns keep their width: read an int32 column as int32_t. */
@@ -339,7 +347,9 @@ typedef struct {
 } df_parquet_opts;
 
 DF_API df_t  *df_read_parquet(const char *path);
-DF_API df_t  *df_read_parquet_opts(const char *path, df_parquet_opts opts);
+DF_API df_t  *df__read_parquet_opts(const char *path, df_parquet_opts opts);
+#define df_read_parquet_opts(path, ...) \
+    df__read_parquet_opts((path), (df_parquet_opts){ __VA_ARGS__ })
 DF_API df_t  *df_read_parquet_mem(const void *buf, size_t len, df_parquet_opts opts);
 
 /* ---------- A file in parts ---------- */
@@ -402,7 +412,9 @@ typedef struct {
     const char *const *group_cols;  /* DF_COLS(...): group exactly these instead */
 } df_print_opts;
 
-DF_API void   df_print_with(const df_t *df, df_print_opts opts);
+DF_API void   df__print_with(const df_t *df, df_print_opts opts);
+#define df_print_with(df, ...) \
+    df__print_with((df), (df_print_opts){ __VA_ARGS__ })
 
 /* The element type of the column at idx, or DF_T_OTHER if there is none. A date
  * column is DF_T_DATE, and a datetime column is DF_T_DATETIME. Compare 64-bit columns with these two names: int64_t is

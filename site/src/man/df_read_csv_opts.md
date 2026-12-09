@@ -9,7 +9,7 @@
 ```c
 #include "df.h"
 
-df_t *df_read_csv_opts(const char *path, df_csv_opts opts)
+df_read_csv_opts(path, ...)
 ```
 
 ## DESCRIPTION
@@ -21,7 +21,7 @@ Loading fewer columns saves memory.
 | Argument | Meaning |
 |---|---|
 | `path` | The file name. |
-| `opts` | The options. |
+| `...` | Options to set, such as `.delim = ';'`. At least one. |
 
 ## RETURN VALUE
 

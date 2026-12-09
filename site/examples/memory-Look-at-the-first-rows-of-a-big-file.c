@@ -10,7 +10,7 @@ int main(void)
         fprintf(f, "%d\n", i);
     fclose(f);
 
-    df_t *df = df_read_csv_opts("big.csv", (df_csv_opts){ .max_rows = 3 });
+    df_t *df = df_read_csv_opts("big.csv", .max_rows = 3);
     df_print(df, 0);
     df_free(df);
     return 0;

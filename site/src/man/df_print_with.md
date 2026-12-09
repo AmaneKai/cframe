@@ -9,7 +9,7 @@
 ```c
 #include "df.h"
 
-void df_print_with(const df_t *df, df_print_opts opts)
+df_print_with(df, ...)
 ```
 
 ## DESCRIPTION
@@ -22,7 +22,7 @@ void df_print_with(const df_t *df, df_print_opts opts)
 | Argument | Meaning |
 |---|---|
 | `df` | The dataframe. |
-| `opts` | The options. |
+| `...` | Options to set, such as `.delim = ';'`. At least one. |
 
 ## RETURN VALUE
 

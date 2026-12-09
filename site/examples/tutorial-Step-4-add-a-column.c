@@ -13,9 +13,8 @@ int main(void)
           "2026-03-01,Osaka,bag,1,30\n", f);
     fclose(f);
 
-    df_t *df = df_read_csv_opts("orders.csv", (df_csv_opts){
-        .types = DF_TYPES({"date", DF_CSV_DATE}),
-    });
+    df_t *df = df_read_csv_opts("orders.csv",
+        .types = DF_TYPES({"date", DF_CSV_DATE}));
     if (!df) {
         puts(df_error());
         return 1;
