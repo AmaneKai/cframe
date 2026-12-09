@@ -759,14 +759,14 @@ The input does not change, so you do not need `df_clone`.
 
 ```c
 df_t *g = df_summarize(df, DF_COLS("city", "year"),
-                       df_count_col("price", "n"), df_sum_int("qty", "total"));
+                       df_count_col("price", "n"), df_sum("qty", "total"));
 ```
 
 `df_count` counts rows. `df_count_col` counts the values that are not null.
 
-In a group, sum, min and max return `double`, which is not exact above 2^53.
-For integer columns, `df_sum_int`, `df_min_int` and `df_max_int` give exact `int64_t` columns.
-They fail on overflow.
+In a group, sum, min and max of an integer or date column give an exact `int64_t` column
+(a date column for min and max). A float column gives `double`.
+An integer sum that does not fit in `int64_t` fails.
 
 ```c
 df_t *all = df_join(users, orders, "id", DF_JOIN_LEFT);

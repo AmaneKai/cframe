@@ -242,26 +242,26 @@ static df__int_result df__col_uns_extreme(const void *col, bool want_min, int64_
     return DF__INT_OK;
 }
 
-/* op is DF_AGG_SUM_INT, DF_AGG_MIN_INT or DF_AGG_MAX_INT. Sets no message. */
+/* op is DF__AGG_SUM_INT, DF__AGG_MIN_INT or DF__AGG_MAX_INT. Sets no message. */
 static df__int_result df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
 {
-    if (op != DF_AGG_SUM_INT && df__hdr(col)->is_uns)
-        return df__col_uns_extreme(col, op == DF_AGG_MIN_INT, out);
+    if (op != DF__AGG_SUM_INT && df__hdr(col)->is_uns)
+        return df__col_uns_extreme(col, op == DF__AGG_MIN_INT, out);
 
     int64_t acc = 0, v = 0;
     size_t n = 0;
     for (size_t r = 0; r < df_len(col); r++) {
         if (df_is_null(col, r))
             continue;
-        if (!df__col_val_i64(col, r, &v) || (op == DF_AGG_SUM_INT && !df__add_i64(&acc, v)))
+        if (!df__col_val_i64(col, r, &v) || (op == DF__AGG_SUM_INT && !df__add_i64(&acc, v)))
             return DF__INT_OVERFLOW;
-        if (op != DF_AGG_SUM_INT && (n == 0 || (op == DF_AGG_MIN_INT ? v < acc : v > acc)))
+        if (op != DF__AGG_SUM_INT && (n == 0 || (op == DF__AGG_MIN_INT ? v < acc : v > acc)))
             acc = v;
 
         n++;
     }
 
-    if (n == 0 && op != DF_AGG_SUM_INT)
+    if (n == 0 && op != DF__AGG_SUM_INT)
         return DF__INT_EMPTY;
 
     *out = acc;
@@ -296,17 +296,17 @@ static df_val df__col_num(const void *col, df_agg_op int_op, double f)
 
 DF_API df_val df_col_sum(const void *col)
 {
-    return df__col_num(col, DF_AGG_SUM_INT, df__col_sum_f64(col));
+    return df__col_num(col, DF__AGG_SUM_INT, df__col_sum_f64(col));
 }
 
 DF_API df_val df_col_min(const void *col)
 {
-    return df__col_num(col, DF_AGG_MIN_INT, df__col_min_f64(col));
+    return df__col_num(col, DF__AGG_MIN_INT, df__col_min_f64(col));
 }
 
 DF_API df_val df_col_max(const void *col)
 {
-    return df__col_num(col, DF_AGG_MAX_INT, df__col_max_f64(col));
+    return df__col_num(col, DF__AGG_MAX_INT, df__col_max_f64(col));
 }
 
 typedef struct {
@@ -1091,7 +1091,7 @@ static bool df__group_rows(void *const *keys, size_t nkeys, size_t nrows,
 
 static bool df__agg_is_int(df_agg_op op)
 {
-    return op == DF_AGG_SUM_INT || op == DF_AGG_MIN_INT || op == DF_AGG_MAX_INT;
+    return op == DF__AGG_SUM_INT || op == DF__AGG_MIN_INT || op == DF__AGG_MAX_INT;
 }
 
 static inline void df__acc_add(df__acc *a, double v)
@@ -1160,12 +1160,12 @@ static bool df__acc_column(df__acc *accs, const df_agg *agg, const void *src,
         if (df__agg_is_int(agg->op)) {
             int64_t v = 0;
             if (!df__col_val_i64(src, r, &v)
-                || (agg->op == DF_AGG_SUM_INT && !df__add_i64(&a->exact, v))) {
+                || (agg->op == DF__AGG_SUM_INT && !df__add_i64(&a->exact, v))) {
                 df__set_error("integer overflow in '%s'", agg->alias);
                 return false;
             }
-            if (agg->op != DF_AGG_SUM_INT
-                && (a->count == 0 || (agg->op == DF_AGG_MIN_INT ? v < a->exact : v > a->exact)))
+            if (agg->op != DF__AGG_SUM_INT
+                && (a->count == 0 || (agg->op == DF__AGG_MIN_INT ? v < a->exact : v > a->exact)))
                 a->exact = v;
             a->count++;
             continue;
@@ -1259,7 +1259,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
     bool counts = agg->op == DF_AGG_COUNT || agg->op == DF_AGG_NUNIQUE;
     bool is_i64 = counts || df__agg_is_int(agg->op);
     /* The smallest or largest date is a date, in the type of the column. */
-    bool timed = (agg->op == DF_AGG_MIN_INT || agg->op == DF_AGG_MAX_INT)
+    bool timed = (agg->op == DF__AGG_MIN_INT || agg->op == DF__AGG_MAX_INT)
               && src && df__hdr(src)->time_kind;
     size_t esz = timed ? df__hdr(src)->elem_size : is_i64 ? sizeof(int64_t) : sizeof(double);
 
@@ -1274,7 +1274,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
 
     for (size_t g = 0; g < ngroups; g++) {
         bool empty = accs[g].count == 0 && !counts
-                  && agg->op != DF_AGG_SUM && agg->op != DF_AGG_SUM_INT;
+                  && agg->op != DF_AGG_SUM && agg->op != DF__AGG_SUM_INT;
         if (empty) {
             void *next = df__col_push_null(col, esz);
             if (!next) {
@@ -1344,15 +1344,11 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
             df__set_error("group by: column '%s' is not numeric", aggs[a].col);
             return false;
         }
-        bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF_AGG_SUM_INT
+        bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF__AGG_SUM_INT
                  || aggs[a].op == DF_AGG_MEAN || aggs[a].op == DF_AGG_MEDIAN;
         if (adds && df__hdr(df->cols[ci])->time_kind) {
             df__set_error("group by: cannot take a sum, mean or median of date column '%s'",
                           aggs[a].col);
-            return false;
-        }
-        if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
-            df__set_error("group by: column '%s' is not an integer column", aggs[a].col);
             return false;
         }
     }
@@ -1404,11 +1400,13 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
         const void *src = aggs[a].col ? df->cols[df__agg_find_col(df, aggs[a].col)] : NULL;
         df__acc *cur = accs ? &accs[a * ngroups] : NULL;
 
-        /* The min or max of a date column is a date, so keep it as int64. */
+        /* An integer or date column gives an exact integer result. The min or max of a
+         * date column is a date. */
         df_agg agg = aggs[a];
-        if (src && df__hdr(src)->time_kind) {
-            if (agg.op == DF_AGG_MIN) agg.op = DF_AGG_MIN_INT;
-            if (agg.op == DF_AGG_MAX) agg.op = DF_AGG_MAX_INT;
+        if (src && df__col_is_int(src)) {
+            if (agg.op == DF_AGG_SUM) agg.op = DF__AGG_SUM_INT;
+            if (agg.op == DF_AGG_MIN) agg.op = DF__AGG_MIN_INT;
+            if (agg.op == DF_AGG_MAX) agg.op = DF__AGG_MAX_INT;
         }
         if (ngroups > 0) {
             bool done_ok = agg.op == DF_AGG_MEDIAN

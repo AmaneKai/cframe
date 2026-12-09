@@ -74,12 +74,10 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_lead`](man/df_lead.md) | gives the value from a later row |
 | [`df_len`](man/df_len.md) | returns the number of values in a column |
 | [`df_max`](man/df_max.md) | returns the largest value of each group |
-| [`df_max_int`](man/df_max_int.md) | returns the exact largest integer |
 | [`df_mean`](man/df_mean.md) | returns the average of each group |
 | [`df_median`](man/df_median.md) | returns the median of each group |
 | [`df_microsecond`](man/df_microsecond.md) | returns the microseconds after the second |
 | [`df_min`](man/df_min.md) | returns the smallest value of each group |
-| [`df_min_int`](man/df_min_int.md) | returns the exact smallest integer |
 | [`df_minute`](man/df_minute.md) | returns the minute |
 | [`df_month`](man/df_month.md) | returns the month, from 1 to 12 |
 | [`df_new`](man/df_new.md) | makes an empty dataframe |
@@ -125,7 +123,6 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_str_trim`](man/df_str_trim.md) | removes spaces from both ends of every string |
 | [`df_str_upper`](man/df_str_upper.md) | makes every string upper case |
 | [`df_sum`](man/df_sum.md) | adds the values of each group |
-| [`df_sum_int`](man/df_sum_int.md) | adds integers exactly |
 | [`df_summarize`](man/df_summarize.md) | groups by one or more columns |
 | [`df_tail`](man/df_tail.md) | keeps the last `n` rows |
 | [`df_threads`](man/df_threads.md) | returns how many threads CFrames will use |

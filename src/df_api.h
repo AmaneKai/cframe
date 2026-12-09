@@ -670,9 +670,9 @@ typedef enum {
     DF_AGG_MEAN,
     DF_AGG_MIN,
     DF_AGG_MAX,
-    DF_AGG_SUM_INT,
-    DF_AGG_MIN_INT,
-    DF_AGG_MAX_INT,
+    DF__AGG_SUM_INT,    /* private: df_sum, df_min and df_max pick these for integers */
+    DF__AGG_MIN_INT,
+    DF__AGG_MAX_INT,
     DF_AGG_MEDIAN,
     DF_AGG_NUNIQUE
 } df_agg_op;
@@ -683,8 +683,9 @@ typedef struct {
     const char *alias;    /* the name of the result column */
 } df_agg;
 
-/* df_count counts rows; df_count_col counts the values that are not null. The
- * _int forms give exact int64_t results. */
+/* df_count counts rows; df_count_col counts the values that are not null. df_sum,
+ * df_min and df_max give an exact int64_t for an integer or date column and a
+ * double for a float column. */
 #define df_count(alias)          ((df_agg){ NULL,  DF_AGG_COUNT,   (alias) })
 #define df_count_col(col, alias) ((df_agg){ (col), DF_AGG_COUNT,   (alias) })
 #define df_sum(col, alias)       ((df_agg){ (col), DF_AGG_SUM,     (alias) })
@@ -692,9 +693,6 @@ typedef struct {
 #define df_min(col, alias)       ((df_agg){ (col), DF_AGG_MIN,     (alias) })
 #define df_max(col, alias)       ((df_agg){ (col), DF_AGG_MAX,     (alias) })
 #define df_median(col, alias)    ((df_agg){ (col), DF_AGG_MEDIAN,  (alias) })
-#define df_sum_int(col, alias)   ((df_agg){ (col), DF_AGG_SUM_INT, (alias) })
-#define df_min_int(col, alias)   ((df_agg){ (col), DF_AGG_MIN_INT, (alias) })
-#define df_max_int(col, alias)   ((df_agg){ (col), DF_AGG_MAX_INT, (alias) })
 /* The number of different values that are not null. For the share of rows that
  * pass a test, take df_mean of a bool column: the result is from 0 to 1. */
 #define df_nunique(col, alias)   ((df_agg){ (col), DF_AGG_NUNIQUE, (alias) })

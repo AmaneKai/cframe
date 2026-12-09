@@ -23,11 +23,12 @@ df_sum(col, alias)
 
 ## RETURN VALUE
 
-A `double` column.
+An `int64_t` column for an integer column.
+A float column gives `double`.
 
 ## ERRORS
 
-This function does not report errors.
+An integer sum that does not fit in `int64_t` fails, and `df_summarize` returns NULL.
 
 ## EXAMPLES
 
@@ -43,4 +44,4 @@ Output:
 
 ## SEE ALSO
 
-[`df_summarize`](df_summarize.md), [`df_groupby`](df_groupby.md), [`df_count`](df_count.md), [`df_count_col`](df_count_col.md), [`df_mean`](df_mean.md), [`df_min`](df_min.md), [`df_max`](df_max.md), [`df_median`](df_median.md), [`df_sum_int`](df_sum_int.md), [`df_min_int`](df_min_int.md), [`df_max_int`](df_max_int.md), [Group](../group.md)
+[`df_summarize`](df_summarize.md), [`df_groupby`](df_groupby.md), [`df_count`](df_count.md), [`df_count_col`](df_count_col.md), [`df_mean`](df_mean.md), [`df_min`](df_min.md), [`df_max`](df_max.md), [`df_median`](df_median.md), [Group](../group.md)

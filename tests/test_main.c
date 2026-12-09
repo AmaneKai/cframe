@@ -1334,8 +1334,8 @@ static void test_exact_integers(void)
     assert(df_col_min(vals).i == 0);
     assert(df_val_f64(df_col_sum(vals)) == 9007199254740992.0);   /* as a double it rounds */
 
-    df_t *g = df_summarize(df, DF_COLS("k"), df_sum_int("v", "s"), df_max_int("v", "m"),
-                           df_min_int("v", "lo"));
+    df_t *g = df_summarize(df, DF_COLS("k"), df_sum("v", "s"), df_max("v", "m"),
+                           df_min("v", "lo"));
     assert(g && df_col(g, "s", int64_t)[0] == 9007199254740993LL);
     assert(df_col(g, "m", int64_t)[0] == 9007199254740993LL && df_col(g, "lo", int64_t)[0] == 0);
     assert(df_is_null(df_col(g, "m", int64_t), 1));
@@ -1343,7 +1343,7 @@ static void test_exact_integers(void)
 
     df = csv_of("v\n9223372036854775807\n1\n");
     assert(df_val_is_null(df_col_sum(df_col(df, "v", int64_t))) && strstr(df_error(), "overflow"));
-    assert(!df_summarize(df, DF_COLS("v"), df_sum_int("zz", "s")));
+    assert(!df_summarize(df, DF_COLS("v"), df_sum("zz", "s")));
     df_free(df);
 }
 
@@ -1382,7 +1382,6 @@ static void test_dates_stay_dates(void)
 
     assert(!df_summarize(df, DF_COLS("k"), df_sum("d", "s")) && strstr(df_error(), "date"));
     assert(!df_summarize(df, DF_COLS("k"), df_mean("d", "s")));
-    assert(!df_summarize(df, DF_COLS("k"), df_sum_int("d", "s")));
 
     /* df_describe shows the first and last date, also when memory runs out. */
     char text[4096];
@@ -3374,7 +3373,7 @@ static void test_time_types(void)
 
     df_t *g = df_summarize(a, DF_COLS("d"), df_count("rows"), df_sum("n", "total"));
     assert(g && df_nrows(g) == 4 && df_col_type(g, 0) == DF_T_DATE);
-    assert(df_col(g, "total", double)[0] == 1 && df_col(g, "total", double)[1] == 7);  /* 2+5 */
+    assert(df_col(g, "total", int64_t)[0] == 1 && df_col(g, "total", int64_t)[1] == 7);  /* 2+5 */
     assert(df_col(g, "rows", int64_t)[1] == 2 && df_col(g, "d", df_date)[3].days == -1);
     df_free(g);
     g = df_summarize(a, DF_COLS("k"), df_min("d", "first"), df_max("d", "last"));

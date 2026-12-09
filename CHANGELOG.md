@@ -14,6 +14,7 @@ The first release. The API can still change.
 - Date and datetime types: `df_date` takes 4 bytes, and `df_datetime` keeps microseconds.
 - Filter, sort, select, rename and computed columns.
 - Statistics, median, group-by and joins on one or more keys.
+- `df_sum`, `df_min` and `df_max` in a group give an exact `int64_t` column for integer and date columns, and `double` for float columns. `df_sum_int`, `df_min_int` and `df_max_int` are removed.
 - `df_col_sum`, `df_col_min`, `df_col_max`, `df_col_mean`, `df_col_std`, `df_col_median` and `df_col_quantile` return a `df_val`: exact for integer columns, and null when there is no value.
 - Inner, left, right, outer, semi and anti joins.
 - Top-N rows, appending, and window functions.

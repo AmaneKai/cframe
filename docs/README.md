@@ -106,7 +106,7 @@ int main(void)
                                 df_count("people"),
                                 df_mean("survived", "survival"),
                                 df_median("fare", "median_fare"),
-                                df_sum_int("child", "children"));
+                                df_sum("child", "children"));
     if (!df_ok(df) || !by_sex) {
         puts(df_error());
         return 1;
