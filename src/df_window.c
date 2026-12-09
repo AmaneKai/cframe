@@ -328,7 +328,7 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
         return false;
     }
 
-    df__set_error("%s", "");
+    df__clear_error();
     size_t n = df_nrows(df);
     df__groups g = {0};
     void *col = NULL;

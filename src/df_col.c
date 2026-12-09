@@ -20,12 +20,21 @@ DF_API const char *df_error(void)
     return df__errbuf;
 }
 
+DF_API void df__clear_error(void)
+{
+    df__errbuf[0] = '\0';
+}
+
 DF_API void df__set_error(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(df__errbuf, sizeof(df__errbuf), fmt, ap);
     va_end(ap);
+#ifdef DF_EXIT_ON_ERROR
+    fprintf(stderr, "df error: %s\n", df__errbuf);
+    exit(EXIT_FAILURE);
+#endif
 }
 
 static const char *df__type_name(df_type type)

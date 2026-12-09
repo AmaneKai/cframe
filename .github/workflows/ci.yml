@@ -60,6 +60,8 @@ jobs:
           set FLAGS=/nologo /std:c11 /Zc:preprocessor /utf-8 /W3 /I.
           cl %FLAGS% tests\test_main.c /Fe:build_test.exe || exit /b 1
           build_test.exe || exit /b 1
+          cl %FLAGS% tests\test_exit.c /Fe:build_exit.exe || exit /b 1
+          build_exit.exe || exit /b 1
           cl %FLAGS% tests\test_threads.c /Fe:build_threads.exe || exit /b 1
           build_threads.exe || exit /b 1
           cl %FLAGS% /O2 tests\fuzz.c /Fe:build_fuzz.exe || exit /b 1

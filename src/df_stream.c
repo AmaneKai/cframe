@@ -34,10 +34,11 @@ static bool df__compare(df_cmp cmp, int order)
     return false;
 }
 
-DF_API bool df__keep_where(df_t *df, const df_cond *where)
+/* Keep the rows that pass all conditions, or at least one if any is true. */
+static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
 {
     if (!df) {
-        df__set_error("df_keep_where: no dataframe");
+        df__set_error("%s: no dataframe", any ? "df_keep_any" : "df_keep_where");
         return false;
     }
 
@@ -48,7 +49,7 @@ DF_API bool df__keep_where(df_t *df, const df_cond *where)
         df__fail(df);
         return false;
     }
-    memset(pass, 1, nrows);
+    memset(pass, !any, nrows);
 
     bool ok = true;
     for (size_t k = 0; ok && k < nconds; k++) {
@@ -68,8 +69,8 @@ DF_API bool df__keep_where(df_t *df, const df_cond *where)
         }
 
         for (size_t r = 0; ok && r < nrows; r++) {
-            if (!pass[r])
-                continue;
+            if (pass[r] == (uint8_t)any)
+                continue;                       /* already decided */
             if (df_is_null(col, r)) {
                 pass[r] = 0;                    /* a null passes no condition */
             } else if (text) {
@@ -102,6 +103,16 @@ DF_API bool df__keep_where(df_t *df, const df_cond *where)
     DF_FREE(keep);
     DF_FREE(pass);
     return ok;
+}
+
+DF_API bool df__keep_where(df_t *df, const df_cond *where)
+{
+    return df__keep_matching(df, where, false);
+}
+
+DF_API bool df__keep_any(df_t *df, const df_cond *where)
+{
+    return df__keep_matching(df, where, true);
 }
 
 /* True if no row of the block can pass: lo and hi bound its values. */

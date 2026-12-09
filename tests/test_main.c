@@ -2221,6 +2221,35 @@ static void test_require_format_nunique(void)
     df_free(df);
 }
 
+static void test_keep_any(void)
+{
+    df_t *df = df_from(df_series("a", int, 1, 0, 0, DF_NULL, 0),
+                       df_series("b", int, 0, 0, 2, DF_NULL, 3),
+                       df_series("s", char *, "x", "y", "x", "y", DF_NULL));
+    df_t *d = df_clone(df);
+    assert(df_keep_any(d, df_when("a", DF_GT, 0), df_when("b", DF_GT, 0)));
+    assert(df_nrows(d) == 3 && df_col(d, "b", int)[1] == 2 && df_col(d, "b", int)[2] == 3);
+    df_free(d);
+
+    d = df_clone(df);                                       /* text and numbers */
+    assert(df_keep_any(d, df_when_text("s", DF_EQ, "y"), df_when("b", DF_EQ, 3)));
+    assert(df_nrows(d) == 3);
+    /* one after the other gives "(A or B) and C" */
+    assert(df_keep_where(d, df_when("b", DF_GE, 0)) && df_nrows(d) == 2);
+    df_free(d);
+
+    d = df_clone(df);
+    assert(df_keep_any(d, df_when("a", DF_GT, 100)) && df_nrows(d) == 0);
+    df_free(d);
+
+    d = df_clone(df);
+    assert(!df_keep_any(d, df_when("a", DF_GT, 0), df_when("zz", DF_GT, 0)));
+    assert(!df_ok(d) && df_nrows(d) == 5 && strstr(df_error(), "zz"));
+    df_free(d);
+    assert(!df_keep_any((df_t *)NULL, df_when("a", DF_GT, 0)));
+    df_free(df);
+}
+
 int main(void)
 {
     char version[16];
@@ -2297,6 +2326,7 @@ int main(void)
     test_replace_fill_round();
     test_nunique_share_and_types();
     test_require_format_nunique();
+    test_keep_any();
     assert(live_blocks == 0);
     assert(live_blocks == 0);
 

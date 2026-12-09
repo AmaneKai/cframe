@@ -89,8 +89,10 @@ Use lower case with underscores. Do not add names without these prefixes.
 
 ### Errors
 
-- Never call `exit`, `abort` or `assert` in the library.
+- Report a failure to the caller. Do not call `exit` or `abort`.
+- `DF_ASSERT` is only for programming mistakes, such as a push of the wrong type.
 - Never print from the library, except in the print functions.
+- The one exception is `DF_EXIT_ON_ERROR`, which the user turns on.
 - Return `false` or `NULL`, and set a message with `df__set_error`.
 - A function that changes a dataframe also marks it with `df__fail`.
 - Name the column or value in the message.

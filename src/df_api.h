@@ -36,7 +36,18 @@
  *     Change a value with df_set(col, row, value). Do not assign to a null row
  *     or to a string with "=", and treat string text as read-only.
  *
- *  4. ERRORS. A function that fails returns false or NULL, and df_error()
+ *  4. ERRORS. For a script, define DF_EXIT_ON_ERROR before the include: any
+ *     failure prints its message and ends the program, so you check nothing.
+ *
+ *         #define DF_EXIT_ON_ERROR
+ *         #define DF_IMPLEMENTATION
+ *         #include "df.h"
+ *
+ *         df_t *df = df_read_csv("data.csv");      // never NULL here
+ *
+ *     Without it, check for failures yourself.
+ *
+ *     A function that fails returns false or NULL, and df_error()
  *     says why. A function that changes a dataframe in place also marks it, so
  *     you can run several steps and check once:
  *
@@ -57,7 +68,7 @@
  *                df_replace df_derive_replace df_derive_format df_set_failed
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
- *     Rows       df_filter df_keep_where df_head df_tail df_slice df_sort df_top
+ *     Rows       df_filter df_keep_where df_keep_any df_head df_tail df_slice df_sort df_top
  *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
@@ -66,7 +77,8 @@
  *                df_summarize df_groupby df_join df_join_on
  *     Text/dates df_str_trim/lower/upper df_parse_time df_year ... df_weekday
  *
- *     Options before the include: DF_STATIC, DF_ASSERT, and DF_MALLOC,
+ *     Options before the include: DF_EXIT_ON_ERROR (see 4 above), DF_STATIC,
+ *     DF_ASSERT, and DF_MALLOC,
  *     DF_REALLOC, DF_CALLOC, DF_FREE (define all four together).
  *     Full reference: docs/api.md.
  * ============================================================================
@@ -227,6 +239,9 @@ typedef struct {
 
 /* Keep the rows of df that pass. False on failure. */
 #define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
+
+/* The same, but a row stays if at least one condition holds ("or"). */
+#define df_keep_any(df, ...)   df__keep_any((df), DF_WHERE(__VA_ARGS__))
 
 /* ==================== Files ==================== */
 
@@ -721,6 +736,7 @@ DF_API int    df_weekday(int64_t secs);
  * ============================================================================ */
 
 DF_API void   df__set_error(const char *fmt, ...);
+DF_API void   df__clear_error(void);   /* not a failure, unlike df__set_error */
 DF_API void   df__fail(df_t *df);
 static inline bool df__ok(bool ok) { return ok; }
 
@@ -790,6 +806,7 @@ DF_API bool   df__fill_commit(void *col, const char *val_text);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
+DF_API bool   df__keep_any(df_t *df, const df_cond *where);
 
 /* A growing buffer for df_derive_format */
 typedef struct { char *p; size_t cap; } df__text;

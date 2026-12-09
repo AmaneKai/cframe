@@ -131,6 +131,7 @@
   - [df_join_on](man/df_join_on.md)
 - [Conditions](conditions.md)
   - [df_keep_where](man/df_keep_where.md)
+  - [df_keep_any](man/df_keep_any.md)
   - [df_when](man/df_when.md)
   - [df_when_text](man/df_when_text.md)
   - [DF_WHERE](man/DF_WHERE.md)

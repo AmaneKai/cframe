@@ -12,9 +12,11 @@ all: df.h
 df.h: $(SRCS)
 	python3 tools/amalgamate.py
 
-test: df.h tests/test_main.c
+test: df.h tests/test_main.c tests/test_exit.c
 	$(CC) $(CFLAGS) -I. tests/test_main.c -o build_test
 	./build_test
+	$(CC) $(CFLAGS) -I. tests/test_exit.c -o build_exit
+	./build_exit
 
 test-threads: df.h tests/test_threads.c
 	$(CC) $(CFLAGS) -pthread -I. tests/test_threads.c -o build_threads
@@ -33,4 +35,4 @@ site: docs-check
 	mdbook serve site -p 3000 --open
 
 clean:
-	rm -rf build_test build_test.dSYM build_fuzz build_fuzz.dSYM build_threads build_threads.dSYM
+	rm -rf build_exit build_exit.dSYM build_test build_test.dSYM build_fuzz build_fuzz.dSYM build_threads build_threads.dSYM
