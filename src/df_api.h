@@ -75,7 +75,8 @@
  *     Nulls      df_is_null df_set_null df_fill_null df_fill_null_from df_drop_nulls
  *     Analysis   df_describe df_col_sum/mean/min/max/std/median/quantile
  *                df_summarize df_groupby df_join df_join_on
- *     Text/dates df_str_trim/lower/upper df_parse_time df_year ... df_weekday
+ *     Text/dates df_str_trim/lower/upper df_date df_datetime df_parse_date
+ *                df_parse_datetime df_year ... df_weekday
  *
  *     Options before the include: DF_EXIT_ON_ERROR (see 4 above), DF_STATIC,
  *     DF_ASSERT, and DF_MALLOC,
@@ -125,8 +126,15 @@ typedef struct {
 typedef enum {
     DF_T_OTHER, DF_T_BOOL, DF_T_CHAR, DF_T_SCHAR, DF_T_UCHAR,
     DF_T_SHORT, DF_T_USHORT, DF_T_INT, DF_T_UINT, DF_T_LONG, DF_T_ULONG,
-    DF_T_LLONG, DF_T_ULLONG, DF_T_FLOAT, DF_T_DOUBLE, DF_T_STR
+    DF_T_LLONG, DF_T_ULLONG, DF_T_FLOAT, DF_T_DOUBLE, DF_T_STR,
+    DF_T_DATE, DF_T_DATETIME
 } df_type;
+
+/* A date and a date with a time. Both have no time zone. A column of them is
+ * read with df_col(df, "name", df_date). Use df_push_null for a null: DF_NULL
+ * does not fit in a struct. */
+typedef struct { int32_t days; } df_date;       /* days since 1970-01-01, 4 bytes */
+typedef struct { int64_t us; } df_datetime;     /* microseconds since 1970, 8 bytes */
 
 /* The strictest basic alignment. MSVC has no max_align_t in C. */
 typedef union {
@@ -151,7 +159,7 @@ typedef struct {
     bool     is_uns;
     bool     in_frame;
     df_type  type;
-    uint8_t  time_kind; /* 0: a number; 1: a date; 2: a date and time (seconds) */
+    uint8_t  time_kind; /* 0: a number; 1: a date (days); 2: a date and time (microseconds) */
     void    *pending;   /* df_set: the string that the new value replaces */
     size_t   pending_row; /* df_set: the row, so the macro evaluates it once */
     alignas(df__max_align) char data[];
@@ -230,12 +238,21 @@ typedef struct {
     df_cmp      cmp;
     double      value;     /* for a number column */
     const char *text;      /* for a string column, else NULL */
+    uint8_t     kind;      /* a date column: 1; a datetime column: 2; else 0 */
+    int64_t     when;      /* for a date or datetime column: days or microseconds */
 } df_cond;
 
-#define df_when(col, cmp, value)     ((df_cond){ (col), (cmp), (value), NULL })
-#define df_when_text(col, cmp, text) ((df_cond){ (col), (cmp), 0, (text) })
+#define df_when(col, cmp, value)     ((df_cond){ (col), (cmp), (value), NULL, 0, 0 })
+#define df_when_text(col, cmp, text) ((df_cond){ (col), (cmp), 0, (text), 0, 0 })
+/* For a date or a datetime column. A null passes no condition. */
+#define df_when_date(col, cmp, date)     df__when_time((col), (cmp), 1, (date).days)
+#define df_when_datetime(col, cmp, time) df__when_time((col), (cmp), 2, (time).us)
+static inline df_cond df__when_time(const char *col, df_cmp cmp, uint8_t kind, int64_t when)
+{
+    return (df_cond){ col, cmp, (double)when, NULL, kind, when };
+}
 /* All conditions must hold. */
-#define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL } })
+#define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL, 0, 0 } })
 
 /* Keep the rows of df that pass. False on failure. */
 #define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
@@ -275,7 +292,7 @@ typedef struct {
     const char *const     *na_values;    /* DF_COLS(...): replaces the default words */
     bool                   skip_space;   /* ignore spaces before a field */
     bool                   infer_quoted; /* find number types in quoted fields too */
-    bool                   drop_fraction;/* accept 12:00:00.123 and drop the .123 */
+    bool                   drop_fraction;/* accept more than 6 decimals of a second, and drop them */
     const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
     bool                   bad_as_null;  /* a value that does not fit its given type is null */
 } df_csv_opts;
@@ -718,23 +735,36 @@ DF_API bool   df_window(df_t *df, const char *name, df_window_spec spec, const c
 
 /* ==================== Dates ==================== */
 
-/* A date column is an int64_t column of seconds since 1970, with no time zone. */
+/* df_date and df_datetime are declared near the top. A date has a day count and
+ * no time of day. A datetime keeps microseconds. Neither has a time zone.
+ * CFrames never guesses that a column is a date: ask for it in the CSV types. */
 
-/* "YYYY-MM-DD[ HH:MM[:SS]][Z or +HH:MM]" to seconds. False if it is not that. */
-DF_API bool   df_parse_time(const char *s, int64_t *out);
+/* Build a date. The day is not checked: df_date_ymd(2021, 2, 30) is 2021-03-02. */
+DF_API df_date     df_date_ymd(int year, int month, int day);
+DF_API df_datetime df_datetime_ymd_hms(int year, int month, int day, int hour, int minute,
+                                       int second);
 
-/* Show an int64_t column of seconds as a date, or as a date and time. */
-DF_API bool   df_mark_date(void *col);
-DF_API bool   df_mark_datetime(void *col);
+/* "YYYY-MM-DD[ HH:MM[:SS[.ffffff]]][Z or +HH:MM]". A zone converts to UTC. A date
+ * takes no time of day. False if the text is not a date: nothing is written. */
+DF_API bool        df_parse_date(const char *s, df_date *out);
+DF_API bool        df_parse_datetime(const char *s, df_datetime *out);
 
-/* Parts of a time in seconds. Weekday: Monday is 0, Sunday is 6. */
-DF_API int    df_year(int64_t secs);
-DF_API int    df_month(int64_t secs);
-DF_API int    df_day(int64_t secs);
-DF_API int    df_hour(int64_t secs);
-DF_API int    df_minute(int64_t secs);
-DF_API int    df_second(int64_t secs);
-DF_API int    df_weekday(int64_t secs);
+/* Seconds since 1970, for a column of Unix times. A datetime rounds down. */
+DF_API df_date     df_date_from_unix(int64_t secs);
+DF_API int64_t     df_date_unix(df_date d);
+DF_API df_datetime df_datetime_from_unix(int64_t secs);
+DF_API int64_t     df_datetime_unix(df_datetime t);
+
+/* Parts of a date or a datetime: df_year(d[i]). Weekday: Monday is 0, Sunday is 6.
+ * Hour, minute, second and microsecond need a datetime. */
+#define df_year(x)        _Generic((x), df_date: df__date_year, df_datetime: df__time_year)(x)
+#define df_month(x)       _Generic((x), df_date: df__date_month, df_datetime: df__time_month)(x)
+#define df_day(x)         _Generic((x), df_date: df__date_day, df_datetime: df__time_day)(x)
+#define df_weekday(x)     _Generic((x), df_date: df__date_weekday, df_datetime: df__time_weekday)(x)
+#define df_hour(t)        df__time_hour(t)
+#define df_minute(t)      df__time_minute(t)
+#define df_second(t)      df__time_second(t)
+#define df_microsecond(t) df__time_micro(t)
 
 /* ============================================================================
  *  Private. Nothing below is part of the API; it can change at any time.
@@ -754,7 +784,8 @@ static inline bool df__ok(bool ok) { return ok; }
     int: DF_T_INT, unsigned int: DF_T_UINT, long: DF_T_LONG, \
     unsigned long: DF_T_ULONG, long long: DF_T_LLONG, \
     unsigned long long: DF_T_ULLONG, float: DF_T_FLOAT, double: DF_T_DOUBLE, \
-    char *: DF_T_STR, const char *: DF_T_STR, default: DF_T_OTHER)
+    char *: DF_T_STR, const char *: DF_T_STR, \
+    df_date: DF_T_DATE, df_datetime: DF_T_DATETIME, default: DF_T_OTHER)
 
 #define df__is_flt(x)     _Generic((x), float: true, double: true, default: false)
 #define df__is_str(x)     _Generic((x), char *: true, const char *: true, default: false)
@@ -836,6 +867,20 @@ __attribute__((format(printf, 2, 3)))
 DF_API bool   df__format(df__text *t, const char *fmt, ...);
 DF_API void   df__text_free(df__text *t);
 DF_API void  *df__col_require(df_t *df, const char *name, df_type type, size_t elem_size);
+
+/* Date parts, behind the generic macros above. */
+DF_API int    df__date_year(df_date d);
+DF_API int    df__date_month(df_date d);
+DF_API int    df__date_day(df_date d);
+DF_API int    df__date_weekday(df_date d);
+DF_API int    df__time_year(df_datetime t);
+DF_API int    df__time_month(df_datetime t);
+DF_API int    df__time_day(df_datetime t);
+DF_API int    df__time_weekday(df_datetime t);
+DF_API int    df__time_hour(df_datetime t);
+DF_API int    df__time_minute(df_datetime t);
+DF_API int    df__time_second(df_datetime t);
+DF_API int    df__time_micro(df_datetime t);
 
 /* Replace a column */
 DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);

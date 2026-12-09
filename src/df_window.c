@@ -92,6 +92,28 @@ static void df__window_set(void *col, size_t row, const void *value)
     h->null_count--;
 }
 
+/* A result column of whole numbers: int64_t, or the type of a date column if the
+ * result is one of its values (a minimum or maximum). */
+static void *df__window_int_col(const void *src, size_t n, bool keep_time)
+{
+    const df_col_hdr *sh = df__hdr(src);
+    if (keep_time && sh->time_kind) {
+        void *col = df__window_col(n, sh->elem_size, sh->type, false);
+        if (col)
+            df__hdr(col)->time_kind = sh->time_kind;
+        return col;
+    }
+    return df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false);
+}
+
+static void df__window_set_int(void *col, size_t row, int64_t v)
+{
+    df_col_hdr *h = df__hdr(col);
+    df__store_i64((char *)col + row * h->elem_size, h->elem_size, v);
+    h->valid[row] = 1;
+    h->null_count--;
+}
+
 /* A value that takes part: not null, and not NaN. */
 static bool df__window_value(const void *src, size_t r, double *out)
 {
@@ -105,12 +127,10 @@ static bool df__window_value(const void *src, size_t r, double *out)
 static void *df__window_running(const void *src, df_window_op op, const df__groups *g, size_t n)
 {
     bool exact = df__col_is_int(src);
-    void *col = exact ? df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false)
+    void *col = exact ? df__window_int_col(src, n, op != DF_WIN_SUM)
                       : df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
     if (!col)
         return NULL;
-    if (op != DF_WIN_SUM)
-        df__hdr(col)->time_kind = df__hdr(src)->time_kind;   /* the first date stays a date */
 
     for (size_t gr = 0; gr < g->ngroups; gr++) {
         int64_t iacc = 0;
@@ -135,7 +155,7 @@ static void *df__window_running(const void *src, df_window_op op, const df__grou
                     df__col_free(col);
                     return NULL;
                 }
-                df__window_set(col, r, &iacc);
+                df__window_set_int(col, r, iacc);
             } else {
                 if (op == DF_WIN_SUM)
                     facc += x;
@@ -243,12 +263,10 @@ static void *df__window_group(const void *src, df_window_op op, const df__groups
 {
     bool pick = op == DF_WIN_GROUP_MIN || op == DF_WIN_GROUP_MAX;
     bool exact = pick && df__col_is_int(src);
-    void *col = exact ? df__window_col(n, sizeof(int64_t), df__type((int64_t)0), false)
+    void *col = exact ? df__window_int_col(src, n, true)
                       : df__window_col(n, sizeof(double), DF_T_DOUBLE, true);
     if (!col)
         return NULL;
-    if (pick)
-        df__hdr(col)->time_kind = df__hdr(src)->time_kind;
 
     for (size_t gr = 0; gr < g->ngroups; gr++) {
         double acc = 0.0, x;
@@ -279,8 +297,12 @@ static void *df__window_group(const void *src, df_window_op op, const df__groups
         if (op == DF_WIN_GROUP_MEAN)
             acc /= (double)count;
 
-        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++)
-            df__window_set(col, g->rows[i], exact ? (const void *)&iacc : (const void *)&acc);
+        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
+            if (exact)
+                df__window_set_int(col, g->rows[i], iacc);
+            else
+                df__window_set(col, g->rows[i], &acc);
+        }
     }
     return col;
 }

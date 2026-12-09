@@ -4,8 +4,8 @@
 
 int main(void)
 {
-    int64_t t = 0;
-    df_parse_time("2026-09-01 13:45:07", &t);
+    df_datetime t;
+    df_parse_datetime("2026-09-01 13:45:07.25", &t);
     printf("%d\n", df_minute(t));
     return 0;
 }

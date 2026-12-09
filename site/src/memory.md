@@ -17,7 +17,8 @@ CFrames aims for low memory use. These habits help.
 |---|---|
 | `bool`, `int8_t` | 1 |
 | `int32_t`, `float` | 4 |
-| `int64_t`, `double`, dates | 8 |
+| `df_date` | 4 |
+| `int64_t`, `double`, `df_datetime` | 8 |
 | `char *` | 8, plus the text |
 
 Equal text loaded from a file is stored once. A column with nulls adds 1 byte for each row.

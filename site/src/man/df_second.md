@@ -9,24 +9,25 @@
 ```c
 #include "df.h"
 
-int df_second(int64_t seconds)
+int df_second(df_datetime t)
 ```
 
 ## DESCRIPTION
 
-`df_second` returns the second.
+`df_second` returns the second, from 0 to 59.
+It takes a `df_datetime`. A `df_date` has no time of day.
 
 | Argument | Meaning |
 |---|---|
-| `seconds` | Seconds since 1970. |
+| `t` | A `df_datetime`. |
 
 ## RETURN VALUE
 
-0 to 59.
+The second, from 0 to 59.
 
 ## ERRORS
 
-This function does not report errors.
+This function does not report errors. Then `df_error` gives the message.
 
 ## EXAMPLES
 
@@ -42,4 +43,4 @@ Output:
 
 ## SEE ALSO
 
-[`df_parse_time`](df_parse_time.md), [`df_mark_date`](df_mark_date.md), [`df_mark_datetime`](df_mark_datetime.md), [`df_year`](df_year.md), [`df_month`](df_month.md), [`df_day`](df_day.md), [`df_hour`](df_hour.md), [`df_minute`](df_minute.md), [`df_weekday`](df_weekday.md), [Dates](../dates.md)
+[Dates](../dates.md)

@@ -34,6 +34,14 @@ static bool df__compare(df_cmp cmp, int order)
     return false;
 }
 
+/* What a condition on a column of this kind must be made with. */
+static const char *df__cond_need(bool text, uint8_t time_kind)
+{
+    return text ? "text (df_when_text)"
+         : time_kind == 1 ? "date (df_when_date)"
+         : time_kind == 2 ? "datetime (df_when_datetime)" : "number (df_when)";
+}
+
 /* Keep the rows that pass all conditions, or at least one if any is true. */
 static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
 {
@@ -62,9 +70,9 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
             df__set_error("where: no column '%s' (it must be one that is loaded)", c->col);
             ok = false;
         } else if (text != (c->text != NULL) || (!text && !df__col_is_num(col))
-                   || (unsigned)c->cmp > DF_GE) {
+                   || c->kind != df__hdr(col)->time_kind || (unsigned)c->cmp > DF_GE) {
             df__set_error("where: column '%s' needs a %s condition", c->col,
-                          text ? "text (df_when_text)" : "number (df_when)");
+                          df__cond_need(text, df__hdr(col)->time_kind));
             ok = false;
         }
 
@@ -76,6 +84,10 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
             } else if (text) {
                 int order = strcmp(((const char *const *)col)[r], c->text);
                 pass[r] = df__compare(c->cmp, (order > 0) - (order < 0));
+            } else if (c->kind) {                   /* exact, as whole numbers */
+                int64_t v = df__load_i64((const char *)col + r * df__hdr(col)->elem_size,
+                                         df__hdr(col)->elem_size);
+                pass[r] = df__compare(c->cmp, (v > c->when) - (v < c->when));
             } else {
                 double v = df__col_val_f64(col, r);
                 pass[r] = v == v && c->value == c->value
@@ -277,6 +289,7 @@ static bool df__chunks_check_where(const df_chunks *it)
     for (size_t k = 0; k < it->nconds; k++) {
         const df_cond *c = &it->where[k];
         bool found = false, text = false;
+        uint8_t kind = 0;
 
         if (it->parquet) {
             for (size_t i = 0; i < it->pq.nfields; i++) {
@@ -284,6 +297,8 @@ static bool df__chunks_check_where(const df_chunks *it)
                 if (pc->use && strcmp(pc->name, c->col) == 0) {
                     found = true;
                     text = pc->target == DF__PT_STR;
+                    kind = pc->target == DF__PT_DATE ? 1
+                         : pc->target == DF__PT_TS || pc->target == DF__PT_INT96 ? 2 : 0;
                     break;
                 }
             }
@@ -291,9 +306,10 @@ static bool df__chunks_check_where(const df_chunks *it)
             for (size_t i = 0; i < it->pass.ncols; i++) {
                 if (it->pass.plan[i].use && it->headers[i]
                     && strcmp(it->headers[i], c->col) == 0) {
-                    uint8_t kind = it->pass.plan[i].kind;
+                    uint8_t ck = it->pass.plan[i].kind;
                     found = true;
-                    text = kind == DF_CSV_STRING || kind == DF_CSV_AUTO;
+                    text = ck == DF_CSV_STRING || ck == DF_CSV_AUTO;
+                    kind = ck == DF_CSV_DATE ? 1 : ck == DF_CSV_DATETIME ? 2 : 0;
                     break;
                 }
             }
@@ -303,9 +319,9 @@ static bool df__chunks_check_where(const df_chunks *it)
             df__set_error("where: no column '%s' (it must be one that is loaded)", c->col);
             return false;
         }
-        if (text != (c->text != NULL) || (unsigned)c->cmp > DF_GE) {
+        if (text != (c->text != NULL) || c->kind != kind || (unsigned)c->cmp > DF_GE) {
             df__set_error("where: column '%s' needs a %s condition", c->col,
-                          text ? "text (df_when_text)" : "number (df_when)");
+                          df__cond_need(text, kind));
             return false;
         }
     }
@@ -445,6 +461,9 @@ static bool df__pq_block_may_pass(df_chunks *it, const df__pq_group *g)
             continue;
         if (c->value != c->value)
             return false;
+        /* A double is exact up to 2^53: no skipping for a time beyond that. */
+        if (c->kind && (c->value >= 9007199254740992.0 || c->value <= -9007199254740992.0))
+            continue;
         for (size_t i = 0; i < it->pq.nfields; i++) {
             const df__pq_col *pc = &it->pq.cols[i];
             double lo, hi;

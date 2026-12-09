@@ -33,7 +33,7 @@ If the file is missing, the program prints a line that starts with `df error:`.
 
 - Do not use it in a program that must continue after an error.
 - It applies to every failure, also `df_col` with a name that does not exist.
-- A few functions set no message, so they do not stop: `df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max`, `df_col_std` and `df_parse_time`.
+- A few functions set no message, so they do not stop: `df_col_sum`, `df_col_mean`, `df_col_min`, `df_col_max`, `df_col_std`, `df_parse_date` and `df_parse_datetime`.
 - Define it in the file that has `DF_IMPLEMENTATION`.
 
 ## Mistakes that stop the program

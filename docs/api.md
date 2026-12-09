@@ -554,7 +554,7 @@ Every field is optional.
 | `na_values` | The words that mean null. They replace the default words and are case-sensitive. An empty field is always null. |
 | `skip_space` | Ignore spaces before each field, as in `1, "x,y"`. |
 | `infer_quoted` | Find number types in quoted fields too, for files that quote every value. |
-| `drop_fraction` | Accept `12:00:00.123` in a date column and drop the fraction. |
+| `drop_fraction` | Accept more than 6 decimals of a second in a date column, and drop the extra. |
 
 `delim` cannot be a quote or a line break.
 A repeated header name makes the read fail, unless `usecols` leaves that name out.
@@ -565,25 +565,41 @@ Types: `DF_CSV_INT` (`int64_t`), `DF_CSV_FLOAT` (`double`), `DF_CSV_STRING` (`ch
 
 ### Dates and times
 
-A date or datetime column is an `int64_t` column of seconds since 1970-01-01, without a time zone.
-`df_print` and `df_write_csv` show it as a date. CFrames never guesses this type:
+A date is a `df_date`: a struct that holds `days` since 1970-01-01, in 4 bytes.
+A datetime is a `df_datetime`: a struct that holds `us`, microseconds since 1970-01-01, in 8 bytes.
+Neither has a time zone. Read a column with the type: `df_col(df, "day", df_date)`.
+`df_col_type` gives `DF_T_DATE` or `DF_T_DATETIME`.
+`df_print` and `df_write_csv` show them as dates. CFrames never guesses this type:
 ask for it in `types`, also when you read a file that you wrote.
-The accepted forms are `YYYY-MM-DD`, then optionally `HH:MM` or `HH:MM:SS` after a space or `T`.
-A time can end in `Z`, `+09:00` or `+0900`. CFrames converts it to UTC and does not keep the zone.
-A fraction of a second is refused, unless a CSV read sets `drop_fraction`.
 
-In `df_groupby` and `df_summarize`, `df_min` and `df_max` of a date column give a date.
-A sum, mean or median of a date column fails. A date key does not join to a plain integer.
-`df_col_min`, `df_col_max` and `df_col_mean` return seconds.
-
-To show a computed `int64_t` column as a date, call `df_mark_date(col)` or `df_mark_datetime(col)`.
+The accepted forms are `YYYY-MM-DD`, then optionally `HH:MM`, `HH:MM:SS` or `HH:MM:SS.ffffff`
+after a space or `T`. A time can end in `Z`, `+09:00` or `+0900`. CFrames converts it to UTC.
+A date takes no time of day. More than 6 decimals are refused, unless a CSV read sets `drop_fraction`.
 
 ```c
-int64_t start;
-df_parse_time("2026-09-01", &start);
-int64_t *pickup = df_col(df, "pickup", int64_t);
-df_filter(df, i, !df_is_null(pickup, i) && pickup[i] >= start);
+df_date d = df_date_ymd(2026, 9, 1);
+df_datetime t;
+df_parse_datetime("2026-09-01 13:45:07.25", &t);
+
+df_year(d); df_weekday(d);            /* parts of a date or a datetime */
+df_hour(t); df_microsecond(t);        /* parts of a datetime */
+
+df_keep_where(df, df_when_date("pickup", DF_GE, d));   /* a plain number is refused */
 ```
+
+A null date is made with `df_push_null`, because `DF_NULL` does not fit in a struct.
+In `df_groupby` and `df_summarize`, `df_min` and `df_max` of a date column give a date.
+A sum, mean or median of a date column fails. A date key does not join to a plain integer.
+`df_col_min` and `df_col_max` return the day count or the microseconds, as a `double`.
+
+A column of Unix seconds is an `int64_t` column. Turn it into datetimes:
+
+```c
+int64_t *secs = df_col(df, "secs", int64_t);
+df_derive(df, "when", df_datetime, i, df_datetime_from_unix(secs[i]));
+```
+
+`df_date_from_unix`, `df_date_unix` and `df_datetime_unix` convert the other ways.
 
 ### `bool df_write_csv(const df_t *df, const char *path)`
 
@@ -629,8 +645,8 @@ CFrames reads flat tables with these column types:
 | uint8, uint16, uint32, uint64 | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t` |
 | float, double | `float`, `double` |
 | string, enum, JSON, plain bytes | `char *` |
-| date | `int64_t` date column (seconds) |
-| timestamp in ms, us or ns, and INT96 | `int64_t` datetime column. Fractions of a second are dropped. |
+| date | `df_date` column |
+| timestamp in ms, us or ns, and INT96 | `df_datetime` column, in microseconds |
 | decimal | `double` |
 
 Warning: a Parquet column keeps its own type. Read an int32 column with `df_col(df, "x", int32_t)`,
@@ -686,12 +702,13 @@ Check `df_ok` after the call. It fails if the name is taken or memory runs out.
 
 ### Date parts
 
-`df_year`, `df_month`, `df_day`, `df_hour`, `df_minute`, `df_second` and `df_weekday`
-take seconds, as date columns store them. Monday is weekday 0.
+`df_year`, `df_month`, `df_day` and `df_weekday` take a `df_date` or a `df_datetime`.
+`df_hour`, `df_minute`, `df_second` and `df_microsecond` take a `df_datetime`.
+Monday is weekday 0.
 
 ```c
-int64_t *pickup = df_col(df, "pickup", int64_t);
-df_derive(df, "weekday", int64_t, i, df_weekday(pickup[i]));
+df_datetime *pickup = df_col(df, "pickup", df_datetime);
+df_derive(df, "weekday", int, i, df_weekday(pickup[i]));
 ```
 
 ## Statistics, group-by and joins

@@ -78,7 +78,8 @@ static void test_parquet(void)
     static const char *files[] = {
         "tests/data/types_snappy.parquet", "tests/data/types_v2.parquet",
         "tests/data/delta.parquet", "tests/data/int96.parquet",
-        "tests/data/zstd.parquet", "tests/data/nested.parquet",
+        "tests/data/zstd.parquet", "tests/data/nested.parquet", "tests/data/times.parquet",
+        "tests/data/times_huge.parquet",
         "tests/data/damaged_repeated_name.parquet",
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {

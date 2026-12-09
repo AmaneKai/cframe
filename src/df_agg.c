@@ -1027,17 +1027,19 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
 {
     bool counts = agg->op == DF_AGG_COUNT || agg->op == DF_AGG_NUNIQUE;
     bool is_i64 = counts || df__agg_is_int(agg->op);
-    size_t esz = is_i64 ? sizeof(int64_t) : sizeof(double);
+    /* The smallest or largest date is a date, in the type of the column. */
+    bool timed = (agg->op == DF_AGG_MIN_INT || agg->op == DF_AGG_MAX_INT)
+              && src && df__hdr(src)->time_kind;
+    size_t esz = timed ? df__hdr(src)->elem_size : is_i64 ? sizeof(int64_t) : sizeof(double);
 
     void *col = df__col_grow(NULL, ngroups, esz);
     if (!col)
         return NULL;
 
     df_col_hdr *h = df__hdr(col);
-    h->type = is_i64 ? df__type((int64_t)0) : df__type((double)0);
+    h->type = timed ? df__hdr(src)->type : is_i64 ? df__type((int64_t)0) : df__type((double)0);
     h->is_flt = !is_i64;
-    if (agg->op == DF_AGG_MIN_INT || agg->op == DF_AGG_MAX_INT)
-        h->time_kind = df__hdr(src)->time_kind;
+    h->time_kind = timed ? df__hdr(src)->time_kind : 0;
 
     for (size_t g = 0; g < ngroups; g++) {
         bool empty = accs[g].count == 0 && !counts
@@ -1057,7 +1059,7 @@ static void *df__agg_build_col(const df_agg *agg, const df__acc *accs, size_t ng
         if (counts)
             ((int64_t *)col)[at] = (int64_t)accs[g].count;
         else if (is_i64)
-            ((int64_t *)col)[at] = accs[g].exact;
+            df__store_i64((char *)col + at * esz, esz, accs[g].exact);
         else
             ((double *)col)[at] = agg->op == DF_AGG_SUM || agg->op == DF_AGG_MEDIAN ? accs[g].sum
                                 : agg->op == DF_AGG_MEAN ? accs[g].sum / (double)accs[g].count

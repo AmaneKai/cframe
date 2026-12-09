@@ -81,7 +81,7 @@ The header has these fields:
 | `is_uns` | `true` if the elements are an unsigned integer type or `bool`. `df_print` reads this flag. |
 | `in_frame` | `true` if a dataframe owns the column. A push or `df_col_free` is then refused. |
 | `type` | The element type, a `df_type` value. `df_col` and the push macros check it. |
-| `time_kind` | 0 for a number, 1 for a date, 2 for a datetime. The elements are seconds in `int64_t`. |
+| `time_kind` | 0 for a number, 1 for a date (`df_date`, days in 4 bytes), 2 for a datetime (`df_datetime`, microseconds in 8 bytes). |
 | `pending` | Used by `df_set`: the old string, kept until the new value is stored. |
 | `data` | A flexible array member. The elements start here. |
 

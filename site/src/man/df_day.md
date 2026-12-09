@@ -9,24 +9,26 @@
 ```c
 #include "df.h"
 
-int df_day(int64_t seconds)
+int df_day(x)
 ```
 
 ## DESCRIPTION
 
 `df_day` returns the day of the month.
+It takes a `df_date` or a `df_datetime`.
+Use it on one element: `df_day(col[i])`.
 
 | Argument | Meaning |
 |---|---|
-| `seconds` | Seconds since 1970. |
+| `x` | A `df_date` or a `df_datetime`. |
 
 ## RETURN VALUE
 
-1 to 31.
+The day of the month.
 
 ## ERRORS
 
-This function does not report errors.
+This function does not report errors. Then `df_error` gives the message.
 
 ## EXAMPLES
 
@@ -42,4 +44,4 @@ Output:
 
 ## SEE ALSO
 
-[`df_parse_time`](df_parse_time.md), [`df_mark_date`](df_mark_date.md), [`df_mark_datetime`](df_mark_datetime.md), [`df_year`](df_year.md), [`df_month`](df_month.md), [`df_hour`](df_hour.md), [`df_minute`](df_minute.md), [`df_second`](df_second.md), [`df_weekday`](df_weekday.md), [Dates](../dates.md)
+[Dates](../dates.md)

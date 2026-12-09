@@ -24,5 +24,6 @@ A Parquet column keeps its own width. Read an `int32` column as `int32_t`.
 | uint8 to uint64 | `uint8_t` to `uint64_t` |
 | float, double | `float`, `double` |
 | string | `char *` |
-| date, timestamp | `int64_t` seconds, shown as a date |
+| date | `df_date` |
+| timestamp in ms, us or ns, and INT96 | `df_datetime`, in microseconds |
 | decimal | `double` |

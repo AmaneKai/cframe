@@ -664,7 +664,7 @@ static bool df__pq_alloc(df__pq_col *pc, size_t nrows)
         [DF__PT_I32]  = { 4, 0, 0, 0 }, [DF__PT_I64] = { 8, 0, 0, 0 }, [DF__PT_U8]  = { 1, 1, 0, 0 },
         [DF__PT_U16]  = { 2, 1, 0, 0 }, [DF__PT_U32] = { 4, 1, 0, 0 }, [DF__PT_U64] = { 8, 1, 0, 0 },
         [DF__PT_F32]  = { 4, 0, 1, 0 }, [DF__PT_F64] = { 8, 0, 1, 0 }, [DF__PT_STR] = { 8, 0, 0, 0 },
-        [DF__PT_DATE] = { 8, 0, 0, 1 }, [DF__PT_TS]  = { 8, 0, 0, 2 }, [DF__PT_INT96] = { 8, 0, 0, 2 },
+        [DF__PT_DATE] = { 4, 0, 0, 1 }, [DF__PT_TS]  = { 8, 0, 0, 2 }, [DF__PT_INT96] = { 8, 0, 0, 2 },
         [DF__PT_DEC]  = { 8, 0, 1, 0 }, [DF__PT_DEC_BYTES] = { 8, 0, 1, 0 },
     };
     static const df_type types[] = {
@@ -674,8 +674,8 @@ static bool df__pq_alloc(df__pq_col *pc, size_t nrows)
         [DF__PT_U8]   = df__type((uint8_t)0),  [DF__PT_U16] = df__type((uint16_t)0),
         [DF__PT_U32]  = df__type((uint32_t)0), [DF__PT_U64] = df__type((uint64_t)0),
         [DF__PT_F32]  = DF_T_FLOAT, [DF__PT_F64] = DF_T_DOUBLE, [DF__PT_STR] = DF_T_STR,
-        [DF__PT_DATE] = df__type((int64_t)0), [DF__PT_TS] = df__type((int64_t)0),
-        [DF__PT_INT96] = df__type((int64_t)0), [DF__PT_DEC] = DF_T_DOUBLE,
+        [DF__PT_DATE] = DF_T_DATE, [DF__PT_TS] = DF_T_DATETIME,
+        [DF__PT_INT96] = DF_T_DATETIME, [DF__PT_DEC] = DF_T_DOUBLE,
         [DF__PT_DEC_BYTES] = DF_T_DOUBLE,
     };
 
@@ -1007,10 +1007,13 @@ static bool df__pq_plain(df__pq_dec *d, const uint8_t *p, const uint8_t *end, si
             }
             default: {      /* INT96: nanoseconds of the day, then the Julian day */
                 int64_t nanos = (int64_t)df__le64(p);
-                int64_t day = (int32_t)df__le32(p + 8);
-                int64_t secs = nanos / 1000000000;
-                if (nanos % 1000000000 < 0) secs--;
-                out[i].i = (day - 2440588) * 86400 + secs;
+                int64_t day = (int64_t)(int32_t)df__le32(p + 8) - 2440588;
+                /* A time that does not fit in microseconds, or a bad time of day. */
+                if (nanos < 0 || nanos >= 86400000000000LL || day > 106751990 || day < -106751990) {
+                    d->why = "a time is out of range";
+                    return false;
+                }
+                out[i].i = day * DF__US_DAY + nanos / 1000;
             }
             }
         }
@@ -1163,7 +1166,21 @@ static bool df__pq_inflate(df__pq_dec *d, const uint8_t *src, size_t n, uint64_t
     return true;
 }
 
-static void df__pq_store(df__pq_col *pc, const df__pq_val *v)
+/* A timestamp in the unit of the file, as microseconds. */
+static bool df__pq_to_us(const df__pq_col *pc, int64_t v, int64_t *us)
+{
+    if (pc->ts_div == 1000) {
+        if (v > INT64_MAX / 1000 || v < INT64_MIN / 1000)
+            return false;
+        *us = v * 1000;
+    } else {
+        *us = pc->ts_div == 1000000 ? v : df__floor_div(v, 1000);
+    }
+    return true;
+}
+
+/* False if a time does not fit in microseconds. */
+static bool df__pq_store(df__pq_col *pc, const df__pq_val *v)
 {
     df_col_hdr *h = df__hdr(pc->col);
     char *slot = (char *)pc->col + h->len * h->elem_size;
@@ -1181,18 +1198,20 @@ static void df__pq_store(df__pq_col *pc, const df__pq_val *v)
     case DF__PT_F32:  *(float *)slot = (float)v->f; break;
     case DF__PT_F64:  *(double *)slot = v->f; break;
     case DF__PT_STR:  *(char **)slot = v->s; break;
-    case DF__PT_DATE: *(int64_t *)slot = v->i * 86400; break;
+    case DF__PT_DATE: *(int32_t *)slot = (int32_t)v->i; break;
     case DF__PT_INT96: *(int64_t *)slot = v->i; break;
     case DF__PT_DEC:  *(double *)slot = (double)v->i / pc->dec_div; break;
     case DF__PT_DEC_BYTES: *(double *)slot = v->f / pc->dec_div; break;
-    case DF__PT_TS: {   /* round down to whole seconds */
-        int64_t s = v->i / pc->ts_div;
-        if (v->i % pc->ts_div < 0) s--;
-        *(int64_t *)slot = s;
+    case DF__PT_TS: {   /* microseconds: milliseconds times 1000, nanoseconds divided */
+        int64_t us;
+        if (!df__pq_to_us(pc, v->i, &us))
+            return false;
+        *(int64_t *)slot = us;
         break;
     }
     }
     h->len++;
+    return true;
 }
 
 /* Decode one data page into the column: levels, then values. */
@@ -1232,7 +1251,10 @@ static bool df__pq_data_page(df__pq_dec *d, int enc, size_t n, const uint32_t *d
             h = df__hdr(next);
             continue;
         }
-        df__pq_store(pc, &vals[k++]);
+        if (!df__pq_store(pc, &vals[k++])) {
+            d->why = "a time is out of range";
+            return false;
+        }
     }
     return true;
 }
@@ -1653,11 +1675,12 @@ static bool df__pq_bounds(const df__pq_col *pc, const df__pq_chunk *c, double *l
             uint64_t bits = df__le64(p);
             memcpy(&v[k], &bits, 8);
         } else if (pc->target == DF__PT_DATE) {
-            v[k] = (double)(i * 86400);
+            v[k] = (double)i;
         } else if (pc->target == DF__PT_TS) {
-            int64_t secs = i / pc->ts_div;
-            if (i % pc->ts_div < 0) secs--;
-            v[k] = (double)secs;
+            int64_t us;
+            if (!df__pq_to_us(pc, i, &us))
+                return false;
+            v[k] = (double)us;
         } else if (pc->target == DF__PT_U32) {
             v[k] = (double)df__le32(p);
         } else if (pc->target == DF__PT_U64) {
@@ -1666,6 +1689,14 @@ static bool df__pq_bounds(const df__pq_col *pc, const df__pq_chunk *c, double *l
             v[k] = (double)i;
         } else {
             return false;                       /* decimals and the like */
+        }
+    }
+
+    /* A double holds whole numbers exactly up to 2^53: no skipping beyond that. */
+    if (pc->target == DF__PT_TS || pc->target == DF__PT_DATE) {
+        for (int k = 0; k < 2; k++) {
+            if (v[k] >= 9007199254740992.0 || v[k] <= -9007199254740992.0)
+                return false;
         }
     }
 

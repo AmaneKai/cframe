@@ -10,6 +10,7 @@ The first release. The API can still change.
 - Parquet reading without libraries: uncompressed and Snappy files, flat columns.
 - `df_read` reads a CSV or a Parquet file.
 - Number, string, true/false, date and datetime columns. Equal strings share memory.
+- Date and datetime types: `df_date` takes 4 bytes, and `df_datetime` keeps microseconds.
 - Filter, sort, select, rename and computed columns.
 - Statistics, median, group-by and joins on one or more keys.
 - Inner, left, right, outer, semi and anti joins.

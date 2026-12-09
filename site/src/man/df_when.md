@@ -16,7 +16,7 @@ df_cond df_when(const char *col, df_cmp cmp, double value)
 
 `df_when` writes a condition on a number column.
 `cmp` is `DF_EQ`, `DF_NE`, `DF_LT`, `DF_LE`, `DF_GT` or `DF_GE`.
-A date column compares in seconds.
+A date or datetime column needs `df_when_date` or `df_when_datetime`.
 
 | Argument | Meaning |
 |---|---|

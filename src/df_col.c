@@ -46,7 +46,8 @@ static const char *df__type_name(df_type type)
     static const char *const names[] = {
         "other", "bool", "char", "signed char", "unsigned char", "short",
         "unsigned short", "int", "unsigned int", "long", "unsigned long",
-        "long long", "unsigned long long", "float", "double", "string"
+        "long long", "unsigned long long", "float", "double", "string",
+        "df_date", "df_datetime"
     };
 
     /* Name the 64-bit types as code writes them: int64_t is "long" on one
@@ -62,6 +63,7 @@ static const char *df__type_name(df_type type)
 static void df__init_type_flags(df_col_hdr *h, df_type type)
 {
     h->type = type;
+    h->time_kind = df__time_kind_of(type);
     h->own_ptrs = type == DF_T_STR;
     h->is_flt = type == DF_T_FLOAT || type == DF_T_DOUBLE;
     h->is_uns = type == DF_T_BOOL || type == DF_T_UCHAR || type == DF_T_USHORT
@@ -317,6 +319,7 @@ DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool 
         return false;
 
     df__hdr(grown)->type = type;
+    df__hdr(grown)->time_kind = df__time_kind_of(type);
     df__hdr(grown)->is_flt = is_flt;
     df__hdr(grown)->is_uns = is_uns;
     memcpy(col_ptr, &grown, sizeof(void *));
@@ -337,6 +340,7 @@ DF_API bool df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
         return false;
 
     df__hdr(grown)->type = type;
+    df__hdr(grown)->time_kind = df__time_kind_of(type);
     df__hdr(grown)->is_flt = is_flt;
     df__hdr(grown)->is_uns = is_uns;
     if (type == DF_T_STR)
@@ -1041,6 +1045,7 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
 
     hdr = df__hdr(col);
     hdr->type = type;
+    hdr->time_kind = df__time_kind_of(type);
     hdr->name = df__strdup(name);
     if (!hdr->name) {
         df__set_error("out of memory");

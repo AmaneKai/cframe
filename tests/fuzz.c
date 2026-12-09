@@ -78,9 +78,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             NULL,
             DF_WHERE(df_when("n", DF_GE, 40)),
             DF_WHERE(df_when("i32", DF_GT, 5000)),
-            DF_WHERE(df_when("i64", DF_LT, 0)),
+            DF_WHERE(df_when_datetime("ms", DF_GT, ((df_datetime){ 3600000000LL }))),
             DF_WHERE(df_when("f64", DF_GE, 1.5)),
-            DF_WHERE(df_when("f32", DF_LE, 5.0)),
+            DF_WHERE(df_when_date("d", DF_GE, df_date_ymd(2026, 1, 15))),
             DF_WHERE(df_when_text("s", DF_EQ, "Tokyo")),
             DF_WHERE(df_when("x", DF_GE, 1)),
         };
@@ -107,7 +107,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             .infer_quoted = (mode & 8) != 0,
             .max_rows = (mode & 16) ? 3u : 0u,
             .usecols = (mode & 32) ? DF_COLS("a") : NULL,
-            .types = (mode & 64) ? DF_TYPES({"a", DF_CSV_DATETIME}) : NULL,
+            .types = (mode & 64) ? DF_TYPES({"a", (mode & 128) ? DF_CSV_DATE : DF_CSV_DATETIME})
+                                 : NULL,
+            .drop_fraction = (mode & 16) != 0,
             .skip_rows = (mode & 128) ? 1u : 0u,
             .where = (mode & 6) == 6 ? DF_WHERE(df_when("b", DF_GT, 0)) : NULL,
         };
@@ -741,11 +743,14 @@ int main(int argc, char **argv)
         seed_file("tests/data/wide_decimal.parquet", false),
         seed_file("tests/data/nested.parquet", true),
         seed_file("tests/data/groups.parquet", false),
+        seed_file("tests/data/times.parquet", false),
+        seed_file("tests/data/times_huge.parquet", false),
         seed_pq_multi_rg_dict(),
         seed_pq_byte_array_decimal(),
         seed_pq_rle_bool(),
         seed_text("a,b,c\n1,2.5,x\n-0,,\"q\"\"q\"\r\nfoo,1e3,\"\"\n"),
         seed_text("\xEF\xBB\xBF" "a;b\n2026-01-02 03:04:05;NA\n\n9223372036854775808;inf\n"),
+        seed_text("a,b\n2026-01-02 03:04:05.123456,1\n1969-12-31T23:59:59.9999999Z,2\n2026-01-05,3\n"),
         seed_text("a\n1\n2\n\n\"line\nbreak\"\n  4  \n12345678901234567.5\n"),
     };
     size_t nseeds = sizeof(seeds) / sizeof(*seeds);

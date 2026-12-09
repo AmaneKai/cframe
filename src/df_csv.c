@@ -400,15 +400,16 @@ static bool df__parse_zone(const char *z, size_t n, int64_t *offset)
     return true;
 }
 
-/* "YYYY-MM-DD", then optionally " HH:MM" or " HH:MM:SS" (or "T" for the space).
- * A time can end in a zone. The result is then in UTC. */
+/* "YYYY-MM-DD", then optionally " HH:MM" or " HH:MM:SS[.ffffff]" (or "T" for the
+ * space). A time can end in a zone. The result is microseconds since 1970, in
+ * UTC. More than 6 decimals are an error, unless drop_fraction is set. */
 static bool df__parse_time_span(const char *s, size_t len, bool drop_fraction, int64_t *out)
 {
     const char *t;
     size_t n;
     df__trim_span(s, len, &t, &n);
 
-    unsigned y, mo, d, h = 0, mi = 0, sec = 0;
+    unsigned y, mo, d, h = 0, mi = 0, sec = 0, micro = 0;
     if (n < 10 || t[4] != '-' || t[7] != '-'
         || !df__digits(t, 4, &y) || !df__digits(t + 5, 2, &mo) || !df__digits(t + 8, 2, &d))
         return false;
@@ -426,9 +427,16 @@ static bool df__parse_time_span(const char *s, size_t len, bool drop_fraction, i
                 return false;
             at = 19;
 
-            if (drop_fraction && at + 1 < n && t[at] == '.' && isdigit((unsigned char)t[at + 1])) {
-                for (at++; at < n && isdigit((unsigned char)t[at]); at++)
-                    ;
+            if (at < n && t[at] == '.') {
+                size_t digits = 0;
+                for (at++; at < n && isdigit((unsigned char)t[at]); at++, digits++) {
+                    if (digits < 6)
+                        micro = micro * 10 + (unsigned)(t[at] - '0');
+                }
+                if (digits == 0 || (digits > 6 && !drop_fraction))
+                    return false;
+                for (size_t k = digits; k < 6; k++)
+                    micro *= 10;
             }
         }
 
@@ -443,58 +451,123 @@ static bool df__parse_time_span(const char *s, size_t len, bool drop_fraction, i
         return false;
 
     if (out)
-        *out = df__days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset;
+        *out = (df__days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset)
+             * 1000000 + micro;
 
     return true;
 }
 
-DF_API bool df_parse_time(const char *s, int64_t *out)
+/* A date takes whole days: "2021-03-04" or "2021-03-04 00:00:00". */
+static bool df__time_to_days(int64_t us, int32_t *days)
 {
-    return s && df__parse_time_span(s, strlen(s), false, out);
+    int64_t d = df__floor_div(us, DF__US_DAY);
+    if (us - d * DF__US_DAY != 0 || d < INT32_MIN || d > INT32_MAX)
+        return false;
+    *days = (int32_t)d;
+    return true;
 }
 
+DF_API bool df_parse_date(const char *s, df_date *out)
+{
+    int64_t us;
+    int32_t days;
+    if (!s || !df__parse_time_span(s, strlen(s), false, &us) || !df__time_to_days(us, &days))
+        return false;
+    if (out)
+        out->days = days;
+    return true;
+}
+
+DF_API bool df_parse_datetime(const char *s, df_datetime *out)
+{
+    int64_t us;
+    if (!s || !df__parse_time_span(s, strlen(s), false, &us))
+        return false;
+    if (out)
+        out->us = us;
+    return true;
+}
+
+DF_API df_date df_date_ymd(int year, int month, int day)
+{
+    return (df_date){ (int32_t)df__days_from_civil(year, (unsigned)month, (unsigned)day) };
+}
+
+DF_API df_datetime df_datetime_ymd_hms(int year, int month, int day, int hour, int minute,
+                                       int second)
+{
+    int64_t secs = df__days_from_civil(year, (unsigned)month, (unsigned)day) * 86400
+                 + (int64_t)hour * 3600 + (int64_t)minute * 60 + second;
+    return (df_datetime){ secs * 1000000 };
+}
+
+DF_API df_date df_date_from_unix(int64_t secs)
+{
+    return (df_date){ (int32_t)df__floor_div(secs, 86400) };
+}
+
+DF_API int64_t df_date_unix(df_date d)
+{
+    return (int64_t)d.days * 86400;
+}
+
+/* Multiply as unsigned, so that a huge value wraps instead of being undefined. */
+DF_API df_datetime df_datetime_from_unix(int64_t secs)
+{
+    return (df_datetime){ (int64_t)((uint64_t)secs * 1000000u) };
+}
+
+DF_API int64_t df_datetime_unix(df_datetime t)
+{
+    return df__floor_div(t.us, 1000000);
+}
+
+/* The calendar date and the time of day of a date or a datetime. */
 typedef struct {
     int64_t   days;
-    int64_t   rest;
+    int64_t   rest;      /* microseconds since midnight */
     long long year;
     unsigned  month;
     unsigned  day;
 } df__when;
 
-static df__when df__split(int64_t secs)
+static df__when df__split_days(int64_t days, int64_t rest)
 {
-    df__when w;
-    df__civil(secs, &w.days, &w.rest, &w.year, &w.month, &w.day);
+    df__when w = { days, rest, 0, 0, 0 };
+    df__civil_days(days, &w.year, &w.month, &w.day);
     return w;
 }
 
-DF_API int df_year(int64_t secs)   { return (int)df__split(secs).year; }
-DF_API int df_month(int64_t secs)  { return (int)df__split(secs).month; }
-DF_API int df_day(int64_t secs)    { return (int)df__split(secs).day; }
-DF_API int df_hour(int64_t secs)   { return (int)(df__split(secs).rest / 3600); }
-DF_API int df_minute(int64_t secs) { return (int)(df__split(secs).rest / 60 % 60); }
-DF_API int df_second(int64_t secs) { return (int)(df__split(secs).rest % 60); }
+static df__when df__split_date(df_date d)
+{
+    return df__split_days(d.days, 0);
+}
+
+static df__when df__split_time(df_datetime t)
+{
+    int64_t days = df__floor_div(t.us, DF__US_DAY);
+    return df__split_days(days, t.us - days * DF__US_DAY);
+}
 
 /* 1970-01-01 was a Thursday, which is day 3. */
-DF_API int df_weekday(int64_t secs)
+static int df__weekday_of(int64_t days)
 {
-    int64_t d = (df__split(secs).days + 3) % 7;
+    int64_t d = (days + 3) % 7;
     return (int)(d < 0 ? d + 7 : d);
 }
 
-static bool df__mark_time(void *col, uint8_t kind)
-{
-    if (!col || df__hdr(col)->type != df__type((int64_t)0)) {
-        df__set_error("only an int64_t column can be a date");
-        return false;
-    }
-
-    df__hdr(col)->time_kind = kind;
-    return true;
-}
-
-DF_API bool df_mark_date(void *col)     { return df__mark_time(col, 1); }
-DF_API bool df_mark_datetime(void *col) { return df__mark_time(col, 2); }
+DF_API int df__date_year(df_date d)      { return (int)df__split_date(d).year; }
+DF_API int df__date_month(df_date d)     { return (int)df__split_date(d).month; }
+DF_API int df__date_day(df_date d)       { return (int)df__split_date(d).day; }
+DF_API int df__date_weekday(df_date d)   { return df__weekday_of(d.days); }
+DF_API int df__time_year(df_datetime t)  { return (int)df__split_time(t).year; }
+DF_API int df__time_month(df_datetime t) { return (int)df__split_time(t).month; }
+DF_API int df__time_day(df_datetime t)   { return (int)df__split_time(t).day; }
+DF_API int df__time_weekday(df_datetime t) { return df__weekday_of(df__split_time(t).days); }
+DF_API int df__time_hour(df_datetime t)   { return (int)(df__split_time(t).rest / 3600000000LL); }
+DF_API int df__time_minute(df_datetime t) { return (int)(df__split_time(t).rest / 60000000LL % 60); }
+DF_API int df__time_second(df_datetime t) { return (int)(df__split_time(t).rest / 1000000 % 60); }
+DF_API int df__time_micro(df_datetime t)  { return (int)(df__split_time(t).rest % 1000000); }
 
 static bool df__parse_bool_span(const char *s, size_t len, bool *out)
 {
@@ -926,6 +999,7 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
                : pc->kind == DF_CSV_INT8    ? sizeof(int8_t)
                : pc->kind == DF_CSV_INT16   ? sizeof(int16_t)
                : pc->kind == DF_CSV_INT32   ? sizeof(int32_t)
+               : pc->kind == DF_CSV_DATE    ? sizeof(int32_t)
                : pc->kind == DF_CSV_FLOAT32 ? sizeof(float)
                : sizeof(int64_t);
 
@@ -946,9 +1020,10 @@ static bool df__csv_alloc_col(df__csv_col *pc, const char *name, size_t nrows)
     case DF_CSV_INT16:   h->type = df__type((int16_t)0); break;
     case DF_CSV_INT32:   h->type = df__type((int32_t)0); break;
     case DF_CSV_FLOAT32: h->type = DF_T_FLOAT; h->is_flt = true; break;
+    case DF_CSV_DATE:     h->type = DF_T_DATE;     h->time_kind = 1; break;
+    case DF_CSV_DATETIME: h->type = DF_T_DATETIME; h->time_kind = 2; break;
     default:
         h->type = df__type((int64_t)0);
-        h->time_kind = pc->kind == DF_CSV_DATE ? 1 : pc->kind == DF_CSV_DATETIME ? 2 : 0;
         break;
     }
 
@@ -1017,8 +1092,10 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
             pc->neg_zero = true;
     } else {
         ok = df__parse_time_span(s, len, o->drop_fraction, &i);
-        if (ok && pc->kind == DF_CSV_DATE && i % 86400 != 0)
-            ok = false;
+        if (ok && pc->kind == DF_CSV_DATE) {
+            ok = df__time_to_days(i, &narrow.i32);     /* a date has no time of day */
+            value = &narrow.i32;
+        }
     }
 
     if (!ok) {

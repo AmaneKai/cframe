@@ -4,8 +4,8 @@
 
 int main(void)
 {
-    int64_t t = 0;
-    df_parse_time("2026-09-01 13:45:07", &t);
-    printf("%d\n", df_day(t));
+    df_date d = df_date_ymd(2024, 2, 29);
+    df_datetime t = df_datetime_ymd_hms(2026, 9, 1, 13, 45, 7);
+    printf("%d %d\n", df_day(d), df_day(t));
     return 0;
 }

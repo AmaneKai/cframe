@@ -48,5 +48,25 @@ pq.write_table(table.select(["ts"]), HERE / "int96.parquet", compression="none",
 # Wide decimals are stored in 8 or more bytes.
 pq.write_table(pa.table({"d": pa.array([decimal.Decimal(v) for v in (-7, -1, 0, 1, -123456)],
                                        pa.decimal128(38, 0))}), HERE / "wide_decimal.parquet")
+# Times in each unit that Parquet has, before and after 1970, in four row groups of ten.
+# Every seventh row is a null. The reader must give microseconds for all of them.
+T = 40
+base = dt.datetime(1969, 12, 31, 23, 59, 59, 999000)
+
+
+def seventh(i, v):
+    return None if i % 7 == 6 else v
+pq.write_table(pa.table({
+    "ms": pa.array([seventh(i, base + dt.timedelta(hours=i)) for i in range(T)], pa.timestamp("ms")),
+    "us": pa.array([seventh(i, base + dt.timedelta(hours=i, microseconds=457)) for i in range(T)],
+                   pa.timestamp("us")),
+    "ns": pa.array([seventh(i, base + dt.timedelta(hours=i, microseconds=457)) for i in range(T)],
+                   pa.timestamp("ns")),
+    "d":  pa.array([seventh(i, dt.date(1969, 12, 1) + dt.timedelta(days=i * 3)) for i in range(T)],
+                   pa.date32()),
+}), HERE / "times.parquet", compression="snappy", row_group_size=10)
+# A millisecond time that does not fit in microseconds must give an error.
+pq.write_table(pa.table({"t": pa.array([2**62], pa.int64()).cast(pa.timestamp("ms"), safe=False)}),
+               HERE / "times_huge.parquet", compression="none")
 pl.DataFrame({"x": [1, 2]}).write_parquet(HERE / "zstd.parquet", compression="zstd")
 pq.write_table(pa.table({"l": pa.array([[1, 2], None]), "x": [1, 2]}), HERE / "nested.parquet")

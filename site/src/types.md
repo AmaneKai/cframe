@@ -6,9 +6,9 @@ Each column has one C type. You must ask for that same type.
 
 | Source | Whole numbers | Decimals | Text | True or false | Dates |
 |---|---|---|---|---|---|
-| CSV | `int64_t` | `double` | `char *` | Ask with `DF_CSV_BOOL` | Ask with `DF_CSV_DATE` |
-| Parquet | Same width as the file | `float` or `double` | `char *` | `bool` | `int64_t` |
-| Your code | The type you wrote | The type you wrote | `char *` | `bool` | `int64_t` and a mark |
+| CSV | `int64_t` | `double` | `char *` | Ask with `DF_CSV_BOOL` | Ask with `DF_CSV_DATE` or `DF_CSV_DATETIME` |
+| Parquet | Same width as the file | `float` or `double` | `char *` | `bool` | `df_date` or `df_datetime` |
+| Your code | The type you wrote | The type you wrote | `char *` | `bool` | `df_date` or `df_datetime` |
 
 > **Warning:** `int` and `int64_t` are different types. `df_col` returns `NULL` for the wrong one.
 

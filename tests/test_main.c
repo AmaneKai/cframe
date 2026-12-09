@@ -1153,12 +1153,14 @@ static void test_csv_bool_and_time(void)
                            "false,1969-12-31,2024-02-29T23:59\n,,\n", o);
     assert(df);
     bool *ok = df_col(df, "ok", bool);
-    int64_t *d = df_col(df, "d", int64_t), *t = df_col(df, "t", int64_t);
-    int64_t want = 0;
+    df_date *d = df_col(df, "d", df_date);
+    df_datetime *t = df_col(df, "t", df_datetime), want = { 0 };
     assert(ok && ok[0] && !ok[1] && df_is_null(ok, 2));
-    assert(d && d[0] == 86400 && d[1] == -86400 && df_is_null(d, 2));
-    assert(df_parse_time("2026-09-01 00:06:31", &want) && t[0] == want);
-    assert(!df_parse_time("2026-02-29", &want) && !df_parse_time("05/01/2026", &want));
+    assert(d && d[0].days == 1 && d[1].days == -1 && df_is_null(d, 2));
+    assert(df_parse_datetime("2026-09-01 00:06:31", &want) && t[0].us == want.us);
+    assert(!df_parse_datetime("2026-02-29", &want) && !df_parse_datetime("05/01/2026", &want));
+    assert(sizeof(*d) == 4 && df_col_type(df, 0) == DF_T_BOOL);
+    assert(df_col_type(df, 1) == DF_T_DATE && df_col_type(df, 2) == DF_T_DATETIME);
 
     df_t *copy = df_clone(df);
     char *out = print_to_string(copy);
@@ -1169,7 +1171,7 @@ static void test_csv_bool_and_time(void)
     assert(df_write_csv(copy, path));
     df_t *back = df_read_csv_opts(path, o);
     remove(path);
-    assert(back && df_col(back, "t", int64_t)[0] == t[0] && df_col(back, "d", int64_t)[1] == -86400);
+    assert(back && df_col(back, "t", df_datetime)[0].us == t[0].us && df_col(back, "d", df_date)[1].days == -1);
     df_free(df); df_free(copy); df_free(back);
 }
 
@@ -1242,7 +1244,8 @@ static void test_dates_stay_dates(void)
 {
     df_t *df = dated("k,d,n\na,2026-03-01,1\na,2026-01-05,2\nb,,3\n");
     df_t *g = df_summarize(df, DF_COLS("k"), df_min("d", "first"), df_max("d", "last"));
-    assert(g && df_col(g, "first", int64_t) && df_is_null(df_col(g, "last", int64_t), 1));
+    assert(g && df_col(g, "first", df_date) && df_is_null(df_col(g, "last", df_date), 1));
+    assert(df_col(g, "first", df_date)[0].days == df_date_ymd(2026, 1, 5).days);
     char *out = print_to_string(g);
     assert(strstr(out, "2026-01-05") && strstr(out, "2026-03-01"));
     df_free(g);
@@ -1276,15 +1279,11 @@ static void test_dates_stay_dates(void)
     assert(strstr(text, "0.0004"));
     df_free(tiny);
 
-    /* A computed column can be marked as a date. */
-    int64_t *d = df_col(df, "d", int64_t), *due = NULL;
-    for (size_t i = 0; i < df_len(d); i++) df_push(due, 86400);
-    assert(df_mark_date(due) && df_add(df, "due", due));
-    assert(strstr(print_to_string(df), "1970-01-02"));
-    assert(df_mark_datetime(due) && strstr(print_to_string(df), "1970-01-02 00:00:00"));
-    int *small = df_series("s", int, 1);
-    assert(!df_mark_date(small));
-    df_col_free(small);
+    /* A column of Unix seconds becomes dates or datetimes. */
+    df_derive(df, "due", df_date, i, df_date_from_unix(86400));
+    assert(df_ok(df) && strstr(print_to_string(df), "1970-01-02"));
+    df_derive(df, "due2", df_datetime, i, df_datetime_from_unix(86400));
+    assert(df_ok(df) && strstr(print_to_string(df), "1970-01-02 00:00:00"));
 
     /* A date does not join to a plain integer. */
     df_t *n = df_from(df_series("d", int64_t, 86400));
@@ -1294,21 +1293,33 @@ static void test_dates_stay_dates(void)
 
 static void test_time_zones_and_fractions(void)
 {
-    int64_t utc = 0, v = 0;
-    assert(df_parse_time("2026-01-05 01:00:00", &utc));
-    assert(df_parse_time("2026-01-05T01:00:00Z", &v) && v == utc);
-    assert(df_parse_time("2026-01-05T10:00:00+09:00", &v) && v == utc);
-    assert(df_parse_time("2026-01-04 20:00-0500", &v) && v == utc);
-    assert(!df_parse_time("2026-01-05Z", &v));
-    assert(!df_parse_time("2026-01-05 01:00:00+25:00", &v));
-    assert(!df_parse_time("2026-01-05 01:00:00.123", &v));
-    assert(!df_parse_time("2026-01-05 01:00:00.", &v));
+    df_datetime utc = { 0 }, v = { 0 };
+    assert(df_parse_datetime("2026-01-05 01:00:00", &utc));
+    assert(df_parse_datetime("2026-01-05T01:00:00Z", &v) && v.us == utc.us);
+    assert(df_parse_datetime("2026-01-05T10:00:00+09:00", &v) && v.us == utc.us);
+    assert(df_parse_datetime("2026-01-04 20:00-0500", &v) && v.us == utc.us);
+    assert(!df_parse_datetime("2026-01-05Z", &v));
+    assert(!df_parse_datetime("2026-01-05 01:00:00+25:00", &v));
+    assert(!df_parse_datetime("2026-01-05 01:00:00.", &v));
+    assert(df_parse_datetime("2026-01-05 01:00", &v) && v.us == utc.us);
+
+    /* Up to 6 decimals of a second are kept. */
+    assert(df_parse_datetime("2026-01-05 01:00:00.123", &v) && v.us == utc.us + 123000);
+    assert(df_parse_datetime("2026-01-05 01:00:00.000001", &v) && v.us == utc.us + 1);
+    assert(df_parse_datetime("1969-12-31 23:59:59.5", &v) && v.us == -500000);
+    assert(!df_parse_datetime("2026-01-05 01:00:00.1234567", &v));
+    df_date day = { 0 };
+    assert(df_parse_date("2026-01-05", &day) && df_parse_date("2026-01-05 00:00:00", &day));
+    assert(!df_parse_date("2026-01-05 00:00:01", &day) && !df_parse_date("2026-01-05 00:00:00.5", &day));
 
     df_csv_opts o = { .types = DF_TYPES({"t", DF_CSV_DATETIME}) };
-    assert(!csv_opts_of("t\n2026-01-05 01:00:00.123\n", o));
-    o.drop_fraction = true;
-    df_t *df = csv_opts_of("t\n2026-01-05 01:00:00.999Z\n", o);
-    assert(df && df_col(df, "t", int64_t)[0] == utc);
+    assert(!csv_opts_of("t\n2026-01-05 01:00:00.1234567\n", o));
+    o.drop_fraction = true;                    /* digits beyond microseconds are dropped */
+    df_t *df = csv_opts_of("t\n2026-01-05 01:00:00.1234569Z\n", o);
+    assert(df && df_col(df, "t", df_datetime)[0].us == utc.us + 123456);
+    df_free(df);
+    df = csv_of("t\n2026-01-05 01:00:00.5\n");           /* no types: text, not a date */
+    assert(df_col_type(df, 0) == DF_T_STR);
     df_free(df);
 }
 
@@ -1432,14 +1443,26 @@ static void test_derive(void)
 
 static void test_date_parts(void)
 {
-    int64_t t = 0;
-    assert(df_parse_time("2026-09-01 13:45:07", &t));      /* a Tuesday */
+    df_datetime t = { 0 };
+    assert(df_parse_datetime("2026-09-01 13:45:07.250", &t));      /* a Tuesday */
     assert(df_year(t) == 2026 && df_month(t) == 9 && df_day(t) == 1);
     assert(df_hour(t) == 13 && df_minute(t) == 45 && df_second(t) == 7);
+    assert(df_microsecond(t) == 250000);
     assert(df_weekday(t) == 1);                            /* Monday is 0 */
-    assert(df_parse_time("1969-12-31 23:59:59", &t));
+    assert(df_parse_datetime("1969-12-31 23:59:59", &t));
     assert(df_year(t) == 1969 && df_month(t) == 12 && df_day(t) == 31);
     assert(df_hour(t) == 23 && df_second(t) == 59 && df_weekday(t) == 2);
+    assert(df_parse_datetime("1969-12-31 23:59:59.999999", &t) && df_microsecond(t) == 999999
+           && df_second(t) == 59 && t.us == -1);
+
+    df_date d = df_date_ymd(2024, 2, 29);                  /* a Thursday */
+    assert(df_year(d) == 2024 && df_month(d) == 2 && df_day(d) == 29 && df_weekday(d) == 3);
+    assert(df_date_ymd(1970, 1, 1).days == 0 && df_date_ymd(1969, 12, 31).days == -1);
+    assert(df_datetime_ymd_hms(2026, 9, 1, 13, 45, 7).us % 1000000 == 0);
+    assert(df_datetime_unix(df_datetime_ymd_hms(1970, 1, 2, 0, 0, 1)) == 86401);
+    assert(df_datetime_unix((df_datetime){ -1 }) == -1 && df_date_from_unix(-1).days == -1);
+    assert(df_date_unix(df_date_ymd(1970, 1, 3)) == 172800);
+    assert(df_datetime_from_unix(2).us == 2000000);
 }
 
 static void test_median(void)
@@ -1487,11 +1510,13 @@ static void check_parquet_types(const df_t *df, size_t first_row)
     float    *f32 = df_col(df, "f32", float);
     double   *f64 = df_col(df, "f64", double), *dec = df_col(df, "dec", double);
     char    **s   = df_col(df, "s",   char *);
-    int64_t  *d   = df_col(df, "d",   int64_t), *ts = df_col(df, "ts", int64_t);
+    df_date  *d   = df_col(df, "d",   df_date);
+    df_datetime *ts = df_col(df, "ts", df_datetime);
     assert(b && i8 && u16 && i32 && i64 && u64 && f32 && f64 && dec && s && d && ts);
 
-    int64_t day0 = 0, ts0 = 0;
-    assert(df_parse_time("2026-01-01", &day0) && df_parse_time("2026-09-01 12:00:00", &ts0));
+    df_date day0 = { 0 };
+    df_datetime ts0 = { 0 };
+    assert(df_parse_date("2026-01-01", &day0) && df_parse_datetime("2026-09-01 12:00:00", &ts0));
     const char *cities[] = { "Tokyo", "Osaka", "東京", "" };
 
     for (size_t r = 0; r < df_nrows(df); r++) {
@@ -1504,7 +1529,7 @@ static void check_parquet_types(const df_t *df, size_t first_row)
         assert(i32[r] == (int32_t)i * 1000 - 7 && i64[r] == ((int64_t)i - 25) * 1000000000000000LL);
         assert(u64[r] == UINT64_MAX - i && f32[r] == (float)i / 4 && f64[r] == (double)i / 10);
         assert(strcmp(s[r], cities[i % 4]) == 0);
-        assert(d[r] == day0 + (int64_t)i * 86400 && ts[r] == ts0 + (int64_t)i * 3600);
+        assert(d[r].days == day0.days + (int32_t)i && ts[r].us == ts0.us + (int64_t)i * 3600000000LL + 500000);   /* the file has .5 s */
         assert(dec[r] == (double)((int)i * 125 - 1000) / 100);
     }
 }
@@ -1537,8 +1562,8 @@ static void test_parquet(void)
     df_free(df);
 
     df = df_read_parquet("tests/data/int96.parquet");
-    int64_t ts0 = 0;
-    assert(df_parse_time("2026-09-01 13:00:00", &ts0) && df_col(df, "ts", int64_t)[1] == ts0);
+    df_datetime ts0 = { 0 };
+    assert(df_parse_datetime("2026-09-01 13:00:00.5", &ts0) && df_col(df, "ts", df_datetime)[1].us == ts0.us);
     df_free(df);
 
     df = df_read_parquet("tests/data/wide_decimal.parquet");
@@ -2105,7 +2130,7 @@ static void test_bad_as_null(void)
     assert(df && df_nrows(df) == 3);
     assert(df_null_count(df_col(df, "x", double)) == 1 && df_col(df, "x", double)[2] == 3);
     assert(df_null_count(df_col(df, "n", int8_t)) == 2);
-    assert(df_null_count(df_col(df, "d", int64_t)) == 2);
+    assert(df_null_count(df_col(df, "d", df_date)) == 2);
     df_free(df);
 }
 
@@ -2530,15 +2555,15 @@ static void test_agg_window_regressions(void)
     df_free(l);
     df_free(r);
 
-    /* df_describe on INT64_MAX and >2^53 datetimes: exact seconds, no UBSan. */
-    int64_t *ts = df_series("ts", int64_t, 9007199254740993LL, INT64_MAX);
-    df_mark_datetime(ts);
+    /* df_describe on INT64_MAX and >2^53 datetimes: exact microseconds, no UBSan. */
+    df_datetime *ts = df_series("ts", df_datetime, ((df_datetime){ 9007199254740993LL }),
+                                ((df_datetime){ INT64_MAX }));
     df_t *dts = df_from(ts);
     char desc[1024];
     capture_begin();
     df_describe(dts);
     capture_end(desc, sizeof(desc));
-    assert(strstr(desc, "07:36:33"));
+    assert(strstr(desc, "294247-01-10 04:00:54.775807"));
     df_free(dts);
 
     /* df_group_min / df_group_max detect uint64_t > INT64_MAX overflow. */
@@ -2651,8 +2676,7 @@ static void test_csv_stream_regressions(void)
     }));
 
     /* df_write_csv_opts quotes datetimes / dates / numbers containing custom delimiters. */
-    int64_t *dt = df_series("ts", int64_t, 1705321800LL);
-    df_mark_datetime(dt);
+    df_datetime *dt = df_series("ts", df_datetime, df_datetime_from_unix(1705321800LL));
     df_t *wdf = df_from(dt, df_series("n", int64_t, -5), df_series("f", double, 1.5));
     char delims[] = { ' ', '-', '.' };
     for (size_t i = 0; i < sizeof(delims); i++) {
@@ -3156,6 +3180,173 @@ static void test_parquet_security_regressions(void)
     }
 }
 
+/* Dates are 4 bytes and datetimes keep microseconds, in every operation. */
+static void test_time_types(void)
+{
+    /* Parquet times in milliseconds, microseconds and nanoseconds, and a date. */
+    df_t *df = df_read_parquet("tests/data/times.parquet");
+    assert(df && df_nrows(df) == 40);
+    assert(df_col_type(df, 0) == DF_T_DATETIME && df_col_type(df, 3) == DF_T_DATE);
+    df_datetime *ms = df_col(df, "ms", df_datetime), *us = df_col(df, "us", df_datetime);
+    df_datetime *ns = df_col(df, "ns", df_datetime);
+    df_date *d = df_col(df, "d", df_date);
+    for (size_t i = 0; i < 40; i++) {
+        if (i % 7 == 6) {
+            assert(df_is_null(ms, i) && df_is_null(us, i) && df_is_null(ns, i) && df_is_null(d, i));
+            continue;
+        }
+        assert(ms[i].us == -1000 + (int64_t)i * 3600000000LL);        /* before 1970 too */
+        assert(us[i].us == -543 + (int64_t)i * 3600000000LL && ns[i].us == us[i].us);
+        assert(d[i].days == -31 + 3 * (int32_t)i);
+    }
+    char *shown = print_to_string(df);
+    assert(strstr(shown, "1969-12-31 23:59:59.999") && strstr(shown, "1969-12-31 23:59:59.999457"));
+    assert(strstr(shown, "1969-12-01") && df_year(d[0]) == 1969);
+
+    /* A condition on a date skips the row groups that cannot match. */
+    df_chunks *it = df_chunks_parquet("tests/data/times.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when_date("d", DF_GE, df_date_ymd(1970, 3, 1))) });
+    size_t rows = 0;
+    for (df_t *part; (part = df_chunks_next(it)); df_free(part)) {
+        assert(df_col_type(part, 3) == DF_T_DATE);
+        for (size_t i = 0; i < df_nrows(part); i++, rows++)
+            assert(df_col(part, "d", df_date)[i].days >= 59);
+    }
+    assert(df_chunks_ok(it) && rows == 9 && df_chunks_skipped(it) == 3);
+    df_chunks_close(it);
+
+    it = df_chunks_parquet("tests/data/times.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when_datetime("ms", DF_GT,
+                                           ((df_datetime){ -1000 + 29 * 3600000000LL }))) });
+    rows = 0;
+    for (df_t *part; (part = df_chunks_next(it)); df_free(part))
+        rows += df_nrows(part);
+    assert(df_chunks_ok(it) && rows == 9 && df_chunks_skipped(it) == 3);
+    df_chunks_close(it);
+
+    /* The wrong kind of condition names the right one. */
+    assert(!df_keep_where(df, df_when("d", DF_GE, 1)) && strstr(df_error(), "df_when_date"));
+    assert(!df_keep_where(df, df_when_date("ms", DF_GE, df_date_ymd(1970, 1, 1)))
+           && strstr(df_error(), "df_when_datetime"));
+    assert(!df_keep_where(df, df_when_text("d", DF_EQ, "1970-01-01")));
+    assert(!df_read_parquet_opts("tests/data/times.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when("d", DF_GE, 1)) }) && strstr(df_error(), "df_when_date"));
+    df_free(df);
+
+    /* A time that does not fit in microseconds is an error, not a wrong value. */
+    assert(!df_read_parquet("tests/data/times_huge.parquet") && strstr(df_error(), "out of range"));
+
+    /* A date column through the operations. */
+    df_t *a = df_from(df_series("k", char *, "a", "a", "b", "b", "a"),
+                      df_series("d", df_date, df_date_ymd(2026, 3, 1), df_date_ymd(2026, 1, 5),
+                                df_date_ymd(2025, 12, 31), df_date_ymd(1969, 12, 31),
+                                df_date_ymd(2026, 1, 5)),
+                      df_series("n", int, 1, 2, 3, 4, 5));
+    df_date *dd = df_col(a, "d", df_date);
+    assert(a && dd);
+    df_t *by = df_clone(a);
+    assert(df_sort(by, "d", DF_ASC) && df_col(by, "n", int)[0] == 4 && df_col(by, "n", int)[4] == 1);
+    assert(df_sort(by, "d", DF_DESC) && df_col(by, "n", int)[0] == 1);
+    assert(df_top(by, "d", 2, DF_ASC) && df_nrows(by) == 2 && df_col(by, "d", df_date)[0].days == -1);
+    df_free(by);
+
+    df_t *g = df_summarize(a, DF_COLS("d"), df_count("rows"), df_sum("n", "total"));
+    assert(g && df_nrows(g) == 4 && df_col_type(g, 0) == DF_T_DATE);
+    assert(df_col(g, "total", double)[0] == 1 && df_col(g, "total", double)[1] == 7);  /* 2+5 */
+    assert(df_col(g, "rows", int64_t)[1] == 2 && df_col(g, "d", df_date)[3].days == -1);
+    df_free(g);
+    g = df_summarize(a, DF_COLS("k"), df_min("d", "first"), df_max("d", "last"));
+    assert(g && df_col_type(g, 1) == DF_T_DATE && df_col(g, "first", df_date)[0].days
+           == df_date_ymd(2026, 1, 5).days && df_col(g, "last", df_date)[1].days
+           == df_date_ymd(2025, 12, 31).days);
+    df_free(g);
+
+    df_t *r = df_from(df_series("d", df_date, df_date_ymd(2026, 1, 5), df_date_ymd(1969, 12, 31)),
+                      df_series("what", char *, "x", "y"));
+    df_t *j = df_join(a, r, "d", DF_JOIN_INNER);
+    assert(j && df_nrows(j) == 3 && df_col_type(j, 0) == DF_T_STR && df_col(j, "d", df_date));
+    df_free(j);
+    df_free(r);
+
+    assert(df_window(a, "first", df_cummin("d"), DF_COLS("k")));
+    assert(df_window(a, "latest", df_cummax("d"), DF_COLS("k")));
+    assert(df_window(a, "before", df_lag("d", 1), DF_COLS("k")));
+    assert(df_window(a, "low", df_group_min("d"), DF_COLS("k")));
+    assert(df_window(a, "high", df_group_max("d"), DF_COLS("k")));
+    assert(df_col_type(a, 3) == DF_T_DATE && df_col_type(a, 4) == DF_T_DATE);
+    assert(df_col_type(a, 5) == DF_T_DATE && df_col_type(a, 6) == DF_T_DATE);
+    assert(df_col(a, "first", df_date)[1].days == df_date_ymd(2026, 1, 5).days);
+    assert(df_col(a, "latest", df_date)[4].days == df_date_ymd(2026, 3, 1).days);
+    assert(df_is_null(df_col(a, "before", df_date), 0)
+           && df_col(a, "before", df_date)[1].days == df_date_ymd(2026, 3, 1).days);
+    assert(df_col(a, "low", df_date)[3].days == -1 && df_col(a, "high", df_date)[2].days == df_date_ymd(2025, 12, 31).days);
+    assert(!df_window(a, "bad", df_cumsum("d"), NULL) && strstr(df_error(), "cannot use"));
+
+    /* Conditions on dates, in memory. */
+    df_t *k = df_clone(a);
+    assert(df_keep_where(k, df_when_date("d", DF_GE, df_date_ymd(2026, 1, 5)),
+                         df_when_date("d", DF_LT, df_date_ymd(2026, 3, 1))) && df_nrows(k) == 2);
+    df_free(k);
+    k = df_clone(a);
+    assert(df_keep_any(k, df_when_date("d", DF_LT, df_date_ymd(1970, 1, 1)),
+                       df_when_date("d", DF_GT, df_date_ymd(2026, 2, 1))) && df_nrows(k) == 2);
+    df_free(k);
+
+    /* df_fill_null_from and df_append keep the date type. */
+    df_t *n = df_from(df_series("x", df_date, df_date_ymd(2020, 2, 29)),
+                      df_series("y", df_date, df_date_ymd(2021, 3, 1)));
+    df_date *x = df_col(n, "x", df_date);
+    assert(df_ok(n) && x);
+    df_set_null(x, 0);
+    assert(df_fill_null_from(n, "x", "y") && df_col(n, "x", df_date)[0].days == df_date_ymd(2021, 3, 1).days);
+    df_t *m = df_clone(n);
+    assert(df_append(n, m) && df_nrows(n) == 2 && df_col_type(n, 0) == DF_T_DATE);
+    df_free(m);
+    df_free(n);
+    df_free(a);
+
+    /* Datetimes keep their fraction in a CSV file, and read back exactly. */
+    df_t *t = df_from(df_series("t", df_datetime, df_datetime_from_unix(1705321800),
+                                ((df_datetime){ 1705321800123456LL }),
+                                ((df_datetime){ 1705321800500000LL }),
+                                ((df_datetime){ -1 })));
+    const char *path = "build_test_frac.csv";
+    assert(df_write_csv(t, path));
+    char *text = file_text(path);
+    assert(strstr(text, "2024-01-15 12:30:00\n") && strstr(text, "2024-01-15 12:30:00.123456\n")
+           && strstr(text, "2024-01-15 12:30:00.5\n") && strstr(text, "1969-12-31 23:59:59.999999\n"));
+    assert(df_write_csv(t, path));
+    df_t *back = df_read_csv_opts(path, (df_csv_opts){ .types = DF_TYPES({"t", DF_CSV_DATETIME}) });
+    remove(path);
+    assert(back && df_col(back, "t", df_datetime)[1].us == 1705321800123456LL
+           && df_col(back, "t", df_datetime)[3].us == -1);
+    df_free(back);
+
+    /* A date in a CSV file with a condition, in parts and at once, equals the Parquet read. */
+    const char *csv = "id,d\n1,2026-01-05\n2,2026-03-01\n3,\n4,2026-02-10\n";
+    df_csv_opts typed = { .types = DF_TYPES({"id", DF_CSV_INT}, {"d", DF_CSV_DATE}),
+                          .where = DF_WHERE(df_when_date("d", DF_GE, df_date_ymd(2026, 2, 1))) };
+    back = df_read_csv_mem_opts(csv, strlen(csv), typed);
+    assert(back && df_nrows(back) == 2 && df_col(back, "id", int64_t)[1] == 4);
+    df_free(back);
+    typed.where = DF_WHERE(df_when("d", DF_GE, 1));
+    assert(!df_read_csv_mem_opts(csv, strlen(csv), typed) && strstr(df_error(), "df_when_date"));
+
+    /* Memory runs out at every step. */
+    for (long step = 0; step < 60; step++) {
+        long blocks = live_blocks;
+        fail_after = step;
+        df_t *w = df_read_parquet("tests/data/times.parquet");
+        df_t *c = df_summarize(w, DF_COLS("d"), df_max("ms", "last"), df_count("n"));
+        if (w) df_window(w, "x", df_cummax("d"), NULL);
+        fail_after = -1;
+        df_free(c);
+        df_free(w);
+        assert(live_blocks == blocks);
+    }
+    df_free(t);
+}
+
 int main(void)
 {
     char version[16];
@@ -3233,6 +3424,7 @@ int main(void)
     test_nunique_share_and_types();
     test_require_format_nunique();
     test_keep_any();
+    test_time_types();
     test_core_regressions();
     test_ops_print_regressions();
     test_agg_window_regressions();

@@ -122,14 +122,34 @@ static inline double df__load_f64(const void *p, size_t esz)
     return esz == 4 ? (double)*(const float *)p : *(const double *)p;
 }
 
-/* Split seconds since 1970 into days (rounded down), seconds of that day,
- * and the calendar date. */
-static inline void df__civil(int64_t secs, int64_t *days_out, int64_t *rest_out,
-                             long long *y_out, unsigned *m_out, unsigned *d_out)
-{
-    int64_t days = secs / 86400, rest = secs % 86400;
-    if (rest < 0) { rest += 86400; days--; }
+#define DF__US_DAY 86400000000LL
 
+static inline int64_t df__floor_div(int64_t a, int64_t b)
+{
+    int64_t q = a / b;
+    return (a % b < 0) ? q - 1 : q;
+}
+
+/* Store a value in 1, 2, 4 or 8 bytes. df__load_i64 is its twin. */
+static inline void df__store_i64(void *p, size_t esz, int64_t v)
+{
+    switch (esz) {
+        case 1:  *(int8_t  *)p = (int8_t)v;  break;
+        case 2:  *(int16_t *)p = (int16_t)v; break;
+        case 4:  *(int32_t *)p = (int32_t)v; break;
+        default: *(int64_t *)p = v;          break;
+    }
+}
+
+/* The type of column that holds a date (1) or a datetime (2). */
+static inline uint8_t df__time_kind_of(df_type type)
+{
+    return type == DF_T_DATE ? 1 : type == DF_T_DATETIME ? 2 : 0;
+}
+
+/* The calendar date of a day count since 1970-01-01. */
+static inline void df__civil_days(int64_t days, long long *y_out, unsigned *m_out, unsigned *d_out)
+{
     int64_t z = days + 719468;
     int64_t era = (z >= 0 ? z : z - 146096) / 146097;
     unsigned doe = (unsigned)(z - era * 146097);
@@ -138,26 +158,41 @@ static inline void df__civil(int64_t secs, int64_t *days_out, int64_t *rest_out,
     unsigned mp = (5 * doy + 2) / 153;
     unsigned m = mp < 10 ? mp + 3 : mp - 9;
 
-    *days_out = days;
-    *rest_out = rest;
     *y_out = (long long)(era * 400 + yoe + (m <= 2));
     *m_out = m;
     *d_out = doy - (153 * mp + 2) / 5 + 1;
 }
 
-/* Write seconds since 1970 as a date (kind 1) or a date and time (kind 2). */
-static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind)
+/* Write a date (kind 1, in days) or a datetime (kind 2, in microseconds). A
+ * datetime shows its fraction of a second only if it has one. */
+static inline void df__format_time(char *buf, size_t cap, int64_t v, int kind)
 {
-    int64_t days, rest;
+    int64_t days = v, rest = 0;
     long long y;
     unsigned m, d;
-    df__civil(secs, &days, &rest, &y, &m, &d);
+    if (kind == 2) {
+        days = df__floor_div(v, DF__US_DAY);
+        rest = v - days * DF__US_DAY;
+    }
+    df__civil_days(days, &y, &m, &d);
 
-    if (kind == 1)
+    if (kind != 2) {
         snprintf(buf, cap, "%04lld-%02u-%02u", y, m, d);
-    else
-        snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
-                 (unsigned)(rest / 3600), (unsigned)(rest / 60 % 60), (unsigned)(rest % 60));
+        return;
+    }
+
+    int64_t secs = rest / 1000000, micro = rest % 1000000;
+    int n = snprintf(buf, cap, "%04lld-%02u-%02u %02u:%02u:%02u", y, m, d,
+                     (unsigned)(secs / 3600), (unsigned)(secs / 60 % 60), (unsigned)(secs % 60));
+    if (micro && n > 0 && (size_t)n + 8 <= cap) {
+        char frac[16];
+        snprintf(frac, sizeof(frac), ".%06u", (unsigned)(micro % 1000000));
+        size_t len = 7;
+        while (frac[len - 1] == '0')
+            len--;
+        memcpy(buf + n, frac, len);
+        buf[n + (int)len] = '\0';
+    }
 }
 
 /* Digit grouping applies to float columns, so that years and IDs stay whole,

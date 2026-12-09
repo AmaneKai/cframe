@@ -38,6 +38,12 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_cummax`](man/df_cummax.md) | gives the largest value so far |
 | [`df_cummin`](man/df_cummin.md) | gives the smallest value so far |
 | [`df_cumsum`](man/df_cumsum.md) | adds up the values so far |
+| [`df_date_from_unix`](man/df_date_from_unix.md) | turns Unix seconds into a date |
+| [`df_date_unix`](man/df_date_unix.md) | turns a date into Unix seconds |
+| [`df_date_ymd`](man/df_date_ymd.md) | builds a date from a year, a month and a day |
+| [`df_datetime_from_unix`](man/df_datetime_from_unix.md) | turns Unix seconds into a datetime |
+| [`df_datetime_unix`](man/df_datetime_unix.md) | turns a datetime into Unix seconds |
+| [`df_datetime_ymd_hms`](man/df_datetime_ymd_hms.md) | builds a datetime from a date and a time |
 | [`df_day`](man/df_day.md) | returns the day of the month |
 | [`df_derive`](man/df_derive.md) | adds a column that it computes row by row |
 | [`df_derive_format`](man/df_derive_format.md) | makes a text column with a printf format |
@@ -71,12 +77,11 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_lag`](man/df_lag.md) | gives the value from an earlier row |
 | [`df_lead`](man/df_lead.md) | gives the value from a later row |
 | [`df_len`](man/df_len.md) | returns the number of values in a column |
-| [`df_mark_date`](man/df_mark_date.md) | shows an `int64_t` column as dates |
-| [`df_mark_datetime`](man/df_mark_datetime.md) | shows an `int64_t` column as dates with times |
 | [`df_max`](man/df_max.md) | returns the largest value of each group |
 | [`df_max_int`](man/df_max_int.md) | returns the exact largest integer |
 | [`df_mean`](man/df_mean.md) | returns the average of each group |
 | [`df_median`](man/df_median.md) | returns the median of each group |
+| [`df_microsecond`](man/df_microsecond.md) | returns the microseconds after the second |
 | [`df_min`](man/df_min.md) | returns the smallest value of each group |
 | [`df_min_int`](man/df_min_int.md) | returns the exact smallest integer |
 | [`df_minute`](man/df_minute.md) | returns the minute |
@@ -87,7 +92,8 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_null_count`](man/df_null_count.md) | returns the number of nulls in a column |
 | [`df_nunique`](man/df_nunique.md) | counts the different values of each group |
 | [`df_ok`](man/df_ok.md) | returns `false` if any change to the dataframe failed |
-| [`df_parse_time`](man/df_parse_time.md) | turns text into seconds |
+| [`df_parse_date`](man/df_parse_date.md) | turns text into a date |
+| [`df_parse_datetime`](man/df_parse_datetime.md) | turns text into a datetime |
 | [`df_print`](man/df_print.md) | prints a table |
 | [`df_print_with`](man/df_print_with.md) | prints a table with your number format |
 | [`df_push`](man/df_push.md) | adds one value to a column that no dataframe owns |
@@ -131,6 +137,8 @@ Every public name has its own manual page, in alphabetical order.
 | [`DF_TYPES`](man/DF_TYPES.md) | sets the type of some columns |
 | [`df_weekday`](man/df_weekday.md) | returns the day of the week |
 | [`df_when`](man/df_when.md) | writes a condition on a number column |
+| [`df_when_date`](man/df_when_date.md) | compares a date column with a date |
+| [`df_when_datetime`](man/df_when_datetime.md) | compares a datetime column with a datetime |
 | [`df_when_text`](man/df_when_text.md) | writes a condition on a string column |
 | [`DF_WHERE`](man/DF_WHERE.md) | writes the list for the where option |
 | [`df_window`](man/df_window.md) | adds a column computed from the other rows of a group |
