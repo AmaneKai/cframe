@@ -28,7 +28,7 @@ A description for `df_window`.
 
 ## ERRORS
 
-This function does not report errors.
+A `uint64_t` value above the `int64_t` range stops `df_window` with an error.
 
 ## EXAMPLES
 

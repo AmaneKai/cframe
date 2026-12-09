@@ -40,7 +40,7 @@ A new dataframe that you free.
 
 ## ERRORS
 
-A key is missing or its types differ, or a right key does not fit: `NULL`. Then `df_error` gives the message.
+A key is missing, repeated or has different types, or a right key does not fit: `NULL`. Then `df_error` gives the message.
 
 ## EXAMPLES
 

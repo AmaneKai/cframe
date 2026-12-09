@@ -150,7 +150,8 @@ static void *df__window_running(const void *src, df_window_op op, const df__grou
 }
 
 /* The sum or mean of the last `size` rows of the group. Null until that many
- * values are present, as pandas does. */
+ * values are present, as pandas does. Uses a two-stack queue so values leave
+ * without subtraction (no Inf or cancellation poisoning). */
 static void *df__window_rolling(const void *src, df_window_op op, size_t size,
                                 const df__groups *g, size_t n)
 {
@@ -158,26 +159,82 @@ static void *df__window_rolling(const void *src, df_window_op op, size_t size,
     if (!col)
         return NULL;
 
+    size_t max_glen = 0;
     for (size_t gr = 0; gr < g->ngroups; gr++) {
-        double sum = 0.0;
-        size_t count = 0;
+        size_t glen = g->start[gr + 1] - g->start[gr];
+        if (glen > max_glen)
+            max_glen = glen;
+    }
+    if (size > max_glen)
+        return col;
 
-        for (size_t i = g->start[gr]; i < g->start[gr + 1]; i++) {
-            double x;
-            if (df__window_value(src, g->rows[i], &x)) {
-                sum += x;
-                count++;
+    double  *in_val  = (double *)DF_MALLOC(size * sizeof(double));
+    uint8_t *in_ok   = (uint8_t *)DF_MALLOC(size);
+    double  *out_sum = (double *)DF_MALLOC(size * sizeof(double));
+    size_t  *out_cnt = (size_t *)DF_MALLOC(size * sizeof(size_t));
+    if (!in_val || !in_ok || !out_sum || !out_cnt) {
+        DF_FREE(in_val);
+        DF_FREE(in_ok);
+        DF_FREE(out_sum);
+        DF_FREE(out_cnt);
+        df__col_free(col);
+        return NULL;
+    }
+
+    for (size_t gr = 0; gr < g->ngroups; gr++) {
+        size_t lo = g->start[gr], hi = g->start[gr + 1];
+        if (hi - lo < size)
+            continue;
+
+        size_t in_len = 0, out_len = 0, in_cnt = 0;
+        double in_sum = 0.0;
+
+        for (size_t i = lo; i < hi; i++) {
+            if (in_len + out_len == size) {
+                if (out_len == 0) {
+                    double s = 0.0;
+                    size_t c = 0;
+                    while (in_len > 0) {
+                        in_len--;
+                        if (in_ok[in_len]) {
+                            s += in_val[in_len];
+                            c++;
+                        }
+                        out_sum[out_len] = s;
+                        out_cnt[out_len] = c;
+                        out_len++;
+                    }
+                    in_sum = 0.0;
+                    in_cnt = 0;
+                }
+                out_len--;
             }
-            if (i - g->start[gr] >= size && df__window_value(src, g->rows[i - size], &x)) {
-                sum -= x;
-                count--;
+
+            double x = 0.0;
+            bool ok = df__window_value(src, g->rows[i], &x);
+            in_val[in_len] = x;
+            in_ok[in_len] = ok ? 1 : 0;
+            in_len++;
+            if (ok) {
+                in_sum += x;
+                in_cnt++;
             }
-            if (count == size) {
+
+            size_t total_cnt = in_cnt + (out_len ? out_cnt[out_len - 1] : 0);
+            if (total_cnt == size) {
+                double sum = out_len ? (in_len ? out_sum[out_len - 1] + in_sum
+                                               : out_sum[out_len - 1])
+                                     : in_sum;
                 double result = op == DF_WIN_ROLLING_MEAN ? sum / (double)size : sum;
                 df__window_set(col, g->rows[i], &result);
             }
         }
     }
+
+    DF_FREE(in_val);
+    DF_FREE(in_ok);
+    DF_FREE(out_sum);
+    DF_FREE(out_cnt);
     return col;
 }
 
@@ -202,13 +259,19 @@ static void *df__window_group(const void *src, df_window_op op, const df__groups
             size_t r = g->rows[i];
             if (!df__window_value(src, r, &x))
                 continue;
-            if (!pick)
+            if (exact) {
+                if (!df__col_val_i64(src, r, &v)) {
+                    df__set_error("df_window: integer overflow");
+                    df__col_free(col);
+                    return NULL;
+                }
+                if (!count || (op == DF_WIN_GROUP_MIN ? v < iacc : v > iacc))
+                    iacc = v;
+            } else if (!pick) {
                 acc += x;
-            else if (!count || (op == DF_WIN_GROUP_MIN ? x < acc : x > acc))
+            } else if (!count || (op == DF_WIN_GROUP_MIN ? x < acc : x > acc)) {
                 acc = x;
-            if (exact && df__col_val_i64(src, r, &v)
-                && (!count || (op == DF_WIN_GROUP_MIN ? v < iacc : v > iacc)))
-                iacc = v;
+            }
             count++;
         }
         if (!count)
@@ -249,6 +312,11 @@ static void *df__window_rank(const void *src, df_order order, const df__groups *
         for (size_t i = 0; i < len; i++) {
             if (df_is_null(src, idx[i]))
                 continue;                       /* nulls sort last and get no rank */
+            if (h->is_flt) {
+                double v = df__col_val_f64(src, idx[i]);
+                if (v != v)
+                    continue;                   /* NaN sorts after numbers and gets no rank */
+            }
             if (i == 0 || df__cmp_elem(src, idx[i - 1], idx[i], order) != 0)
                 rank = (int64_t)i + 1;
             df__window_set(col, idx[i], &rank);

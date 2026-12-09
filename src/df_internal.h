@@ -8,10 +8,6 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#ifndef DF_PRIV
-    # define DF_PRIV
-#endif
-
 #ifndef DF_MALLOC
     #define DF_MALLOC(sz)       malloc(sz)
     #define DF_REALLOC(p, sz)   realloc((p), (sz))
@@ -19,7 +15,7 @@
     #define DF_FREE(p)          free(p)
 #endif /* DF_MALLOC */
 
-DF_PRIV char *df__strdup(const char *s)
+static inline char *df__strdup(const char *s)
 {
     if (!s) return NULL;
     size_t n = strlen(s) + 1;
@@ -169,7 +165,7 @@ static inline void df__format_time(char *buf, size_t cap, int64_t secs, int kind
 static inline bool df__groups_digits(const void *col, const char *const *names)
 {
     const df_col_hdr *h = df__hdr(col);
-    if (h->own_ptrs || h->time_kind || h->type == DF_T_BOOL)
+    if (h->own_ptrs || h->time_kind || h->type == DF_T_BOOL || h->type == DF_T_OTHER)
         return false;
     if (!names)
         return h->is_flt;

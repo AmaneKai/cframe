@@ -32,7 +32,8 @@ This process is called amalgamation.
 The script builds `df.h` in this order:
 
 1. It adds `src/df_api.h`. This part is always visible.
-2. It adds a `#ifdef DF_IMPLEMENTATION` guard.
+2. It closes the `DF_H` guard, then adds a `#ifdef DF_IMPLEMENTATION` guard.
+   A second guard stops the code from being added twice.
 3. It defines `DF__PRIV` as `static`.
 4. It adds each file in `IMPL_FILES`, in order.
 5. It closes the guard.
@@ -266,6 +267,7 @@ The `df_filter` macro has two parts.
 - It frees the strings in removed rows.
 - It lowers `null_count` for each removed null.
 
+The macro skips all of this when `df` has already failed.
 The keep list must be in increasing order.
 The macro always builds it in that order.
 `df__keep_rows` does not shrink the memory blocks.

@@ -245,6 +245,9 @@ df_filter(df, i, !df_is_null(age, i) && score[i] > 90.0);
 
 - CFrames evaluates `expr` once per row, in row order.
 - If memory allocation fails, the filter removes no rows, and `df_ok(df)` becomes `false`.
+- If `df` has already failed, the filter does nothing and never runs `expr`.
+  This keeps a `NULL` column from `df_require_col` safe.
+- CFrames evaluates the `df` argument once.
 - CFrames frees the strings in the removed rows of string columns.
 - Column pointers stay valid after the filter. The filter does not move the columns.
 - The filter does not free memory. Call `df_shrink` to free it.
@@ -659,6 +662,8 @@ CFrames cannot write Parquet.
 
 These functions change the dataframe or column in place, except `df_clone`.
 `df_fill_null` refuses `DF_NULL` as the fill value, and calls `DF_ASSERT`.
+It also refuses a `NULL` string value. It returns `false` and sets `df_error`.
+`df_set` and `df_fill_null` evaluate the `col` argument once.
 
 ## Computed columns
 
@@ -732,6 +737,7 @@ df_t *two = df_join_on(sales, plan, DF_COLS("city", "year"), DF_JOIN_INNER);
 An outer join is a left join, then the right rows that matched nothing.
 In a right or outer join, a row with no left side takes its key from the right.
 A semi or anti join keeps left columns only.
+A key name can appear once in `keys`. A repeated key gives `NULL`.
 
 `df_join` returns a new dataframe, or `NULL` on failure.
 Integer keys of different widths match by value.
@@ -745,8 +751,14 @@ df_append(df, more);                       /* same names and types */
 df_window(df, "running", df_cumsum("qty"), DF_COLS("city"));
 ```
 
+`df_append` matches columns by name. Columns with an empty name match in order.
+A float or unsigned column keeps its type, also if `df` had no rows.
+
 Window functions: `df_cumsum`, `df_cummin`, `df_cummax`, `df_row_number`, `df_rank`, `df_lag`,
 `df_lead`, `df_rolling_sum` and `df_rolling_mean`. They use the current row order.
+A null or NaN gives a null and is not counted, also in `df_rank`.
+A rolling sum stays correct after an infinity or a huge value leaves the window.
+`df_group_min` and `df_group_max` fail if a `uint64_t` value does not fit `int64_t`.
 
 ## Conditions and large files
 

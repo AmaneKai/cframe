@@ -52,16 +52,29 @@ typedef pthread_mutex_t df__mutex;
 #  define DF__MUTEX_FREE(m)    ((void)pthread_mutex_destroy(m))
 #endif
 
-static int df__thread_limit = 0;      /* 0: one thread for each core */
+#if defined(_MSC_VER)
+static volatile long df__thread_limit = 0; /* 0: one thread for each core */
+#else
+static atomic_int df__thread_limit = 0;    /* 0: one thread for each core */
+#endif
 
 DF_API void df_set_threads(int n)
 {
-    df__thread_limit = n < 0 ? 0 : n;
+    int v = n < 0 ? 0 : n;
+#if defined(_MSC_VER)
+    _InterlockedExchange(&df__thread_limit, (long)v);
+#else
+    atomic_store_explicit(&df__thread_limit, v, memory_order_relaxed);
+#endif
 }
 
 DF_API int df_threads(void)
 {
-    long n = df__thread_limit;
+#if defined(_MSC_VER)
+    long n = _InterlockedCompareExchange(&df__thread_limit, 0, 0);
+#else
+    long n = atomic_load_explicit(&df__thread_limit, memory_order_relaxed);
+#endif
     if (n == 0) {
 #if defined(_MSC_VER)
         SYSTEM_INFO info;

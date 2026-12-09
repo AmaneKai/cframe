@@ -31,17 +31,21 @@ HEADER = """\
  *
 {license}
  */
-#ifndef DF_H
-#define DF_H
-
 /* MSVC warns about fopen and friends; they are standard C. */
 #if defined(_MSC_VER) && defined(DF_IMPLEMENTATION) && !defined(_CRT_SECURE_NO_WARNINGS)
 #  define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#ifndef DF_H
+#define DF_H
+
 {api}
 
+#endif /* DF_H */
+
 #ifdef DF_IMPLEMENTATION
+#ifndef DF_IMPLEMENTATION_INCLUDED
+#define DF_IMPLEMENTATION_INCLUDED
 #ifndef DF__PRIV
 #  define DF__PRIV static
 #endif
@@ -56,8 +60,8 @@ SECTION = """\
 
 FOOTER = """\
 #undef DF__PRIV
+#endif /* DF_IMPLEMENTATION_INCLUDED */
 #endif /* DF_IMPLEMENTATION */
-#endif /* DF_H */
 """
 
 

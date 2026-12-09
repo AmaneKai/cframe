@@ -16,6 +16,7 @@ bool df_append(df_t *df, const df_t *more)
 
 `df_append` adds the rows of one dataframe below another.
 Columns are matched by name, and their types must be equal.
+Columns with an empty name match in order.
 An empty dataframe from `df_new` takes every column.
 Column pointers of `df` can move.
 

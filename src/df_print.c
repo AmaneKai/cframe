@@ -25,6 +25,11 @@ static int df__u8_dec(const char *s, size_t rem, uint32_t *cp)
         if (((unsigned char)s[j] & 0xC0) != 0x80) { *cp = 0xFFFD; return 1; }
         val = (val << 6) | ((unsigned char)s[j] & 0x3F);
     }
+    if ((len == 3 && val < 0x800) || (len == 4 && val < 0x10000) ||
+        (val >= 0xD800 && val <= 0xDFFF) || val > 0x10FFFF) {
+        *cp = 0xFFFD;
+        return 1;
+    }
     *cp = val;
 
     return len;
@@ -101,8 +106,8 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
         return num_buf;
     }
 
-    if (h->is_uns && (h->elem_size == 8 || h->elem_size == 4 ||
-                      h->elem_size == 2 || h->elem_size == 1)) {
+    if (h->type != DF_T_OTHER && h->is_uns &&
+        (h->elem_size == 8 || h->elem_size == 4 || h->elem_size == 2 || h->elem_size == 1)) {
         uint64_t v = (h->elem_size == 8) ? *(const uint64_t *)p :
                      (h->elem_size == 4) ? *(const uint32_t *)p :
                      (h->elem_size == 2) ? *(const uint16_t *)p :
@@ -113,7 +118,8 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
         return num_buf;
     }
 
-    if (h->elem_size == 8 || h->elem_size == 4 || h->elem_size == 2 || h->elem_size == 1) {
+    if (h->type != DF_T_OTHER &&
+        (h->elem_size == 8 || h->elem_size == 4 || h->elem_size == 2 || h->elem_size == 1)) {
         int64_t v = (h->elem_size == 8) ? *(const int64_t *)p :
                     (h->elem_size == 4) ? *(const int32_t *)p :
                     (h->elem_size == 2) ? *(const int16_t *)p :

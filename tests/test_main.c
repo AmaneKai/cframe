@@ -1,4 +1,6 @@
 #include <assert.h>
+#include <float.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,10 +188,18 @@ static void test_filter_out_of_memory(void)
     fail_after = -1;
 
     /* The filter could not build its keep list, so the dataframe must not change. */
+    assert(!df_ok(df));
     assert(df_nrows(df) == 5);
 
+    /* A filter on an already-failed dataframe does nothing (safe after df_require_col). */
     df_filter(df, i, i % 2 == 0);
-    assert(df_nrows(df) == 3);
+    assert(df_nrows(df) == 5);
+    df_free(df);
+
+    df = df_from(df_series("n", int64_t, 1, 2, 3, 4, 5));
+    assert(df);
+    df_filter(df, i, i % 2 == 0);
+    assert(df_ok(df) && df_nrows(df) == 3);
     df_free(df);
 }
 
@@ -2250,6 +2260,902 @@ static void test_keep_any(void)
     df_free(df);
 }
 
+static int eval_df_count = 0;
+static df_t *eval_df_once(df_t *df)
+{
+    eval_df_count++;
+    return df;
+}
+
+static int eval_name_count = 0;
+static const char *eval_name_once(const char *name)
+{
+    eval_name_count++;
+    return name;
+}
+
+/* Bug regressions: core columns, empty type flags, macros, and error messages. */
+static void test_core_regressions(void)
+{
+    /* Empty typed columns must keep is_flt and is_uns after df_append. */
+    df_t *df = df_from(df_series("id", int64_t, 1, 2));
+    df_filter(df, i, i > 100);
+    df_derive(df, "price", double, i, (double)i);
+    df_derive(df, "u64", uint64_t, i, (uint64_t)i);
+    df_t *more = df_from(
+        df_series("id", int64_t, 3, 4),
+        df_series("price", double, 1.5, -10.0),
+        df_series("u64", uint64_t, UINT64_MAX, 100ULL));
+    assert(df_append(df, more));
+    assert(df_col_sum(df_col(df, "price", double)) == -8.5);
+    assert(df_col_min(df_col(df, "u64", uint64_t)) == 100.0);
+    int64_t exact = 0;
+    assert(!df_col_sum_int(df_col(df, "price", double), &exact));
+    assert(df_sort(df, "price", DF_ASC));
+    assert(df_col(df, "price", double)[0] == -10.0 && df_col(df, "price", double)[1] == 1.5);
+    assert(df_sort(df, "u64", DF_ASC));
+    assert(df_col(df, "u64", uint64_t)[0] == 100ULL
+           && df_col(df, "u64", uint64_t)[1] == UINT64_MAX);
+    df_free(df);
+    df_free(more);
+
+    /* df_add NULL typed pointer and df_derive_replace on 0-row df. */
+    df = df_new();
+    double *empty_d = NULL;
+    uint8_t *empty_u8 = NULL;
+    assert(df_add(df, "d", empty_d) && df_add(df, "u8", empty_u8));
+    df_derive_replace(df, "d", double, i, (double)i);
+    more = df_from(df_series("d", double, 2.5), df_series("u8", uint8_t, (uint8_t)200));
+    assert(df_append(df, more));
+    assert(df_col_sum(df_col(df, "d", double)) == 2.5);
+    assert(df_col_sum(df_col(df, "u8", uint8_t)) == 200.0);
+    df_free(df);
+    df_free(more);
+
+    /* df_filter skips evaluation on a failed dataframe (safe after df_require_col). */
+    df = df_from(df_series("sales", double, 10.0, 20.0, 30.0));
+    double *tax = df_require_col(df, "tax", double);
+    assert(!tax && !df_ok(df));
+    df_filter(df, i, !df_is_null(tax, i) && tax[i] > 0.0);
+    assert(!df_ok(df) && df_nrows(df) == 3);
+    df_free(df);
+
+    /* df__is_uns agrees with platform signedness of plain char. */
+    assert(df__is_uns((char)0) == ((char)-1 > 0));
+
+    /* Hidden DF_NULL is still caught when '{' appears in the expression. */
+    int *a = NULL;
+    char ch = '{';
+    int before = refused;
+    assert(!df_push(a, ch == '{' ? DF_NULL : 7));
+    assert(refused == before + 1 && df_len(a) == 0);
+    assert(df_push(a, 1));
+    assert(!df_set(a, 0, ch == '{' ? DF_NULL : 99));
+    assert(refused == before + 2 && a[0] == 1);
+    df_col_free(a);
+    int *bad_s = df_series("b", int, (int){DF_NULL}, 5);
+    assert(!bad_s && refused == before + 3);
+    typedef struct { int x; int y; } pair_t;
+    pair_t *ps = df_series("p", pair_t, {1, 2}, {DF_NULL});
+    assert(ps && df_len(ps) == 2 && df_is_null(ps, 1));
+    df_col_free(ps);
+
+    /* Single-evaluation in df_set, df_fill_null, df_filter, df_derive*, df_add_series. */
+    int *cols[2] = { df_series("c0", int, 1, DF_NULL), df_series("c1", int, 2, DF_NULL) };
+    int k = 0;
+    assert(df_set(cols[k++], 0, 99) && k == 1 && cols[0][0] == 99);
+    assert(df_fill_null(cols[k++], 77) && k == 2 && cols[1][1] == 77);
+    df_col_free(cols[0]);
+    df_col_free(cols[1]);
+
+    df = df_from(df_series("x", int, 1, 2, 3));
+    eval_df_count = 0;
+    df_filter(eval_df_once(df), i, i < 3);
+    assert(eval_df_count == 1);
+    eval_df_count = 0;
+    df_derive(eval_df_once(df), "y", int, i, (int)i);
+    assert(eval_df_count == 1);
+    eval_df_count = 0;
+    df_derive_format(eval_df_once(df), "s", i, "%zu", i);
+    assert(eval_df_count == 1);
+    eval_df_count = 0;
+    df_derive_replace(eval_df_once(df), "y", int, i, (int)(i * 2));
+    assert(eval_df_count == 1);
+    eval_name_count = 0;
+    assert(df_add_series(df, eval_name_once("z"), int, 7, 8, 9));
+    assert(eval_name_count == 1 && df_col(df, "z", int)[2] == 9);
+    df_free(df);
+
+    /* Missing df__set_error paths in df_col.c. */
+    df__set_error("STALE");
+    assert(!df_series(NULL, int, 1, 2) && strcmp(df_error(), "STALE") != 0);
+
+    int *pnull = df_series("p", int, 1);
+    df__set_error("STALE");
+    fail_after = 0;
+    assert(!df_push_null(pnull));
+    fail_after = -1;
+    assert(strcmp(df_error(), "STALE") != 0);
+    df_col_free(pnull);
+
+    char **sc = df_series("s", char *, "a");
+    df__set_error("STALE");
+    fail_after = 0;
+    assert(!df_set(sc, 0, "b"));
+    fail_after = -1;
+    assert(strcmp(df_error(), "STALE") != 0 && strcmp(sc[0], "a") == 0);
+    df_col_free(sc);
+
+    df = df_new();
+    int *c2 = df_series("c", int, 1);
+    for (long f = 0; f < 2; f++) {
+        df__set_error("STALE");
+        fail_after = f;
+        bool ok = df_add(df, "c", c2);
+        fail_after = -1;
+        assert(!ok && strcmp(df_error(), "STALE") != 0);
+        df_free(df);
+        df = df_new();
+    }
+    df_col_free(c2);
+    df_free(df);
+}
+
+/* Bug regressions: df_ops.c and df_print.c. */
+static void test_ops_print_regressions(void)
+{
+    /* df_append pairs duplicate unnamed ("") columns 1-to-1 and rejects mismatches. */
+    df_t *d1 = df_read_csv_mem("a,,b,\n1,10,2,20\n", 15);
+    df_t *d2 = df_read_csv_mem("a,,b,\n3,30,4,40\n", 15);
+    assert(d1 && d2 && df_append(d1, d2));
+    assert(df_col_at(d1, 1, int64_t)[1] == 30 && df_col_at(d1, 3, int64_t)[1] == 40);
+    df_free(d1);
+    df_free(d2);
+
+    d1 = df_read_csv_mem(",\n1,hi\n", 7);
+    d2 = df_read_csv_mem(",\n2,yo\n", 7);
+    assert(d1 && d2 && df_append(d1, d2));
+    assert(df_col_at(d1, 0, int64_t)[1] == 2 && strcmp(df_col_at(d1, 1, char *)[1], "yo") == 0);
+    df_free(d1);
+    df_free(d2);
+
+    d1 = df_read_csv_mem(",\n1,2\n", 6);
+    d2 = df_read_csv_mem(",other\n3,hi\n", 12);
+    assert(d1 && d2 && !df_append(d1, d2));
+    df_free(d1);
+    df_free(d2);
+
+    /* df_append OOM sweep leaks nothing and keeps df intact. */
+    for (long k = 0; k < 6; k++) {
+        d1 = df_from(df_series("", int, 1), df_series("s", char *, "a"));
+        d2 = df_from(df_series("", int, 2), df_series("s", char *, "b"));
+        fail_after = k;
+        bool ok = df_append(d1, d2);
+        fail_after = -1;
+        assert(df_nrows(d1) == (ok ? 2 : 1));
+        df_free(d1);
+        df_free(d2);
+    }
+
+    /* df_str_trim must not strip UTF-8 trailing 0xA0 bytes under UTF-8 locales. */
+    const char *old_loc = setlocale(LC_ALL, NULL);
+    char saved_loc[128] = "C";
+    if (old_loc && strlen(old_loc) < sizeof(saved_loc))
+        strcpy(saved_loc, old_loc);
+    (void)setlocale(LC_ALL, "en_US.UTF-8");
+    char **u8 = df_series("s", char *, "  voil\xC3\xA0  ", "  \xCE\xA0  ", "  \xF0\x9F\x98\xA0  ");
+    assert(df_str_trim(u8));
+    assert(strcmp(u8[0], "voil\xC3\xA0") == 0);
+    assert(strcmp(u8[1], "\xCE\xA0") == 0);
+    assert(strcmp(u8[2], "\xF0\x9F\x98\xA0") == 0);
+    df_col_free(u8);
+    (void)setlocale(LC_ALL, saved_loc);
+
+    /* df_print must print 1..8-byte DF_T_OTHER structs as <Nb>, never as ints. */
+    typedef struct { int x; int y; } pt8_t;
+    typedef struct { uint8_t r, g, b, a; } rgba4_t;
+    typedef struct { uint8_t r, g, b; } rgb3_t;
+    df_t *stdf = df_from(
+        df_series("pt8", pt8_t, {1, 2}),
+        df_series("rgba4", rgba4_t, {1, 2, 3, 255}),
+        df_series("rgb3", rgb3_t, {1, 2, 3}));
+    char *out = print_to_string(stdf);
+    assert(strstr(out, "<8b>") && strstr(out, "<4b>") && strstr(out, "<3b>"));
+    assert(!df__groups_digits(df_col(stdf, "pt8", pt8_t), DF_COLS("pt8")));
+    df_free(stdf);
+
+    /* df_top must leave df completely untouched on OOM. */
+    for (long k = 0; k < 12; k++) {
+        df_t *t = df_from(df_series("x", int, 5, 3, 4, 2, 1),
+                          df_series("s", char *, "e", "c", "d", "b", "a"));
+        fail_after = k;
+        bool ok = df_top(t, "x", 3, DF_ASC);
+        fail_after = -1;
+        if (!ok) {
+            assert(!df_ok(t) && df_nrows(t) == 5);
+            assert(df_col(t, "x", int)[0] == 5 && df_col(t, "x", int)[4] == 1);
+            assert(strcmp(df_col(t, "s", char *)[0], "e") == 0);
+        } else {
+            assert(df_ok(t) && df_nrows(t) == 3);
+            assert(df_col(t, "x", int)[0] == 1 && df_col(t, "x", int)[2] == 3);
+            assert(strcmp(df_col(t, "s", char *)[0], "a") == 0);
+        }
+        df_free(t);
+    }
+
+    /* df_select / df_drop on empty df and after dropping all columns set df_error(). */
+    df_t *empty = df_new();
+    df__set_error("STALE");
+    assert(!df_select(empty, "a") && strcmp(df_error(), "STALE") != 0);
+    df__set_error("STALE");
+    assert(!df_drop(empty, "a") && strcmp(df_error(), "STALE") != 0);
+    df_free(empty);
+
+    df_t *one = df_from(df_series("a", int, 1));
+    assert(df_drop(one, "a") && one->ncols == 0);
+    df__set_error("STALE");
+    assert(!df_select(one, "a") && strcmp(df_error(), "STALE") != 0);
+    df__set_error("STALE");
+    assert(!df_drop(one, "a") && strcmp(df_error(), "STALE") != 0);
+    df_free(one);
+
+    /* df_fill_null(str_col, NULL) consistently fails and sets df_error(). */
+    char **s0 = df_series("s", char *, "a", "b");
+    df__set_error("STALE");
+    assert(!df_fill_null(s0, (char *)NULL) && strcmp(df_error(), "STALE") != 0);
+    df_col_free(s0);
+
+    char **s1 = df_series("s", char *, "a", DF_NULL);
+    df__set_error("STALE");
+    assert(!df_fill_null(s1, (char *)NULL) && strcmp(df_error(), "STALE") != 0);
+    assert(df_is_null(s1, 1) && df_null_count(s1) == 1);
+    df_col_free(s1);
+
+    /* Overlong UTF-8, surrogates, and >U+10FFFF decode to U+FFFD with length 1. */
+    uint32_t cp = 0;
+    assert(df__u8_dec("\xE0\x80\x8A", 3, &cp) == 1 && cp == 0xFFFD);
+    assert(df__u8_dec("\xED\xA0\x80", 3, &cp) == 1 && cp == 0xFFFD);
+    assert(df__u8_dec("\xF4\x90\x80\x80", 4, &cp) == 1 && cp == 0xFFFD);
+}
+
+/* Bug regressions: df_agg.c and df_window.c. */
+static void test_agg_window_regressions(void)
+{
+    /* Duplicate keys in df_join_on are rejected cleanly with zero leaks. */
+    df_t *l = df_from(df_series("k", char *, "a"));
+    df_t *r = df_from(df_series("k", char *, "a", "b"));
+    assert(!df_join_on(l, r, DF_COLS("k", "k"), DF_JOIN_OUTER));
+    assert(strstr(df_error(), "duplicate"));
+    assert(!df_join_on(l, r, DF_COLS("k", "k"), DF_JOIN_RIGHT));
+    df_free(l);
+    df_free(r);
+
+    /* df_describe on INT64_MAX and >2^53 datetimes: exact seconds, no UBSan. */
+    int64_t *ts = df_series("ts", int64_t, 9007199254740993LL, INT64_MAX);
+    df_mark_datetime(ts);
+    df_t *dts = df_from(ts);
+    char desc[1024];
+    capture_begin();
+    df_describe(dts);
+    capture_end(desc, sizeof(desc));
+    assert(strstr(desc, "07:36:33"));
+    df_free(dts);
+
+    /* df_group_min / df_group_max detect uint64_t > INT64_MAX overflow. */
+    df_t *u = df_from(df_series("g", int, 1, 1),
+                      df_series("v", uint64_t, UINT64_MAX, 5ULL));
+    df_t *u2 = df_clone(u);
+    assert(!df_window(u, "mn", df_group_min("v"), DF_COLS("g")));
+    assert(strstr(df_error(), "overflow"));
+    assert(!df_window(u2, "mx", df_group_max("v"), DF_COLS("g")));
+    assert(strstr(df_error(), "overflow"));
+    df_free(u);
+    df_free(u2);
+
+    /* df_rolling_sum / df_rolling_mean unpoisoned by Inf, overflow, large finite, huge size. */
+    double zero = 0.0, inf = 1.0 / zero;
+    df_t *rw = df_from(df_series("x", double, 1.0, inf, 2.0, 3.0, 4.0));
+    assert(df_window(rw, "rs", df_rolling_sum("x", 2), NULL));
+    assert(df_window(rw, "rm", df_rolling_mean("x", 2), NULL));
+    assert(df_window(rw, "rbig", df_rolling_sum("x", SIZE_MAX), NULL));
+    double *rs = df_col(rw, "rs", double), *rm = df_col(rw, "rm", double);
+    assert(!df_is_null(rs, 3) && rs[3] == 5.0 && rs[4] == 7.0);
+    assert(!df_is_null(rm, 3) && rm[3] == 2.5 && rm[4] == 3.5);
+    assert(df_null_count(df_col(rw, "rbig", double)) == 5);
+    df_free(rw);
+
+    rw = df_from(df_series("x", double, 1e308, 1e308, 1.0, 2.0, 3.0));
+    assert(df_window(rw, "rs", df_rolling_sum("x", 2), NULL));
+    assert(df_col(rw, "rs", double)[3] == 3.0 && df_col(rw, "rs", double)[4] == 5.0);
+    df_free(rw);
+
+    rw = df_from(df_series("x", double, 1e20, 1.0));
+    assert(df_window(rw, "r1", df_rolling_sum("x", 1), NULL));
+    assert(df_col(rw, "r1", double)[1] == 1.0);
+    df_free(rw);
+
+    /* Rolling window OOM sweep. */
+    for (long k = 0; k < 8; k++) {
+        rw = df_from(df_series("x", double, 1.0, 2.0, 3.0, 4.0));
+        fail_after = k;
+        bool ok = df_window(rw, "rs", df_rolling_sum("x", 2), NULL);
+        fail_after = -1;
+        if (ok) assert(df_col(rw, "rs", double)[3] == 7.0);
+        df_free(rw);
+    }
+
+    /* Quantile / median on equal infinities and [-DBL_MAX, +DBL_MAX]. */
+    double *qi = df_series("x", double, inf, inf);
+    assert(df_col_median(qi) == inf);
+    df_col_free(qi);
+    double *qni = df_series("x", double, -inf, -inf);
+    assert(df_col_median(qni) == -inf);
+    df_col_free(qni);
+    double *qm = df_series("x", double, -DBL_MAX, DBL_MAX);
+    assert(df_col_median(qm) == 0.0);
+    double q25 = df_col_quantile(qm, 0.25);
+    assert(q25 < -8e307 && q25 > -1e308);
+    df_col_free(qm);
+
+    /* Subnormal std / sqrt accuracy. */
+    double *sub = df_series("x", double, 0.0, 1e-161);
+    double sd = df_col_std(sub);
+    assert(sd > 6.9e-162 && sd < 7.2e-162); /* variance is subnormal: few bits */
+    df_col_free(sub);
+
+    /* df_rank leaves NaN rows null. */
+    double nan = zero / zero;
+    df_t *rnk = df_from(df_series("x", double, 10.0, nan, 20.0, nan, DF_NULL));
+    assert(df_window(rnk, "r", df_rank("x", DF_ASC), NULL));
+    int64_t *rc = df_col(rnk, "r", int64_t);
+    assert(!df_is_null(rc, 0) && rc[0] == 1);
+    assert(df_is_null(rc, 1));
+    assert(!df_is_null(rc, 2) && rc[2] == 2);
+    assert(df_is_null(rc, 3) && df_is_null(rc, 4));
+    df_free(rnk);
+}
+
+/* Bug regressions: df_csv.c and df_stream.c. */
+static void test_csv_stream_regressions(void)
+{
+    /* NaN target in df_keep_where / df_keep_any matches 0 rows. */
+    double zero = 0.0, nan = zero / zero;
+    df_cmp cmps[] = { DF_EQ, DF_NE, DF_LT, DF_LE, DF_GT, DF_GE };
+    for (size_t c = 0; c < sizeof(cmps) / sizeof(*cmps); c++) {
+        df_t *df = df_from(df_series("x", double, 1.0, 2.0, nan, DF_NULL));
+        assert(df_keep_where(df, df_when("x", cmps[c], nan)));
+        assert(df_nrows(df) == 0);
+        df_free(df);
+    }
+
+    /* Parquet max_rows + where counts pruned row groups against max_rows. */
+    df_t *pq = df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
+        .max_rows = 20, .where = DF_WHERE(df_when("n", DF_GE, 80))
+    });
+    assert(pq && df_nrows(pq) == 0);
+    df_free(pq);
+
+    /* Invalid where is rejected even on header-only CSV and fully pruned Parquet. */
+    assert(!df_read_csv_mem_opts("a,b\n", 4, (df_csv_opts){
+        .where = DF_WHERE(df_when("missing", DF_GT, 0))
+    }));
+    assert(!df_read_csv_mem_opts("a,b\n", 4, (df_csv_opts){
+        .where = DF_WHERE(df_when_text("a", DF_EQ, "x")),
+        .types = DF_TYPES({ "a", DF_CSV_INT })
+    }));
+    assert(!df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("missing", DF_GT, 0))
+    }));
+    assert(!df_read_parquet_opts("tests/data/groups.parquet", (df_parquet_opts){
+        .where = DF_WHERE(df_when("n", DF_GT, 999999), df_when("s", DF_EQ, 1))
+    }));
+
+    /* df_write_csv_opts quotes datetimes / dates / numbers containing custom delimiters. */
+    int64_t *dt = df_series("ts", int64_t, 1705321800LL);
+    df_mark_datetime(dt);
+    df_t *wdf = df_from(dt, df_series("n", int64_t, -5), df_series("f", double, 1.5));
+    char delims[] = { ' ', '-', '.' };
+    for (size_t i = 0; i < sizeof(delims); i++) {
+        assert(df_write_csv_opts(wdf, "build_test_delim.csv", (df_write_opts){ .delim = delims[i] }));
+        df_t *back = df_read_csv_opts("build_test_delim.csv", (df_csv_opts){ .delim = delims[i], .infer_quoted = true });
+        assert(back && df_nrows(back) == 1);
+        assert(strcmp(df_col(back, "ts", char *)[0], "2024-01-15 12:30:00") == 0);
+        assert(df_col(back, "n", int64_t)[0] == -5);
+        assert(df_col(back, "f", double)[0] == 1.5);
+        df_free(back);
+    }
+    remove("build_test_delim.csv");
+    df_free(wdf);
+
+    /* df__fast_f64 does not clamp 100k fractional zeros + huge exponent into a small finite. */
+    size_t zlen = 100000;
+    char *huge = (char *)malloc(zlen + 32);
+    assert(huge);
+    memcpy(huge, "v\n0.", 4);
+    memset(huge + 4, '0', zlen);
+    memcpy(huge + 4 + zlen, "1e1000000\n", 10);
+    df_t *hdf = df_read_csv_mem(huge, 4 + zlen + 10);
+    assert(hdf && df_col_type(hdf, 0) == DF_T_STR);
+    df_free(hdf);
+    free(huge);
+
+    /* Multi-chunk CSV with where preserves duplicate unnamed columns across 65536 rows. */
+    size_t nrows = 65540;
+    size_t cap = nrows * 24 + 16;
+    char *big = (char *)malloc(cap);
+    assert(big);
+    size_t pos = (size_t)snprintf(big, cap, "x,,\n");
+    for (size_t i = 0; i < nrows; i++)
+        pos += (size_t)snprintf(big + pos, cap - pos, "%zu,%zu,%zu\n", i, i + 1000000, i + 2000000);
+    df_t *bdf = df_read_csv_mem_opts(big, pos, (df_csv_opts){
+        .where = DF_WHERE(df_when("x", DF_GE, 0))
+    });
+    assert(bdf && df_nrows(bdf) == nrows);
+    assert(df_col_at(bdf, 1, int64_t)[65536] == 1065536);
+    assert(df_col_at(bdf, 2, int64_t)[65536] == 2065536);
+    df_free(bdf);
+    free(big);
+}
+
+/* Minimal Parquet byte builder for security & spec regression tests. */
+typedef struct { uint8_t *p; size_t n, cap; } pqb_t;
+
+static void pqb_put(pqb_t *b, const void *src, size_t len)
+{
+    if (b->n + len > b->cap) {
+        size_t c = b->cap ? b->cap : 256;
+        while (c < b->n + len) c *= 2;
+        b->p = (uint8_t *)realloc(b->p, c);
+        assert(b->p);
+        b->cap = c;
+    }
+    if (len) memcpy(b->p + b->n, src, len);
+    b->n += len;
+}
+
+static void pqb_u8(pqb_t *b, uint8_t x) { pqb_put(b, &x, 1); }
+
+static void pqb_le32(pqb_t *b, uint32_t v)
+{
+    uint8_t t[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    pqb_put(b, t, 4);
+}
+
+static void pqb_var(pqb_t *b, uint64_t v)
+{
+    for (;;) {
+        uint8_t byte = (uint8_t)(v & 0x7F);
+        v >>= 7;
+        pqb_u8(b, v ? (uint8_t)(byte | 0x80) : byte);
+        if (!v) break;
+    }
+}
+
+static void pqb_zz(pqb_t *b, int64_t v)
+{
+    uint64_t u = ((uint64_t)v << 1) ^ (uint64_t)(v < 0 ? ~0ULL : 0ULL);
+    pqb_var(b, u);
+}
+
+static void pqb_fh(pqb_t *b, int *last, int id, int ty)
+{
+    int d = id - *last;
+    if (d > 0 && d <= 15) pqb_u8(b, (uint8_t)((d << 4) | ty));
+    else { pqb_u8(b, (uint8_t)ty); pqb_zz(b, id); }
+    *last = id;
+}
+
+static void pqb_i32(pqb_t *b, int *l, int id, int64_t v) { pqb_fh(b, l, id, 5); pqb_zz(b, v); }
+static void pqb_i64(pqb_t *b, int *l, int id, int64_t v) { pqb_fh(b, l, id, 6); pqb_zz(b, v); }
+static void pqb_str(pqb_t *b, int *l, int id, const char *s)
+{
+    size_t n = strlen(s);
+    pqb_fh(b, l, id, 8);
+    pqb_var(b, n);
+    pqb_put(b, s, n);
+}
+static void pqb_st(pqb_t *b, int *l, int id, const pqb_t *in)
+{
+    pqb_fh(b, l, id, 12);
+    pqb_put(b, in->p, in->n);
+}
+static void pqb_lh(pqb_t *b, int *l, int id, int et, size_t n)
+{
+    pqb_fh(b, l, id, 9);
+    if (n < 15) pqb_u8(b, (uint8_t)((n << 4) | et));
+    else { pqb_u8(b, (uint8_t)(0xF0 | et)); pqb_var(b, n); }
+}
+
+static pqb_t pqb_wrap(const pqb_t *body, const pqb_t *foot)
+{
+    pqb_t f = {0};
+    pqb_put(&f, body->p, body->n);
+    pqb_put(&f, foot->p, foot->n);
+    pqb_le32(&f, (uint32_t)foot->n);
+    pqb_put(&f, "PAR1", 4);
+    return f;
+}
+
+static pqb_t pqb_schema_el(const char *name, int type, int rep, int nch, int tlen,
+                           int ctype, int scale, int prec)
+{
+    pqb_t s = {0};
+    int l = 0;
+    if (type >= 0) pqb_i32(&s, &l, 1, type);
+    if (tlen > 0) pqb_i32(&s, &l, 2, tlen);
+    if (rep >= 0) pqb_i32(&s, &l, 3, rep);
+    pqb_str(&s, &l, 4, name);
+    if (nch >= 0) pqb_i32(&s, &l, 5, nch);
+    if (ctype >= 0) pqb_i32(&s, &l, 6, ctype);
+    if (scale != -999) pqb_i32(&s, &l, 7, scale);
+    if (prec >= 0) pqb_i32(&s, &l, 8, prec);
+    pqb_u8(&s, 0);
+    return s;
+}
+
+static pqb_t pqb_col_chunk(int type, int codec, int64_t nvals, int64_t comp, int64_t off,
+                           int64_t dict_off)
+{
+    pqb_t cm = {0}, cc = {0};
+    int l = 0;
+    pqb_i32(&cm, &l, 1, type);
+    pqb_i32(&cm, &l, 4, codec);
+    pqb_i64(&cm, &l, 5, nvals);
+    pqb_i64(&cm, &l, 7, comp);
+    pqb_i64(&cm, &l, 9, off);
+    if (dict_off > 0) pqb_i64(&cm, &l, 11, dict_off);
+    pqb_u8(&cm, 0);
+    l = 0;
+    pqb_st(&cc, &l, 3, &cm);
+    pqb_u8(&cc, 0);
+    free(cm.p);
+    return cc;
+}
+
+static pqb_t pqb_data_page(int64_t full, int64_t comp, int64_t nvals, int enc,
+                           const void *payload, size_t plen)
+{
+    pqb_t dp = {0}, ph = {0};
+    int l = 0;
+    pqb_i32(&dp, &l, 1, nvals);
+    pqb_i32(&dp, &l, 2, enc);
+    pqb_i32(&dp, &l, 3, 3);
+    pqb_i32(&dp, &l, 4, 3);
+    pqb_u8(&dp, 0);
+    l = 0;
+    pqb_i32(&ph, &l, 1, 0);
+    pqb_i32(&ph, &l, 2, full);
+    pqb_i32(&ph, &l, 3, comp);
+    pqb_st(&ph, &l, 5, &dp);
+    pqb_u8(&ph, 0);
+    pqb_put(&ph, payload, plen);
+    free(dp.p);
+    return ph;
+}
+
+static pqb_t pqb_dict_page(int64_t full, int64_t comp, int64_t nvals,
+                           const void *payload, size_t plen)
+{
+    pqb_t dh = {0}, ph = {0};
+    int l = 0;
+    pqb_i32(&dh, &l, 1, nvals);
+    pqb_i32(&dh, &l, 2, 0);
+    pqb_u8(&dh, 0);
+    l = 0;
+    pqb_i32(&ph, &l, 1, 2);
+    pqb_i32(&ph, &l, 2, full);
+    pqb_i32(&ph, &l, 3, comp);
+    pqb_st(&ph, &l, 7, &dh);
+    pqb_u8(&ph, 0);
+    pqb_put(&ph, payload, plen);
+    free(dh.p);
+    return ph;
+}
+
+static pqb_t pqb_single_col_file(const pqb_t *pages, const pqb_t *col_el, int type, int codec,
+                                 int64_t rg_rows, int64_t chunk_nvals, int64_t dict_off)
+{
+    pqb_t body = {0}, root = pqb_schema_el("r", -1, -1, 1, 0, -1, -999, -1);
+    pqb_put(&body, "PAR1", 4);
+    pqb_put(&body, pages->p, pages->n);
+    pqb_t cc = pqb_col_chunk(type, codec, chunk_nvals, (int64_t)pages->n, 4, dict_off);
+    pqb_t rg = {0}, foot = {0};
+    int l = 0;
+    pqb_lh(&rg, &l, 1, 12, 1);
+    pqb_put(&rg, cc.p, cc.n);
+    pqb_i64(&rg, &l, 3, rg_rows);
+    pqb_u8(&rg, 0);
+    l = 0;
+    pqb_i32(&foot, &l, 1, 1);
+    pqb_lh(&foot, &l, 2, 12, 2);
+    pqb_put(&foot, root.p, root.n);
+    pqb_put(&foot, col_el->p, col_el->n);
+    pqb_i64(&foot, &l, 3, rg_rows);
+    pqb_lh(&foot, &l, 4, 12, 1);
+    pqb_put(&foot, rg.p, rg.n);
+    pqb_u8(&foot, 0);
+    pqb_t file = pqb_wrap(&body, &foot);
+    free(body.p); free(root.p); free(cc.p); free(rg.p); free(foot.p);
+    return file;
+}
+
+/* Bug regressions: all 12 Parquet security & correctness fixes. */
+static void test_parquet_security_regressions(void)
+{
+    df_parquet_opts no_opts = {0};
+
+    /* 1. Levels 64-bit integer wrap in df__pq_values_page. */
+    {
+        uint8_t pl[7] = { 3, 0, 0, 0, 0xA0, 0x1F, 0x00 };
+        pqb_t pg = pqb_data_page(7, 7, ((int64_t)1 << 62) + 1, 0, pl, sizeof(pl));
+        pqb_t el = pqb_schema_el("x", 1, 1, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pg, &el, 1, 0, 1, ((int64_t)1 << 62) + 1, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(pg.p); free(el.p); free(f.p);
+    }
+
+    /* 2. Dict 64-bit integer wrap in df__pq_dict_page. */
+    {
+        uint8_t pl[16] = {0};
+        pqb_t pg = pqb_dict_page(INT64_MAX, 16, ((int64_t)1 << 61) + 1, pl, sizeof(pl));
+        pqb_t el = pqb_schema_el("s", 6, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pg, &el, 6, 0, 1, 1, 4);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(pg.p); free(el.p); free(f.p);
+    }
+
+    /* 3a. Valid 2-row-group dict + PLAIN string column with unused dict entry (no UAF). */
+    {
+        pqb_t body = {0}, d1_pl = {0}, dp1_pl = {0}, dp2_pl = {0};
+        pqb_put(&body, "PAR1", 4);
+        pqb_le32(&d1_pl, 4); pqb_put(&d1_pl, "used", 4);
+        pqb_le32(&d1_pl, 6); pqb_put(&d1_pl, "unused", 6);
+        pqb_t d1 = pqb_dict_page((int64_t)d1_pl.n, (int64_t)d1_pl.n, 2, d1_pl.p, d1_pl.n);
+        uint8_t idx_pl[3] = { 1, 2, 0 };
+        pqb_t p1 = pqb_data_page(3, 3, 1, 8, idx_pl, sizeof(idx_pl));
+        size_t rg0_off = body.n;
+        pqb_put(&body, d1.p, d1.n);
+        pqb_put(&body, p1.p, p1.n);
+        size_t rg0_sz = body.n - rg0_off;
+
+        pqb_le32(&dp2_pl, 6); pqb_put(&dp2_pl, "unused", 6);
+        pqb_t p2 = pqb_data_page((int64_t)dp2_pl.n, (int64_t)dp2_pl.n, 1, 0, dp2_pl.p, dp2_pl.n);
+        size_t rg1_off = body.n;
+        pqb_put(&body, p2.p, p2.n);
+        size_t rg1_sz = body.n - rg1_off;
+
+        pqb_t root = pqb_schema_el("r", -1, -1, 1, 0, -1, -999, -1);
+        pqb_t col = pqb_schema_el("s", 6, 0, -1, 0, 0, -999, -1);
+        pqb_t cc0 = pqb_col_chunk(6, 0, 1, (int64_t)rg0_sz, (int64_t)(rg0_off + d1.n),
+                                  (int64_t)rg0_off);
+        pqb_t cc1 = pqb_col_chunk(6, 0, 1, (int64_t)rg1_sz, (int64_t)rg1_off, 0);
+        pqb_t rg0 = {0}, rg1 = {0}, foot = {0};
+        int l = 0;
+        pqb_lh(&rg0, &l, 1, 12, 1); pqb_put(&rg0, cc0.p, cc0.n); pqb_i64(&rg0, &l, 3, 1);
+        pqb_u8(&rg0, 0);
+        l = 0;
+        pqb_lh(&rg1, &l, 1, 12, 1); pqb_put(&rg1, cc1.p, cc1.n); pqb_i64(&rg1, &l, 3, 1);
+        pqb_u8(&rg1, 0);
+        l = 0;
+        pqb_i32(&foot, &l, 1, 1);
+        pqb_lh(&foot, &l, 2, 12, 2); pqb_put(&foot, root.p, root.n); pqb_put(&foot, col.p, col.n);
+        pqb_i64(&foot, &l, 3, 2);
+        pqb_lh(&foot, &l, 4, 12, 2); pqb_put(&foot, rg0.p, rg0.n); pqb_put(&foot, rg1.p, rg1.n);
+        pqb_u8(&foot, 0);
+        pqb_t f = pqb_wrap(&body, &foot);
+        df_t *df = df_read_parquet_mem(f.p, f.n, no_opts);
+        assert(df && df_nrows(df) == 2);
+        assert(strcmp(df_col(df, "s", char *)[0], "used") == 0);
+        assert(strcmp(df_col(df, "s", char *)[1], "unused") == 0);
+        df_free(df);
+        free(body.p); free(d1_pl.p); free(dp1_pl.p); free(dp2_pl.p);
+        free(d1.p); free(p1.p); free(p2.p); free(root.p); free(col.p);
+        free(cc0.p); free(cc1.p); free(rg0.p); free(rg1.p); free(foot.p); free(f.p);
+    }
+
+    /* 3b. Duplicate dictionary page rejected cleanly. */
+    {
+        pqb_t dpl = {0}, pages = {0};
+        pqb_le32(&dpl, 4); pqb_put(&dpl, "boom", 4);
+        pqb_t d1 = pqb_dict_page((int64_t)dpl.n, (int64_t)dpl.n, 1, dpl.p, dpl.n);
+        pqb_put(&pages, d1.p, d1.n);
+        pqb_put(&pages, d1.p, d1.n);
+        pqb_t el = pqb_schema_el("s", 6, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pages, &el, 6, 0, 1, 1, 4);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(dpl.p); free(d1.p); free(pages.p); free(el.p); free(f.p);
+    }
+
+    /* 4. df__pq_reserve never loops infinitely on n > SIZE_MAX / 2. */
+    {
+        df__pq_buf buf = {0};
+        fail_after = 0;   /* the allocator refuses, so ASan never sees a huge request */
+        assert(!df__pq_reserve(&buf, SIZE_MAX / 2 + 5));
+        assert(!df__pq_reserve(&buf, SIZE_MAX));
+        fail_after = -1;
+    }
+
+    /* 5. Snappy 2 GiB bomb and uncompressed dict 8 GiB bomb rejected without large alloc. */
+    {
+        uint8_t sn[1] = { 0x00 };
+        pqb_t pg = pqb_data_page((int64_t)1 << 30, 1, 1, 0, sn, 1);
+        pqb_t el = pqb_schema_el("x", 1, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pg, &el, 1, 1, 1, 1, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(pg.p); free(el.p); free(f.p);
+
+        pqb_t dp = pqb_dict_page((int64_t)1 << 30, 0, (int64_t)1 << 30, "", 0);
+        pqb_t el2 = pqb_schema_el("s", 6, 0, -1, 0, -1, -999, -1);
+        pqb_t f2 = pqb_single_col_file(&dp, &el2, 6, 0, 1, 1, 4);
+        assert(!df_read_parquet_mem(f2.p, f2.n, no_opts));
+        free(dp.p); free(el2.p); free(f2.p);
+    }
+
+    /* 6. Thrift MAP with bool values: valid unknown map parses, crafted bool->bool fails. */
+    {
+        pqb_t body = {0}, root = pqb_schema_el("r", -1, -1, 1, 0, -1, -999, -1);
+        pqb_t el = pqb_schema_el("x", 1, 0, -1, 0, -1, -999, -1);
+        uint8_t pl[4] = { 42, 0, 0, 0 };
+        pqb_t pg = pqb_data_page(4, 4, 1, 0, pl, 4);
+        pqb_put(&body, "PAR1", 4); pqb_put(&body, pg.p, pg.n);
+        pqb_t cc = pqb_col_chunk(1, 0, 1, (int64_t)pg.n, 4, 0);
+        pqb_t rg = {0}, foot = {0};
+        int l = 0;
+        pqb_lh(&rg, &l, 1, 12, 1); pqb_put(&rg, cc.p, cc.n); pqb_i64(&rg, &l, 3, 1);
+        pqb_u8(&rg, 0);
+        l = 0;
+        pqb_i32(&foot, &l, 1, 1);
+        pqb_lh(&foot, &l, 2, 12, 2); pqb_put(&foot, root.p, root.n); pqb_put(&foot, el.p, el.n);
+        pqb_i64(&foot, &l, 3, 1);
+        pqb_lh(&foot, &l, 4, 12, 1); pqb_put(&foot, rg.p, rg.n);
+        /* Unknown field id 99: map<i32, bool> with 1 entry (key=7, val=true). */
+        pqb_fh(&foot, &l, 99, 11);
+        pqb_var(&foot, 1);
+        pqb_u8(&foot, (uint8_t)((5 << 4) | 1));
+        pqb_zz(&foot, 7);
+        pqb_u8(&foot, 1);
+        pqb_u8(&foot, 0);
+        pqb_t f = pqb_wrap(&body, &foot);
+        df_t *df = df_read_parquet_mem(f.p, f.n, no_opts);
+        assert(df && df_nrows(df) == 1 && df_col(df, "x", int32_t)[0] == 42);
+        df_free(df);
+        free(body.p); free(root.p); free(el.p); free(pg.p); free(cc.p);
+        free(rg.p); free(foot.p); free(f.p);
+    }
+
+    /* 7. Bit-packed truncated run rejected; valid w=0 groups=2 run loads cleanly. */
+    {
+        uint8_t dpl[4] = { 7, 0, 0, 0 };
+        pqb_t d1 = pqb_dict_page(4, 4, 1, dpl, 4);
+        /* Truncated w=8 bit-packed run (groups=2 needs 16 bytes, only 1 given). */
+        uint8_t bad_idx[3] = { 8, 5, 0 };
+        pqb_t bp = pqb_data_page(3, 3, 16, 8, bad_idx, 3);
+        pqb_t pages = {0};
+        pqb_put(&pages, d1.p, d1.n); pqb_put(&pages, bp.p, bp.n);
+        pqb_t el = pqb_schema_el("x", 1, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pages, &el, 1, 0, 16, 16, 4);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(bp.p); free(pages.p); free(f.p);
+
+        /* Valid w=0 bit-packed run with groups=2 (16 values, 0 payload bytes). */
+        uint8_t ok_idx[2] = { 0, 5 };
+        pqb_t gp = pqb_data_page(2, 2, 16, 8, ok_idx, 2);
+        pqb_t pages2 = {0};
+        pqb_put(&pages2, d1.p, d1.n); pqb_put(&pages2, gp.p, gp.n);
+        pqb_t f2 = pqb_single_col_file(&pages2, &el, 1, 0, 16, 16, 4);
+        df_t *df = df_read_parquet_mem(f2.p, f2.n, no_opts);
+        assert(df && df_nrows(df) == 16 && df_col(df, "x", int32_t)[15] == 7);
+        df_free(df);
+        free(d1.p); free(gp.p); free(pages2.p); free(el.p); free(f2.p);
+    }
+
+    /* 8. Truncated DELTA_BINARY_PACKED miniblock rejected. */
+    {
+        pqb_t dpl = {0};
+        pqb_var(&dpl, 128); pqb_var(&dpl, 4); pqb_var(&dpl, 10); pqb_zz(&dpl, 100);
+        pqb_zz(&dpl, 5);
+        uint8_t ws[4] = { 8, 8, 8, 8 };
+        pqb_put(&dpl, ws, 4); /* 0 bytes of delta payload! */
+        pqb_t pg = pqb_data_page((int64_t)dpl.n, (int64_t)dpl.n, 10, 5, dpl.p, dpl.n);
+        pqb_t el = pqb_schema_el("x", 1, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pg, &el, 1, 0, 10, 10, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(dpl.p); free(pg.p); free(el.p); free(f.p);
+    }
+
+    /* 9. DECIMAL(38, 35) reads accurately; negative and >308 scales rejected. */
+    {
+        /* Integer 123 scaled by 10^35 = 1.23e-33. */
+        uint8_t dec[16] = { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,123 };
+        pqb_t pg = pqb_data_page(16, 16, 1, 0, dec, 16);
+        pqb_t el = pqb_schema_el("d", 7, 0, -1, 16, 5, 35, 38);
+        pqb_t f = pqb_single_col_file(&pg, &el, 7, 0, 1, 1, 0);
+        df_t *df = df_read_parquet_mem(f.p, f.n, no_opts);
+        assert(df && df_nrows(df) == 1);
+        double got = df_col(df, "d", double)[0];
+        assert(got > 1.229e-33 && got < 1.231e-33);
+        df_free(df);
+        free(el.p); free(f.p);
+
+        el = pqb_schema_el("d", 7, 0, -1, 16, 5, -1, 38);
+        f = pqb_single_col_file(&pg, &el, 7, 0, 1, 1, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(el.p); free(f.p);
+
+        el = pqb_schema_el("d", 7, 0, -1, 16, 5, 309, 38);
+        f = pqb_single_col_file(&pg, &el, 7, 0, 1, 1, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        free(pg.p); free(el.p); free(f.p);
+    }
+
+    /* 10. Empty struct column loads when excluded via usecols. */
+    {
+        pqb_t body = {0}, root = pqb_schema_el("r", -1, -1, 2, 0, -1, -999, -1);
+        pqb_t es = pqb_schema_el("empty", -1, 1, 0, 0, -1, -999, -1);
+        pqb_t el = pqb_schema_el("x", 1, 0, -1, 0, -1, -999, -1);
+        uint8_t pl[4] = { 99, 0, 0, 0 };
+        pqb_t pg = pqb_data_page(4, 4, 1, 0, pl, 4);
+        pqb_put(&body, "PAR1", 4); pqb_put(&body, pg.p, pg.n);
+        pqb_t cc = pqb_col_chunk(1, 0, 1, (int64_t)pg.n, 4, 0);
+        pqb_t rg = {0}, foot = {0};
+        int l = 0;
+        pqb_lh(&rg, &l, 1, 12, 1); pqb_put(&rg, cc.p, cc.n); pqb_i64(&rg, &l, 3, 1);
+        pqb_u8(&rg, 0);
+        l = 0;
+        pqb_i32(&foot, &l, 1, 1);
+        pqb_lh(&foot, &l, 2, 12, 3);
+        pqb_put(&foot, root.p, root.n); pqb_put(&foot, es.p, es.n); pqb_put(&foot, el.p, el.n);
+        pqb_i64(&foot, &l, 3, 1);
+        pqb_lh(&foot, &l, 4, 12, 1); pqb_put(&foot, rg.p, rg.n);
+        pqb_u8(&foot, 0);
+        pqb_t f = pqb_wrap(&body, &foot);
+        df_t *df = df_read_parquet_mem(f.p, f.n, (df_parquet_opts){
+            .usecols = DF_COLS("x")
+        });
+        assert(df && df_nrows(df) == 1 && df_col(df, "x", int32_t)[0] == 99);
+        df_free(df);
+        free(body.p); free(root.p); free(es.p); free(el.p);
+        free(pg.p); free(cc.p); free(rg.p); free(foot.p); free(f.p);
+    }
+
+    /* 11. 64-bit unsigned wraparound in f->nrows accumulation rejected. */
+    {
+        pqb_t body = {0}, root = pqb_schema_el("r", -1, -1, 0, 0, -1, -999, -1);
+        pqb_put(&body, "PAR1", 4);
+        int64_t counts[3] = { 0x6000000000000000LL, 0x6000000000000000LL, 0x4000000000000000LL };
+        pqb_t foot = {0};
+        int l = 0;
+        pqb_i32(&foot, &l, 1, 1);
+        pqb_lh(&foot, &l, 2, 12, 1); pqb_put(&foot, root.p, root.n);
+        pqb_i64(&foot, &l, 3, 0);
+        pqb_lh(&foot, &l, 4, 12, 3);
+        for (int i = 0; i < 3; i++) {
+            pqb_t rg = {0};
+            int rl = 0;
+            pqb_lh(&rg, &rl, 1, 12, 0);
+            pqb_i64(&rg, &rl, 3, counts[i]);
+            pqb_u8(&rg, 0);
+            pqb_put(&foot, rg.p, rg.n);
+            free(rg.p);
+        }
+        pqb_u8(&foot, 0);
+        pqb_t f = pqb_wrap(&body, &foot);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts) && strstr(df_error(), "too many rows"));
+        free(body.p); free(root.p); free(foot.p); free(f.p);
+    }
+
+    /* 12. Truncated RLE boolean page reports bad RLE booleans, not out of memory. */
+    {
+        uint8_t pl[2] = { 0, 0 };
+        pqb_t pg = pqb_data_page(2, 2, 1, 3, pl, 2);
+        pqb_t el = pqb_schema_el("b", 0, 0, -1, 0, -1, -999, -1);
+        pqb_t f = pqb_single_col_file(&pg, &el, 0, 0, 1, 1, 0);
+        assert(!df_read_parquet_mem(f.p, f.n, no_opts));
+        assert(strstr(df_error(), "RLE") && !strstr(df_error(), "out of memory"));
+        free(pg.p); free(el.p); free(f.p);
+    }
+}
+
 int main(void)
 {
     char version[16];
@@ -2327,6 +3233,11 @@ int main(void)
     test_nunique_share_and_types();
     test_require_format_nunique();
     test_keep_any();
+    test_core_regressions();
+    test_ops_print_regressions();
+    test_agg_window_regressions();
+    test_csv_stream_regressions();
+    test_parquet_security_regressions();
     assert(live_blocks == 0);
     assert(live_blocks == 0);
 

@@ -11,8 +11,12 @@
 
 #if defined(_MSC_VER)
 static __declspec(thread) char df__errbuf[256];
+static __declspec(thread) void *df__set_col;
+static __declspec(thread) size_t df__set_row_idx;
 #else
 static _Thread_local char df__errbuf[256];
+static _Thread_local void *df__set_col;
+static _Thread_local size_t df__set_row_idx;
 #endif
 
 DF_API const char *df_error(void)
@@ -53,6 +57,16 @@ static const char *df__type_name(df_type type)
         return "uint64_t";
 
     return (size_t)type < sizeof(names) / sizeof(*names) ? names[type] : "unknown";
+}
+
+static void df__init_type_flags(df_col_hdr *h, df_type type)
+{
+    h->type = type;
+    h->own_ptrs = type == DF_T_STR;
+    h->is_flt = type == DF_T_FLOAT || type == DF_T_DOUBLE;
+    h->is_uns = type == DF_T_BOOL || type == DF_T_UCHAR || type == DF_T_USHORT
+             || type == DF_T_UINT || type == DF_T_ULONG || type == DF_T_ULLONG
+             || (type == DF_T_CHAR && (char)-1 > 0);
 }
 
 DF__PRIV bool df__grow_valid(df_col_hdr *hdr, size_t new_cap)
@@ -152,13 +166,9 @@ DF_API void *df__col_push_null(void *col, size_t elem_size)
 
     df_col_hdr *hdr = df__hdr(col);
 
-    if (!hdr->valid) {
-        hdr->valid = (uint8_t *)DF_MALLOC(hdr->cap);
-        if (!hdr->valid) {
-            df__col_free(col);
-            return NULL;
-        }
-        hdr->valid_cap = hdr->cap;
+    if (!hdr->valid && !df__ensure_valid(hdr)) {
+        df__col_free(col);
+        return NULL;
     }
 
     memset((char *)col + len * elem_size, 0, elem_size);
@@ -409,7 +419,7 @@ static size_t df__text_count(const char *text)
  * The text check cannot see which branch ran, so such a value is refused. */
 static bool df__text_hides_null(const char *start, const char *end)
 {
-    if (df__text_is_null(start, end) || memchr(start, '{', (size_t)(end - start)))
+    if (df__text_is_null(start, end))
         return false;
 
     char quote = 0;
@@ -483,11 +493,14 @@ DF_API bool df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
     if (hdr->own_ptrs)
         hdr->pending = ((void **)col)[row];
 
+    df__set_col = col;
+    df__set_row_idx = row;
+
     return true;
 }
 
 /* The macro has written the new value into the row. Take ownership of it. */
-DF_API bool df__set_commit(void *col, bool is_str, const char *val_text)
+static bool df__set_commit(void *col, bool is_str, const char *val_text)
 {
     size_t row = df__hdr(col)->pending_row;
     df_col_hdr *hdr = df__hdr(col);
@@ -521,6 +534,7 @@ DF_API bool df__set_commit(void *col, bool is_str, const char *val_text)
             char *copy = df__str_new(*(const char *const *)slot);
             if (!copy) {
                 *(char **)slot = old;
+                df__set_error("out of memory");
                 return false;
             }
             *(char **)slot = copy;
@@ -533,6 +547,23 @@ DF_API bool df__set_commit(void *col, bool is_str, const char *val_text)
 
     df__str_release(old);
     return true;
+}
+
+DF_API void *df__set_slot(void)
+{
+    return (char *)df__set_col + df__set_row_idx * df__hdr(df__set_col)->elem_size;
+}
+
+DF_API size_t df__set_row(void)
+{
+    return df__set_row_idx;
+}
+
+DF_API bool df__set_commit_cur(bool is_str, const char *val_text)
+{
+    void *col = df__set_col;
+    df__set_col = NULL;
+    return df__set_commit(col, is_str, val_text);
 }
 
 DF_API bool df__col_commit(void *col, bool is_str, const char *val_text)
@@ -652,8 +683,7 @@ DF_API void *df__col_reserve(size_t n, size_t elem_size, df_type type)
     memset(hdr, 0, offsetof(df_col_hdr, data));
     hdr->cap = n;
     hdr->elem_size = elem_size;
-    hdr->type = type;
-    hdr->own_ptrs = type == DF_T_STR;
+    df__init_type_flags(hdr, type);
 
     return hdr->data;
 }
@@ -706,17 +736,19 @@ static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_si
 
     df_col_hdr *hdr = df__hdr(col);
     char *name_copy = (hdr->name == name) ? hdr->name : df__strdup(name);
-    if (!name_copy) 
+    if (!name_copy) {
+        df__set_error("out of memory");
         return false;
+    }
 
     if (df->ncols >= df->cols_cap) {
         size_t new_cap = df->cols_cap ? df->cols_cap * 2 : 8;
         void **p = (void **)DF_REALLOC(df->cols, new_cap * sizeof(void *));
 
         if (!p) {
-            if (name_copy != hdr->name) 
+            if (name_copy != hdr->name)
                 DF_FREE(name_copy);
-
+            df__set_error("out of memory");
             return false;
         }
 
@@ -761,8 +793,7 @@ static bool df__add_col_impl(df_t *df, const char *name, void *col, size_t elem_
     if (!empty)
         return false;
 
-    df__hdr(empty)->type = type;
-    df__hdr(empty)->own_ptrs = type == DF_T_STR;
+    df__init_type_flags(df__hdr(empty), type);
     if (df__attach_col(df, name, empty, elem_size, type))
         return true;
 
@@ -900,10 +931,11 @@ DF_API bool df__replace_col(df_t *df, const char *name, void *col, size_t elem_s
     void *made = NULL;
     if (!col && elem_size && df_nrows(df) == 0) {
         col = made = df__col_grow(NULL, 0, elem_size);
-        if (made) {
-            df__hdr(made)->type = type;
-            df__hdr(made)->own_ptrs = type == DF_T_STR;
+        if (!made) {
+            df__fail(df);
+            return false;
         }
+        df__init_type_flags(df__hdr(made), type);
     }
     if (col && !elem_size) {
         elem_size = df__hdr(col)->elem_size;
@@ -955,6 +987,10 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
                              size_t n, size_t esz, df_type type, bool is_str,
                              bool is_flt, bool is_uns)
 {
+    if (!name) {
+        df__set_error("df_series: no column name");
+        return NULL;
+    }
     if (df__text_count(vals_text) != n) {
         df__set_error("df_series: cannot read the value list");
         return NULL;
@@ -1007,6 +1043,7 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
     hdr->type = type;
     hdr->name = df__strdup(name);
     if (!hdr->name) {
+        df__set_error("out of memory");
         df__col_free(col);
         return NULL;
     }
@@ -1014,14 +1051,15 @@ DF_API void *df__make_series(const char *name, const char *vals_text, const void
     return col;
 }
 
-DF_API bool df__add_series(df_t *df, const char *name, void *col)
+DF_API bool df__add_series(df_t *df, void *col)
 {
     if (!col) {
         df__fail(df);
         return false;
     }
 
-    if (!df__add_col(df, name, col, df__hdr(col)->elem_size, df__hdr(col)->type)) {
+    df_col_hdr *hdr = df__hdr(col);
+    if (!df__add_col(df, hdr->name, col, hdr->elem_size, hdr->type)) {
         df__col_free(col);
         return false;
     }

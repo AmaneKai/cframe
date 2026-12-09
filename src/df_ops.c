@@ -76,6 +76,7 @@ DF_API bool df_tail(df_t *df, size_t n)
 DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name)
 {
     if (!df || !old_name || !new_name) {
+        df__set_error("df_rename: needs a dataframe and column names");
         df__fail(df);
         return false;
     }
@@ -96,6 +97,7 @@ DF_API bool df_rename(df_t *df, const char *old_name, const char *new_name)
 
         char *copy = df__strdup(new_name);
         if (!copy) {
+            df__set_error("df_rename: out of memory");
             df__fail(df);
             return false;
         }
@@ -160,12 +162,14 @@ DF_API bool df_drop_any_null(df_t *df)
 DF_API bool df__drop_nulls(df_t *df, const char *const *names, size_t nnames)
 {
     if (!df || !names || nnames == 0) {
+        df__set_error("df_drop_nulls: needs a dataframe and column names");
         df__fail(df);
         return false;
     }
 
     void **targets = (void **)DF_MALLOC(nnames * sizeof(void *));
     if (!targets) {
+        df__set_error("df_drop_nulls: out of memory");
         df__fail(df);
         return false;
     }
@@ -193,19 +197,62 @@ DF_API bool df__drop_nulls(df_t *df, const char *const *names, size_t nnames)
     return ok;
 }
 
-DF_API bool df__fill_ready(void *col, size_t elem_size, df_type type)
+#if defined(_MSC_VER)
+static __declspec(thread) void       *df__fill_col;
+static __declspec(thread) size_t      df__fill_row_idx;
+static __declspec(thread) bool        df__fill_has_nulls;
+static __declspec(thread) bool        df__fill_ok_empty;
+static __declspec(thread) const char *df__fill_str_dummy;
+#else
+static _Thread_local void       *df__fill_col;
+static _Thread_local size_t      df__fill_row_idx;
+static _Thread_local bool        df__fill_has_nulls;
+static _Thread_local bool        df__fill_ok_empty;
+static _Thread_local const char *df__fill_str_dummy;
+#endif
+
+static size_t df__first_null(const void *col)
 {
-    if (!col) return false;
+    const df_col_hdr *hdr = df__hdr(col);
+    if (!hdr->valid)
+        return 0;
 
-    df_col_hdr *hdr = df__hdr(col);
-    if (hdr->type != type || hdr->elem_size != elem_size)
-        return false;
+    for (size_t r = 0; r < hdr->len; r++) {
+        if (!hdr->valid[r])
+            return r;
+    }
 
-    return hdr->null_count > 0;
+    return 0;
 }
 
-DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text)
+static bool df__fill_strs(char **col, df_col_hdr *hdr, size_t first)
 {
+    const char *src = col[first];
+    col[first] = NULL;
+    if (!src) {
+        df__set_error("df_fill_null: cannot fill with NULL");
+        return false;
+    }
+
+    /* Every filled row shares one copy. */
+    char *copy = df__str_new(src);
+    if (!copy) {
+        df__set_error("out of memory");
+        return false;
+    }
+
+    for (size_t r = first; r < hdr->len; r++) {
+        if (!hdr->valid[r])
+            col[r] = df__str_retain(copy);
+    }
+    df__str_release(copy);
+
+    return true;
+}
+
+DF_API bool df__fill_begin(void *col, size_t elem_size, df_type type, const char *val_text)
+{
+    df__fill_ok_empty = false;
     if (!col) {
         df__set_error("df_fill_null: the column is NULL");
         return false;
@@ -225,59 +272,53 @@ DF_API bool df__fill_empty_ok(void *col, size_t elem_size, df_type type, const c
     if (!matches)
         df__set_error("df_fill_null: the value type does not match the column type");
     DF_ASSERT(matches && "df_fill_null with the wrong column type");
+    if (!matches)
+        return false;
 
-    return matches;
-}
-
-DF_API size_t df__first_null(const void *col)
-{
-    const df_col_hdr *hdr = df__hdr(col);
-
-    for (size_t r = 0; r < hdr->len; r++) {
-        if (!hdr->valid[r])
-            return r;
-    }
-
-    return 0;
-}
-
-static bool df__fill_strs(char **col, df_col_hdr *hdr, size_t first) 
-{
-    const char *src = col[first];
-    col[first] = NULL;
-    if (!src) return false;
-
-    /* Every filled row shares one copy. */
-    char *copy = df__str_new(src);
-    if (!copy) return false;
-
-    for (size_t r = first; r < hdr->len; r++) {
-        if (!hdr->valid[r])
-            col[r] = df__str_retain(copy);
-    }
-    df__str_release(copy);
-
-    return true;
-}
-
-DF_API bool df__fill_commit(void *col, const char *val_text)
-{
-    df_col_hdr *hdr = df__hdr(col);
-    size_t first = df__first_null(col);
-
-    const char *text_end = val_text + strlen(val_text);
-    bool is_null = df__text_is_null(val_text, text_end);
-    if (is_null || df__refuse_hidden_null(val_text, text_end)) {
-        memset((char *)col + first * hdr->elem_size, 0, hdr->elem_size);
-        if (is_null) {
-            df__set_error("df_fill_null: DF_NULL is not a fill value");
-            DF_ASSERT(!"df_fill_null with DF_NULL");
-        }
+    if (hdr->null_count == 0 && !hdr->own_ptrs) {
+        df__fill_ok_empty = true;
         return false;
     }
 
+    df__fill_col = col;
+    df__fill_has_nulls = hdr->null_count > 0;
+    df__fill_row_idx = df__fill_has_nulls ? df__first_null(col) : 0;
+    df__fill_str_dummy = NULL;
+    return true;
+}
+
+DF_API void *df__fill_slot(void)
+{
+    if (!df__fill_has_nulls)
+        return &df__fill_str_dummy;
+
+    return (char *)df__fill_col + df__fill_row_idx * df__hdr(df__fill_col)->elem_size;
+}
+
+DF_API size_t df__fill_row(void)
+{
+    return df__fill_row_idx;
+}
+
+DF_API bool df__fill_commit_cur(const char *val_text)
+{
+    (void)val_text;
+    if (!df__fill_has_nulls) {
+        const char *s = NULL;
+        memcpy(&s, &df__fill_str_dummy, sizeof(s));
+        if (!s) {
+            df__set_error("df_fill_null: cannot fill with NULL");
+            return false;
+        }
+        return true;
+    }
+
+    void *col = df__fill_col;
+    df_col_hdr *hdr = df__hdr(col);
+    size_t first = df__fill_row_idx;
+
     if (hdr->own_ptrs) {
-        if (!df__fill_strs((char **)col, hdr, first)) 
+        if (!df__fill_strs((char **)col, hdr, first))
             return false;
     } else {
         const char *src = (const char *)col + first * hdr->elem_size;
@@ -290,6 +331,11 @@ DF_API bool df__fill_commit(void *col, const char *val_text)
     memset(hdr->valid, 1, hdr->len);
     hdr->null_count = 0;
     return true;
+}
+
+DF_API bool df__fill_done(void)
+{
+    return df__fill_ok_empty;
 }
 
 static size_t df__find_col_idx(const df_t *df, const char *name) 
@@ -308,7 +354,10 @@ static size_t df__find_col_idx(const df_t *df, const char *name)
 
 DF_API bool df__select(df_t *df, const char *const *names, size_t nnames)
 {
-    if (!df || !names || nnames == 0 || df->cols == 0) {
+    if (!df || !names || nnames == 0 || df->ncols == 0) {
+        df__set_error(!df ? "df_select: no dataframe"
+                          : (!names || nnames == 0) ? "df_select: needs column names"
+                                                    : "df_select: no columns");
         df__fail(df);
         return false;
     }
@@ -318,6 +367,7 @@ DF_API bool df__select(df_t *df, const char *const *names, size_t nnames)
     if (!next || !kept) {
         DF_FREE(next);
         DF_FREE(kept);
+        df__set_error("df_select: out of memory");
         df__fail(df);
         return false;
     }
@@ -352,13 +402,17 @@ DF_API bool df__select(df_t *df, const char *const *names, size_t nnames)
 
 DF_API bool df__drop(df_t *df, const char *const *names, size_t nnames)
 {
-    if (!df || !names || nnames == 0 || df->cols == 0) {
+    if (!df || !names || nnames == 0 || df->ncols == 0) {
+        df__set_error(!df ? "df_drop: no dataframe"
+                          : (!names || nnames == 0) ? "df_drop: needs column names"
+                                                    : "df_drop: no columns");
         df__fail(df);
         return false;
     }
 
     bool *drop = (bool *)DF_CALLOC(df->ncols, sizeof(bool));
     if (!drop) {
+        df__set_error("df_drop: out of memory");
         df__fail(df);
         return false;
     }
@@ -424,9 +478,10 @@ static void *df__col_clone(const void *src)
 
     if (sh->valid) {
         dh->valid = (uint8_t *)DF_MALLOC(dh->cap);
-        if (!dh->valid) { 
-            df__col_free(dst); 
-            return NULL; 
+        if (!dh->valid) {
+            df__set_error("out of memory");
+            df__col_free(dst);
+            return NULL;
         }
 
         memset(dh->valid, 1, dh->cap);
@@ -801,6 +856,11 @@ static bool df__str_check(const void *col)
     return false;
 }
 
+static bool df__is_ascii_space(unsigned char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 /* Strings can be shared, so write the result to a new string. Equal results share one. */
 static bool df__str_apply(void *col, bool trim, int (*fn)(int))
 {
@@ -818,8 +878,8 @@ static bool df__str_apply(void *col, bool trim, int (*fn)(int))
             continue;
 
         const char *a = s[r], *b = a + strlen(a);
-        while (trim && isspace((unsigned char)*a)) a++;
-        while (trim && b > a && isspace((unsigned char)b[-1])) b--;
+        while (trim && df__is_ascii_space((unsigned char)*a)) a++;
+        while (trim && b > a && df__is_ascii_space((unsigned char)b[-1])) b--;
         size_t n = (size_t)(b - a);
 
         if (n + 1 > cap) {
@@ -885,7 +945,11 @@ static void df__heap_down(const void *col, size_t *heap, size_t n, size_t i, df_
 
 DF_API bool df_top(df_t *df, const char *col_name, size_t n, df_order order)
 {
-    if (!df || df__find_col_idx(df, col_name) == SIZE_MAX) {
+    if (!df) {
+        df__set_error("df_top: no dataframe");
+        return false;
+    }
+    if (df__find_col_idx(df, col_name) == SIZE_MAX) {
         df__set_error("df_top: no column '%s'", col_name ? col_name : "(null)");
         df__fail(df);
         return false;
@@ -897,17 +961,32 @@ DF_API bool df_top(df_t *df, const char *col_name, size_t n, df_order order)
     if (n == 0)
         return df_head(df, 0);
 
-    const void *col = df->cols[df__find_col_idx(df, col_name)];
-    size_t *heap = (size_t *)DF_MALLOC(n * sizeof(size_t));
-    uint8_t *keep_flag = (uint8_t *)DF_CALLOC(nrows, 1);
-    if (!heap || !keep_flag) {
+    size_t max_esz = 1;
+    bool any_valid = false;
+    bool any_ptrs = false;
+    for (size_t c = 0; c < df->ncols; c++) {
+        const df_col_hdr *h = df__hdr(df->cols[c]);
+        if (h->elem_size > max_esz) max_esz = h->elem_size;
+        if (h->valid) any_valid = true;
+        if (h->own_ptrs) any_ptrs = true;
+    }
+
+    /* Take every scratch buffer before mutating df, so OOM leaves df untouched. */
+    size_t  *heap      = (size_t *)DF_MALLOC(n * sizeof(size_t));
+    uint8_t *keep_flag = any_ptrs ? (uint8_t *)DF_CALLOC(nrows, 1) : NULL;
+    char    *buf       = (char *)DF_MALLOC(n * max_esz);
+    uint8_t *vbuf      = any_valid ? (uint8_t *)DF_MALLOC(n) : NULL;
+    if (!heap || (any_ptrs && !keep_flag) || !buf || (any_valid && !vbuf)) {
         DF_FREE(heap);
         DF_FREE(keep_flag);
+        DF_FREE(buf);
+        DF_FREE(vbuf);
         df__set_error("df_top: out of memory");
         df__fail(df);
         return false;
     }
 
+    const void *col = df->cols[df__find_col_idx(df, col_name)];
     for (size_t i = 0; i < n; i++)
         heap[i] = i;
     for (size_t i = n / 2; i-- > 0;)
@@ -920,19 +999,46 @@ DF_API bool df_top(df_t *df, const char *col_name, size_t n, df_order order)
         }
     }
 
-    /* Keep those rows in their old order, then sort the few that are left. */
-    for (size_t i = 0; i < n; i++)
-        keep_flag[heap[i]] = 1;
-    size_t k = 0;
-    for (size_t r = 0; r < nrows; r++) {
-        if (keep_flag[r])
-            heap[k++] = r;
+    if (keep_flag) {
+        for (size_t i = 0; i < n; i++)
+            keep_flag[heap[i]] = 1;
     }
-    df__keep_rows(df, heap, n);
+
+    /* Heapsort the max-heap in place; df__before breaks ties by row index. */
+    for (size_t end = n; end-- > 1;) {
+        size_t swap = heap[0];
+        heap[0] = heap[end];
+        heap[end] = swap;
+        df__heap_down(col, heap, end, 0, order);
+    }
+
+    for (size_t c = 0; c < df->ncols; c++) {
+        void *dst = df->cols[c];
+        df_col_hdr *h = df__hdr(dst);
+
+        if (h->own_ptrs) {
+            char **s = (char **)dst;
+            for (size_t r = 0; r < nrows; r++) {
+                if (!keep_flag[r] && (!h->valid || h->valid[r]))
+                    df__str_release(s[r]);
+            }
+        }
+
+        df__apply_perm(dst, heap, n, buf, vbuf);
+        h->len = n;
+        if (h->valid) {
+            size_t nulls = 0;
+            for (size_t i = 0; i < n; i++)
+                nulls += !h->valid[i];
+            h->null_count = nulls;
+        }
+    }
 
     DF_FREE(heap);
     DF_FREE(keep_flag);
-    return df_sort(df, col_name, order);
+    DF_FREE(buf);
+    DF_FREE(vbuf);
+    return true;
 }
 
 /* ---------- rows of one dataframe below another ---------- */
@@ -968,7 +1074,10 @@ DF_API bool df_append(df_t *df, const df_t *more)
 
     size_t have = df_nrows(df), add = df_nrows(more);
     size_t *from = (size_t *)DF_MALLOC((df->ncols ? df->ncols : 1) * sizeof(size_t));
-    if (!from) {
+    bool *used = (bool *)DF_CALLOC(more->ncols ? more->ncols : 1, sizeof(bool));
+    if (!from || !used) {
+        DF_FREE(from);
+        DF_FREE(used);
         df__set_error("df_append: out of memory");
         df__fail(df);
         return false;
@@ -978,17 +1087,33 @@ DF_API bool df_append(df_t *df, const df_t *more)
     bool ok = df->ncols == more->ncols;
     if (!ok)
         df__set_error("df_append: the dataframes have %zu and %zu columns", df->ncols, more->ncols);
+    if (ok && add > SIZE_MAX - have) {
+        df__set_error("df_append: too many rows");
+        ok = false;
+    }
     for (size_t c = 0; ok && c < df->ncols; c++) {
         const df_col_hdr *h = df__hdr(df->cols[c]);
-        from[c] = df__find_col_idx(more, h->name);
-        if (from[c] == SIZE_MAX) {
+        size_t match = SIZE_MAX;
+        for (size_t j = 0; j < more->ncols; j++) {
+            if (used[j])
+                continue;
+            const char *mname = df_col_name(more->cols[j]);
+            if (h->name && mname && strcmp(h->name, mname) == 0) {
+                match = j;
+                break;
+            }
+        }
+        if (match == SIZE_MAX) {
             df__set_error("df_append: the new rows have no column '%s'", h->name ? h->name : "");
             ok = false;
             break;
         }
-        const df_col_hdr *m = df__hdr(more->cols[from[c]]);
-        if (h->type != m->type || h->elem_size != m->elem_size || h->time_kind != m->time_kind) {
-            df__set_error("df_append: column '%s' has a different type", h->name);
+        used[match] = true;
+        from[c] = match;
+        const df_col_hdr *m = df__hdr(more->cols[match]);
+        if (h->type != m->type || h->elem_size != m->elem_size || h->time_kind != m->time_kind
+            || h->is_flt != m->is_flt || h->is_uns != m->is_uns || h->own_ptrs != m->own_ptrs) {
+            df__set_error("df_append: column '%s' has a different type", h->name ? h->name : "");
             ok = false;
         }
     }
@@ -1040,6 +1165,7 @@ DF_API bool df_append(df_t *df, const df_t *more)
     }
 
     DF_FREE(from);
+    DF_FREE(used);
     if (!ok)
         df__fail(df);
     return ok;

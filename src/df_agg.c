@@ -36,6 +36,10 @@ static double df__sqrt(double x)
     if (x != x || (x - x) != 0.0) 
         return x;
 
+    bool sub = x < 2.2250738585072014e-308;
+    if (sub)
+        x *= 18014398509481984.0;   /* 2^54: lift subnormals into normal range */
+
     uint64_t b;
     memcpy(&b, &x, 8);
     b = (b >> 1) + (0x3FF0000000000000ULL >> 1);
@@ -45,7 +49,7 @@ static double df__sqrt(double x)
     for (int i = 0; i < 8; i++)
         g = 0.5 * (g + x / g);
 
-    return g;
+    return sub ? g / 134217728.0 : g;
 }
 
 DF_API double df_col_sum(const void *col)
@@ -284,17 +288,20 @@ static df__stats df__col_stats(const void *col)
 }
 
 /* One min or max cell of df_describe, when the table has date columns. */
-static bool df__describe_text(char ***out, const void *col, double v)
+static bool df__describe_time(char ***out, int kind, int64_t secs)
+{
+    char buf[64];
+    df__format_time(buf, sizeof(buf), secs, kind);
+    return df_push(*out, buf);
+}
+
+static bool df__describe_text(char ***out, double v)
 {
     char buf[400];
-    if (df__hdr(col)->time_kind)
-        df__format_time(buf, sizeof(buf), (int64_t)v, df__hdr(col)->time_kind);
-    else {
-        /* The same rule as df_print uses for floats. */
-        double mag = v < 0 ? -v : v;
-        const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
-        snprintf(buf, sizeof(buf), fmt, v);
-    }
+    /* The same rule as df_print uses for floats. */
+    double mag = v < 0 ? -v : v;
+    const char *fmt = mag >= 1e15 ? "%.6g" : (mag > 0 && mag < 0.01) ? "%.3g" : "%.2f";
+    snprintf(buf, sizeof(buf), fmt, v);
 
     return df_push(*out, buf);
 }
@@ -361,7 +368,9 @@ static double df__quantile_select(double *v, size_t n, double q)
         if (v[i] < next)
             next = v[i];
     }
-    return v[k] + frac * (next - v[k]);
+    if (v[k] == next)
+        return v[k];
+    return (1.0 - frac) * v[k] + frac * next;
 }
 
 DF_API double df_col_quantile(const void *col, double q)
@@ -429,7 +438,7 @@ DF_API void df_describe(const df_t *df)
           && df_push(nulls, (int64_t)nc);
 
         df__stats st = { 0, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
-        if (has)
+        if (has && !is_date)
             st = df__col_stats(col);
 
         /* A date has a first and a last value, but no mean or std. */
@@ -442,9 +451,17 @@ DF_API void df_describe(const df_t *df)
         }
 
         if (ok && dates) {
-            ok = has ? df__describe_text(&lo_text, col, st.min)
-                    && df__describe_text(&hi_text, col, st.max)
-                     : df_push_null(lo_text) && df_push_null(hi_text);
+            if (!has) {
+                ok = df_push_null(lo_text) && df_push_null(hi_text);
+            } else if (is_date) {
+                int64_t dlo = 0, dhi = 0;
+                ok = df_col_min_int(col, &dlo) && df_col_max_int(col, &dhi)
+                  && df__describe_time(&lo_text, df__hdr(col)->time_kind, dlo)
+                  && df__describe_time(&hi_text, df__hdr(col)->time_kind, dhi);
+            } else {
+                ok = df__describe_text(&lo_text, st.min)
+                  && df__describe_text(&hi_text, st.max);
+            }
         } else if (ok) {
             ok = has ? df_push(lo, st.min) && df_push(hi, st.max)
                      : df_push_null(lo) && df_push_null(hi);
@@ -1354,7 +1371,8 @@ static bool df__join_fill_key(void *key, const void *rkey, const df__pairs *p)
 
     for (size_t i = 0; i < p->len; i++) {
         size_t r = p->r[i];
-        if (p->l[i] != SIZE_MAX || r == SIZE_MAX || df_is_null(rkey, r))
+        if ((h->valid && h->valid[i]) || p->l[i] != SIZE_MAX || r == SIZE_MAX
+            || df_is_null(rkey, r))
             continue;                       /* the gathered value is already right */
 
         char *to = (char *)key + i * h->elem_size;
@@ -1455,6 +1473,10 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
             df__set_error("df_join: both dataframes need a column '%s'", keys[i]);
             goto done;
         }
+        if (is_key[ri]) {
+            df__set_error("df_join: duplicate key '%s'", keys[i]);
+            goto done;
+        }
 
         const df_col_hdr *lh = df__hdr(left->cols[li]);
         const df_col_hdr *rh = df__hdr(right->cols[ri]);
@@ -1497,9 +1519,12 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
         if (how != DF_JOIN_RIGHT && how != DF_JOIN_OUTER)
             continue;
         for (size_t i = 0; i < nkeys; i++) {
-            if (lkeys[i] == left->cols[c] && df__hdr(out[k - 1])->valid
-                && !df__join_fill_key(out[k - 1], rkeys[i], &pairs))
-                goto done;
+            if (lkeys[i] == left->cols[c]) {
+                if (df__hdr(out[k - 1])->valid
+                    && !df__join_fill_key(out[k - 1], rkeys[i], &pairs))
+                    goto done;
+                break;
+            }
         }
     }
 

@@ -16,6 +16,7 @@ df_window_spec df_rank(const char *col, df_order order)
 
 `df_rank` ranks the values of each group.
 The first place is 1. Equal values share a place.
+A null or NaN gets no place.
 Pass it to `df_window`.
 
 | Argument | Meaning |

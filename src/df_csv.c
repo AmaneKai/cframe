@@ -267,7 +267,8 @@ static bool df__fast_f64(const char *t, size_t n, double *out)
                     return false;
                 m = m * 10 + d;
             }
-            frac += dot;
+            if (dot && ++frac >= 100000)
+                return false;
         } else if (t[i] == '.' && !dot) {
             dot = true;
         } else {
@@ -288,8 +289,9 @@ static bool df__fast_f64(const char *t, size_t n, double *out)
             unsigned d = (unsigned)(unsigned char)t[i] - '0';
             if (d > 9)
                 return false;
-            if (exp < 100000)
-                exp = exp * 10 + (int)d;
+            exp = exp * 10 + (int)d;
+            if (exp >= 100000)
+                return false;
         }
         exp = eneg ? -exp : exp;
     }
@@ -514,6 +516,7 @@ typedef struct {
     size_t n;
     df_write_opts o;
     char   sep;             /* the thousands separator of the current column */
+    bool   quote_num;       /* delim can appear in a formatted number */
     char   buf[65536];
 } df__out;
 
@@ -544,6 +547,23 @@ static void df__out_c(df__out *w, char c)
     w->buf[w->n++] = c;
 }
 
+static bool df__delim_in_num(char d)
+{
+    return (d >= '0' && d <= '9') || (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+        || d == '-' || d == '+' || d == '.' || d == '(' || d == ')';
+}
+
+static void df__out_num(df__out *w, const char *s, size_t n)
+{
+    if (w->quote_num && memchr(s, (unsigned char)w->o.delim, n)) {
+        df__out_c(w, '"');
+        df__out_mem(w, s, n);
+        df__out_c(w, '"');
+        return;
+    }
+    df__out_mem(w, s, n);
+}
+
 static void df__out_u64(df__out *w, uint64_t v, bool neg)
 {
     char tmp[24];
@@ -554,7 +574,7 @@ static void df__out_u64(df__out *w, uint64_t v, bool neg)
     } while (v);
     if (neg)
         tmp[--i] = '-';
-    df__out_mem(w, tmp + i, sizeof(tmp) - i);
+    df__out_num(w, tmp + i, sizeof(tmp) - i);
 }
 
 static void df__out_i64(df__out *w, int64_t v)
@@ -621,11 +641,11 @@ static void df__csv_put_f64(df__out *w, double v, bool is_f32)
         } while (m);
         if (neg)
             tmp[--i] = '-';
-        df__out_mem(w, tmp + i, sizeof(tmp) - i);
+        df__out_num(w, tmp + i, sizeof(tmp) - i);
         return;
     }
 
-    char buf[40];
+    char buf[48];
     int digits = is_f32 ? 6 : 15, most = is_f32 ? 9 : 17;
     for (;; digits++) {
         snprintf(buf, sizeof(buf), "%.*g", digits, v);
@@ -634,9 +654,13 @@ static void df__csv_put_f64(df__out *w, double v, bool is_f32)
             break;
     }
 
-    df__out_mem(w, buf, strlen(buf));
-    if (!strpbrk(buf, ".eEn"))   /* "n" covers inf and nan */
-        df__out_mem(w, ".0", 2);
+    size_t len = strlen(buf);
+    if (!strpbrk(buf, ".eEn") && len + 2 < sizeof(buf)) {   /* "n" covers inf and nan */
+        buf[len++] = '.';
+        buf[len++] = '0';
+        buf[len] = '\0';
+    }
+    df__out_num(w, buf, len);
 }
 
 static void df__csv_put_cell(df__out *w, const void *col, size_t r)
@@ -655,7 +679,7 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
     } else if (h->time_kind) {
         char buf[48];
         df__format_time(buf, sizeof(buf), df__load_i64(p, h->elem_size), h->time_kind);
-        df__out_mem(w, buf, strlen(buf));
+        df__csv_put_str(w, buf, false);
     } else if (h->is_flt && !w->o.float_decimals && !w->sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
     } else if (h->type != DF_T_BOOL && (h->is_flt || (w->sep && df__is_int_size(h->elem_size)))) {
@@ -731,6 +755,7 @@ DF_API bool df_write_csv_opts(const df_t *df, const char *path, df_write_opts op
 
     w->n = 0;
     w->o = opts;
+    w->quote_num = df__delim_in_num(opts.delim);
     w->fp = fopen(path, "wb");
     if (!w->fp) {
         df__set_error("df_write_csv: cannot open '%s': %s", path, strerror(errno));

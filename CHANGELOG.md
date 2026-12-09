@@ -26,5 +26,10 @@ The first release. The API can still change.
 - One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.
+- Bug fixes: damaged Parquet files can no longer overflow memory, hang or use freed strings.
+  Empty float and unsigned columns keep their type after `df_append`.
+  `df_filter` does nothing on a failed dataframe. `df_join` rejects a repeated key.
+  Rolling sums, ranks, quantiles, `df_describe` dates and `where` with NaN give correct results.
+  `df_set` and `df_fill_null` evaluate their column once. `DF_STATIC` builds link cleanly.
 
 Known limits are listed in [docs/internals.md](docs/internals.md#known-issues).

@@ -96,6 +96,18 @@ static void test_parquet(void)
     }
 }
 
+static void thread_limit_worker(void *ctx, size_t task, size_t worker)
+{
+    (void)ctx;
+    (void)worker;
+    for (int i = 0; i < 1000; i++) {
+        if (task % 2 == 0)
+            df_set_threads((i % 4) + 1);
+        else
+            assert(df_threads() >= 1);
+    }
+}
+
 int main(void)
 {
     df_set_threads(0);
@@ -105,6 +117,8 @@ int main(void)
 
     test_sort();
     test_parquet();
+    df__parallel(8, 4, thread_limit_worker, NULL);
+    df_set_threads(0);
     puts("Threaded results match single-threaded results.");
     return 0;
 }

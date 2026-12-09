@@ -29,6 +29,7 @@ It refuses `DF_NULL` as the value.
 ## ERRORS
 
 The type is wrong: `false`. `DF_NULL` as the value stops the program. Then `df_error` gives the message.
+A `NULL` string value also gives `false`.
 
 ## EXAMPLES
 

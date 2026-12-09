@@ -16,6 +16,7 @@ df_window_spec df_rolling_sum(const char *col, size_t w)
 
 `df_rolling_sum` gives the sum of the last `w` rows of the group.
 It is null until `w` values are present.
+An infinity or a huge value does not spoil later sums.
 Pass it to `df_window`.
 
 | Argument | Meaning |

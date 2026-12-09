@@ -16,7 +16,7 @@ bool df_keep_where(df_t *df, condition, ...)
 
 `df_keep_where` keeps the rows that pass every condition.
 Write conditions with `df_when` and `df_when_text`.
-A null passes no condition.
+A null passes no condition. A NaN value passes no condition.
 
 | Argument | Meaning |
 |---|---|

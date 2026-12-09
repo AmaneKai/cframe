@@ -78,7 +78,8 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
                 pass[r] = df__compare(c->cmp, (order > 0) - (order < 0));
             } else {
                 double v = df__col_val_f64(col, r);
-                pass[r] = v == v && df__compare(c->cmp, (v > c->value) - (v < c->value));
+                pass[r] = v == v && c->value == c->value
+                       && df__compare(c->cmp, (v > c->value) - (v < c->value));
             }
         }
     }
@@ -118,6 +119,8 @@ DF_API bool df__keep_any(df_t *df, const df_cond *where)
 /* True if no row of the block can pass: lo and hi bound its values. */
 static bool df__block_ruled_out(const df_cond *c, double lo, double hi)
 {
+    if (c->value != c->value)
+        return true;
     switch (c->cmp) {
     case DF_EQ: return c->value < lo || c->value > hi;
     case DF_LT: return lo >= c->value;
@@ -268,6 +271,47 @@ fail:
     return false;
 }
 
+/* Check every "where" condition against the loaded columns and their types. */
+static bool df__chunks_check_where(const df_chunks *it)
+{
+    for (size_t k = 0; k < it->nconds; k++) {
+        const df_cond *c = &it->where[k];
+        bool found = false, text = false;
+
+        if (it->parquet) {
+            for (size_t i = 0; i < it->pq.nfields; i++) {
+                const df__pq_col *pc = &it->pq.cols[i];
+                if (pc->use && strcmp(pc->name, c->col) == 0) {
+                    found = true;
+                    text = pc->target == DF__PT_STR;
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < it->pass.ncols; i++) {
+                if (it->pass.plan[i].use && it->headers[i]
+                    && strcmp(it->headers[i], c->col) == 0) {
+                    uint8_t kind = it->pass.plan[i].kind;
+                    found = true;
+                    text = kind == DF_CSV_STRING || kind == DF_CSV_AUTO;
+                    break;
+                }
+            }
+        }
+
+        if (!found) {
+            df__set_error("where: no column '%s' (it must be one that is loaded)", c->col);
+            return false;
+        }
+        if (text != (c->text != NULL) || (unsigned)c->cmp > DF_GE) {
+            df__set_error("where: column '%s' needs a %s condition", c->col,
+                          text ? "text (df_when_text)" : "number (df_when)");
+            return false;
+        }
+    }
+    return true;
+}
+
 /* it->src is open. Frees the iterator and returns NULL on failure. */
 static df_chunks *df__chunks_csv_start(df_chunks *it, df_csv_opts o, size_t rows)
 {
@@ -320,7 +364,8 @@ static df_chunks *df__chunks_csv_start(df_chunks *it, df_csv_opts o, size_t rows
     it->o.usecols = NULL;
     it->o.types = NULL;
 
-    if (!df__chunks_types(it) || !df__csv_restart(&it->src, &it->cell, &it->o))
+    if (!df__chunks_types(it) || !df__chunks_check_where(it)
+        || !df__csv_restart(&it->src, &it->cell, &it->o))
         goto fail;
     return it;
 
@@ -398,13 +443,17 @@ static bool df__pq_block_may_pass(df_chunks *it, const df__pq_group *g)
         const df_cond *c = &it->where[k];
         if (c->text)
             continue;
+        if (c->value != c->value)
+            return false;
         for (size_t i = 0; i < it->pq.nfields; i++) {
             const df__pq_col *pc = &it->pq.cols[i];
             double lo, hi;
-            if (pc->use && strcmp(pc->name, c->col) == 0
-                && df__pq_bounds(pc, &g->chunks[pc->leaf], &lo, &hi)
-                && df__block_ruled_out(c, lo, hi))
-                return false;
+            if (pc->use && strcmp(pc->name, c->col) == 0) {
+                if (df__pq_bounds(pc, &g->chunks[pc->leaf], &lo, &hi)
+                    && df__block_ruled_out(c, lo, hi))
+                    return false;
+                break;
+            }
         }
     }
     return true;
@@ -426,6 +475,8 @@ static df_t *df__chunks_pq_rows(df_chunks *it)
             continue;
         if (!df__pq_block_may_pass(it, g)) {
             it->skipped++;
+            if (it->left != SIZE_MAX)
+                it->left = (uint64_t)g->nrows >= it->left ? 0 : it->left - (size_t)g->nrows;
             continue;
         }
 
@@ -519,7 +570,7 @@ static df_chunks *df__chunks_pq_start(df_chunks *it, df_parquet_opts o)
         return NULL;
     }
     if (!df__pq_open_footer(&it->pq) || !df__pq_schema(&it->pq) || !df__pq_select(&it->pq)
-        || !df__pq_check_types(&it->pq)) {
+        || !df__pq_check_types(&it->pq) || !df__chunks_check_where(it)) {
         df_chunks_close(it);
         return NULL;
     }
@@ -555,8 +606,10 @@ static bool df__chunks_empty(df_chunks *it, df_t *df)
         bool use = it->parquet ? it->pq.cols[i].use : it->pass.plan[i].use;
         if (!use)
             continue;
-        if (!it->parquet && !df__csv_alloc_col(&it->pass.plan[i], it->headers[i], 0))
+        if (!it->parquet && !df__csv_alloc_col(&it->pass.plan[i], it->headers[i], 0)) {
+            df__set_error("out of memory");
             return false;
+        }
 
         void **slot = it->parquet ? &it->pq.cols[i].col : &it->pass.plan[i].col;
         const df_col_hdr *h = df__hdr(*slot);

@@ -399,17 +399,18 @@ DF_API df_type df_col_type(const df_t *df, size_t idx);
  * False if the row is past the end or the type is wrong. */
 #define df_set(col, row, val) \
     df__ok(df__set_begin((col), (row), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
-        ? ((col)[df__hdr(col)->pending_row] = (val), \
-           df__set_commit((col), df__is_str(*(col)), DF__STR(val))) \
+        ? (*df__typed_slot(col, df__set_slot(), df__set_row()) = (val), \
+           df__set_commit_cur(df__is_str(*(col)), DF__STR(val))) \
         : false)
 
 DF_API bool   df_set_null(void *col, size_t row);
 
 /* Replace every null in a column. DF_NULL is not allowed as the value. */
 #define df_fill_null(col, val) \
-    df__ok(df__fill_ready((col), sizeof(*(col)), df__type(*(col))) \
-        ? ((col)[df__first_null(col)] = (val), df__fill_commit((col), DF__STR(val))) \
-        : df__fill_empty_ok((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)))
+    df__ok(df__fill_begin((col), sizeof(*(col)), df__type(*(col)), DF__STR(val)) \
+        ? (*df__typed_slot(col, df__fill_slot(), df__fill_row()) = (val), \
+           df__fill_commit_cur(DF__STR(val))) \
+        : df__fill_done())
 
 /* Change a string column in place. ASCII only. */
 DF_API bool   df_str_trim(void *col);
@@ -425,14 +426,15 @@ DF_API bool   df_str_upper(void *col);
  * valid. A null reads as 0, so test df_is_null in expr. Check df_ok after. */
 #define df_filter(df, i, expr) \
     do { \
+        df_t *_df_d = (df); /* before i exists: df may name a variable i */ \
         size_t *_df_keep = NULL; \
-        bool _df_ok = true; \
-        size_t _df_n = df_nrows(df); /* before i exists: df may name a variable i */ \
+        bool _df_ok = df_ok(_df_d); \
+        size_t _df_n = df_nrows(_df_d); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) { \
             if (expr) _df_ok = df_push(_df_keep, i); \
         } \
-        if (_df_ok) df__keep_rows((df), _df_keep, df_len(_df_keep)); \
-        else df__fail(df); \
+        if (_df_ok) df__keep_rows(_df_d, _df_keep, df_len(_df_keep)); \
+        else df__fail(_df_d); \
         df_col_free(_df_keep); \
     } while (0)
 
@@ -495,20 +497,21 @@ DF_API bool   df_shrink(df_t *df);
 
 /* df_series and df_add in one step. */
 #define df_add_series(df, name, T, ...) \
-    df__add_series((df), (name), df_series((name), T, __VA_ARGS__))
+    df__add_series((df), df_series((name), T, __VA_ARGS__))
 
 /* Add a column computed row by row; i is the row number. Check df_ok after.
  * df_derive_where makes the row null where cond is false. */
 #define df_derive_where(df, name, T, i, cond, expr) \
     do { \
-        bool _df_ok = df_ok(df);   /* after a failure, expr is never evaluated */ \
-        size_t _df_n = df_nrows(df); \
+        df_t *_df_d = (df); \
+        bool _df_ok = df_ok(_df_d);   /* after a failure, expr is never evaluated */ \
+        size_t _df_n = df_nrows(_df_d); \
         T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
         _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
-        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
-        else df__fail(df); \
+        if (_df_ok) _df_ok = df_add(_df_d, (name), _df_new); \
+        else df__fail(_df_d); \
         if (!_df_ok) df_col_free(_df_new); \
     } while (0)
 
@@ -519,9 +522,10 @@ DF_API bool   df_shrink(df_t *df);
  * A null number reads as 0 and a null string as NULL: use the _where form. */
 #define df_derive_format_where(df, name, i, cond, ...) \
     do { \
+        df_t *_df_d = (df); \
         df__text _df_text = { NULL, 0 }; \
-        bool _df_ok = df_ok(df); \
-        size_t _df_n = df_nrows(df); \
+        bool _df_ok = df_ok(_df_d); \
+        size_t _df_n = df_nrows(_df_d); \
         char **_df_new = _df_ok ? (char **)df__col_reserve(_df_n, sizeof(char *), DF_T_STR) : NULL; \
         _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) { \
@@ -530,8 +534,8 @@ DF_API bool   df_shrink(df_t *df);
             else \
                 _df_ok = df_push_null(_df_new); \
         } \
-        if (_df_ok) _df_ok = df_add((df), (name), _df_new); \
-        else df__fail(df); \
+        if (_df_ok) _df_ok = df_add(_df_d, (name), _df_new); \
+        else df__fail(_df_d); \
         if (!_df_ok) df_col_free(_df_new); \
         df__text_free(&_df_text); \
     } while (0)
@@ -560,14 +564,15 @@ DF_API bool   df_rename(df_t *df, const char *old_name, const char *new_name);
  * to the old column is invalid afterwards. */
 #define df_derive_replace_where(df, name, T, i, cond, expr) \
     do { \
-        bool _df_ok = df_ok(df); \
-        size_t _df_n = df_nrows(df); \
+        df_t *_df_d = (df); \
+        bool _df_ok = df_ok(_df_d); \
+        size_t _df_n = df_nrows(_df_d); \
         T *_df_new = _df_ok ? (T *)df__col_reserve(_df_n, sizeof(T), df__type(*(T *)0)) : NULL; \
         _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) \
             _df_ok = (cond) ? df_push(_df_new, (expr)) : df_push_null(_df_new); \
-        if (_df_ok) _df_ok = df_replace((df), (name), _df_new); \
-        else df__fail(df); \
+        if (_df_ok) _df_ok = df_replace(_df_d, (name), _df_new); \
+        else df__fail(_df_d); \
         if (!_df_ok) df_col_free(_df_new); \
     } while (0)
 
@@ -753,9 +758,9 @@ static inline bool df__ok(bool ok) { return ok; }
 
 #define df__is_flt(x)     _Generic((x), float: true, double: true, default: false)
 #define df__is_str(x)     _Generic((x), char *: true, const char *: true, default: false)
-#define df__is_uns(x)     _Generic((x), bool: true, unsigned char: true, unsigned short: true, \
-                                  unsigned int: true, unsigned long: true, \
-                                  unsigned long long: true, default: false)
+#define df__is_uns(x)     _Generic((x), bool: true, char: ((char)-1 > 0), unsigned char: true, \
+                                  unsigned short: true, unsigned int: true, \
+                                  unsigned long: true, unsigned long long: true, default: false)
 
 /* The value as text, after macro expansion, so DF_NULL can be recognised. */
 #define DF__STR_I(...) #__VA_ARGS__
@@ -768,6 +773,18 @@ typedef struct { char unused; } df__untyped;
                                     const void *: (df__untyped *)0, default: (col)))
 #define df__is_void(col) _Generic((col), void *: true, const void *: true, default: false)
 #define df__col_arg(col) _Generic((col), const void *: (void *)(col), default: (col))
+
+/* Typed element pointer for df_set and df_fill_null; built-in types evaluate col once. */
+#define df__typed_slot(col, slot, idx) \
+    _Generic(*(col), \
+        bool: (bool *)(slot), char: (char *)(slot), signed char: (signed char *)(slot), \
+        unsigned char: (unsigned char *)(slot), short: (short *)(slot), \
+        unsigned short: (unsigned short *)(slot), int: (int *)(slot), \
+        unsigned int: (unsigned int *)(slot), long: (long *)(slot), \
+        unsigned long: (unsigned long *)(slot), long long: (long long *)(slot), \
+        unsigned long long: (unsigned long long *)(slot), float: (float *)(slot), \
+        double: (double *)(slot), char *: (char **)(slot), \
+        const char *: (const char **)(slot), default: (col) + (idx))
 
 /* Columns */
 DF_API void  *df__col_find(const df_t *df, const char *name, df_type type, size_t elem_size);
@@ -787,7 +804,7 @@ DF_API void  *df__make_series(const char *name, const char *vals_text, const voi
 
 /* Dataframes */
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
-DF_API bool   df__add_series(df_t *df, const char *name, void *col);
+DF_API bool   df__add_series(df_t *df, void *col);
 DF_API df_t  *df__from_cols(void *const *cols, size_t ncols);
 DF_API void   df__keep_rows(df_t *df, const size_t *keep, size_t n_keep);
 DF_API bool   df__select(df_t *df, const char *const *names, size_t nnames);
@@ -798,11 +815,14 @@ DF_API bool   df__sort_by(df_t *df, const df_sort_key *keys, size_t nkeys);
 /* df_set and df_fill_null */
 DF_API bool   df__set_begin(void *col, size_t row, size_t elem_size, df_type type,
                             const char *val_text);
-DF_API bool   df__set_commit(void *col, bool is_str, const char *val_text);
-DF_API bool   df__fill_ready(void *col, size_t elem_size, df_type type);
-DF_API bool   df__fill_empty_ok(void *col, size_t elem_size, df_type type, const char *val_text);
-DF_API size_t df__first_null(const void *col);
-DF_API bool   df__fill_commit(void *col, const char *val_text);
+DF_API void  *df__set_slot(void);
+DF_API size_t df__set_row(void);
+DF_API bool   df__set_commit_cur(bool is_str, const char *val_text);
+DF_API bool   df__fill_begin(void *col, size_t elem_size, df_type type, const char *val_text);
+DF_API void  *df__fill_slot(void);
+DF_API size_t df__fill_row(void);
+DF_API bool   df__fill_commit_cur(const char *val_text);
+DF_API bool   df__fill_done(void);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);

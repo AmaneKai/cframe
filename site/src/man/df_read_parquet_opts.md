@@ -17,6 +17,7 @@ df_t *df_read_parquet_opts(const char *path, df_parquet_opts opts)
 `df_read_parquet_opts` reads some columns or some rows.
 The reader does not touch the other columns.
 `usecols` lists the columns. `max_rows` limits the rows.
+`max_rows` counts rows before `where`, also in row groups that `where` skips.
 
 | Argument | Meaning |
 |---|---|

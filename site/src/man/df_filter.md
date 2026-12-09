@@ -30,6 +30,7 @@ Nothing. Check `df_ok`.
 ## ERRORS
 
 Memory runs out. No row is removed. Then `df_error` gives the message.
+If `df` has failed before, `df_filter` does nothing.
 
 ## CAVEATS
 
