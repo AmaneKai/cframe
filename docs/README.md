@@ -229,6 +229,10 @@ It is made for low memory use and plain C code. It uses one thread unless you de
 [Internals: known issues](internals.md#known-issues) lists the limits,
 and the [changelog](../CHANGELOG.md) lists what each version holds.
 
+## Contributing
+
+Pull requests are welcome. Read [CONTRIBUTING.md](../CONTRIBUTING.md) first.
+
 ## License
 
 CFrames uses the MIT license. See [`LICENSE`](../LICENSE).
