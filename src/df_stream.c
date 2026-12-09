@@ -146,6 +146,10 @@ static bool df__block_ruled_out(const df_cond *c, double lo, double hi)
 
 /* ==================== Parts of a file ==================== */
 
+enum {
+    DF__CHUNK_DEFAULT_ROWS = 65536,
+};
+
 struct df_chunks {
     bool          parquet;
     bool          failed;
@@ -222,6 +226,35 @@ DF_API void df_chunks_close(df_chunks *it)
     DF_FREE(it);
 }
 
+static bool df__chunks_types_row(df__csv_pass *p, const char **why)
+{
+    size_t c = 0;
+    bool eol = false;
+    do {
+        df__csv_col *pc = c < p->ncols ? &p->plan[c] : NULL;
+        bool look = pc && pc->use && !pc->forced && pc->kind != DF_CSV_STRING;
+        bool quoted = false;
+        if (!df__csv_next(p->s, p->cell, p->o, look || !pc, &quoted, &eol, why))
+            return false;
+        if (!pc && (p->cell->len || quoted)) {
+            *why = "more fields than the header";
+            return false;
+        }
+        if (look) {
+            bool is_qnull = quoted && p->o->infer_quoted && pc->kind == DF_CSV_AUTO
+                         && df__csv_is_null_with(p->cell->data, p->cell->len,
+                                                 false, p->o->na_values);
+            if (is_qnull)
+                pc->quoted_null = true;
+            pc->kind = df__csv_kind_after(p, pc->kind, quoted);
+            if (pc->kind == DF_CSV_STRING && pc->quoted_null)
+                pc->quoted_null = false;
+        }
+        c++;
+    } while (!eol);
+    return true;
+}
+
 /* Read every row once to find the column types, keeping no values. Each part
  * then has the same types as a read of the whole file. */
 static bool df__chunks_types(df_chunks *it)
@@ -242,29 +275,13 @@ static bool df__chunks_types(df_chunks *it)
             p->s->p++;
             continue;
         }
-
-        size_t c = 0;
-        bool eol = false;
-        do {
-            df__csv_col *pc = c < p->ncols ? &p->plan[c] : NULL;
-            bool look = pc && pc->use && !pc->forced && pc->kind != DF_CSV_STRING;
-            bool quoted = false;
-            if (!df__csv_next(p->s, p->cell, p->o, look || !pc, &quoted, &eol, &why))
-                goto fail;
-            if (!pc && (p->cell->len || quoted)) {
-                why = "more fields than the header";
-                goto fail;
-            }
-            if (look) {
-                if (quoted && p->o->infer_quoted && pc->kind == DF_CSV_AUTO
-                    && df__csv_is_null_with(p->cell->data, p->cell->len, false, p->o->na_values))
-                    pc->quoted_null = true;
-                pc->kind = df__csv_kind_after(p, pc->kind, quoted);
-                if (pc->kind == DF_CSV_STRING && pc->quoted_null)
-                    pc->quoted_null = false;
-            }
-            c++;
-        } while (!eol);
+        if (!df__chunks_types_row(p, &why)) {
+            if (why)
+                df__set_error("CSV data row %zu: %s", row + 1, why);
+            else
+                df__set_error("CSV: out of memory");
+            return false;
+        }
         row++;
     }
 
@@ -274,12 +291,32 @@ static bool df__chunks_types(df_chunks *it)
         p->plan[c].forced = true;
     }
     return true;
+}
 
-fail:
-    if (why)
-        df__set_error("CSV data row %zu: %s", row + 1, why);
-    else
-        df__set_error("CSV: out of memory");
+static bool df__chunks_find_col(const df_chunks *it, const char *name,
+                                bool *text, uint8_t *kind)
+{
+    if (it->parquet) {
+        for (size_t i = 0; i < it->pq.nfields; i++) {
+            const df__pq_col *pc = &it->pq.cols[i];
+            if (!pc->use || strcmp(pc->name, name) != 0)
+                continue;
+            *text = pc->target == DF__PT_STR;
+            *kind = pc->target == DF__PT_DATE ? 1
+                  : pc->target == DF__PT_TS || pc->target == DF__PT_INT96 ? 2 : 0;
+            return true;
+        }
+        return false;
+    }
+
+    for (size_t i = 0; i < it->pass.ncols; i++) {
+        if (!it->pass.plan[i].use || !it->headers[i] || strcmp(it->headers[i], name) != 0)
+            continue;
+        uint8_t ck = it->pass.plan[i].kind;
+        *text = ck == DF_CSV_STRING || ck == DF_CSV_AUTO;
+        *kind = ck == DF_CSV_DATE ? 1 : ck == DF_CSV_DATETIME ? 2 : 0;
+        return true;
+    }
     return false;
 }
 
@@ -288,34 +325,10 @@ static bool df__chunks_check_where(const df_chunks *it)
 {
     for (size_t k = 0; k < it->nconds; k++) {
         const df_cond *c = &it->where[k];
-        bool found = false, text = false;
+        bool text = false;
         uint8_t kind = 0;
 
-        if (it->parquet) {
-            for (size_t i = 0; i < it->pq.nfields; i++) {
-                const df__pq_col *pc = &it->pq.cols[i];
-                if (pc->use && strcmp(pc->name, c->col) == 0) {
-                    found = true;
-                    text = pc->target == DF__PT_STR;
-                    kind = pc->target == DF__PT_DATE ? 1
-                         : pc->target == DF__PT_TS || pc->target == DF__PT_INT96 ? 2 : 0;
-                    break;
-                }
-            }
-        } else {
-            for (size_t i = 0; i < it->pass.ncols; i++) {
-                if (it->pass.plan[i].use && it->headers[i]
-                    && strcmp(it->headers[i], c->col) == 0) {
-                    uint8_t ck = it->pass.plan[i].kind;
-                    found = true;
-                    text = ck == DF_CSV_STRING || ck == DF_CSV_AUTO;
-                    kind = ck == DF_CSV_DATE ? 1 : ck == DF_CSV_DATETIME ? 2 : 0;
-                    break;
-                }
-            }
-        }
-
-        if (!found) {
+        if (!df__chunks_find_col(it, c->col, &text, &kind)) {
             df__set_error("where: no column '%s' (it must be one that is loaded)", c->col);
             return false;
         }
@@ -356,7 +369,7 @@ static df_chunks *df__chunks_csv_start(df_chunks *it, df_csv_opts o, size_t rows
     o.where = NULL;
 
     it->o = o;
-    it->chunk_rows = rows ? rows : 65536;
+    it->chunk_rows = rows ? rows : DF__CHUNK_DEFAULT_ROWS;
     it->left = o.max_rows ? o.max_rows : SIZE_MAX;
     it->pass.s = &it->src;
     it->pass.cell = &it->cell;
@@ -435,7 +448,8 @@ static df_t *df__chunks_csv_rows(df_chunks *it)
     if (!df)
         it->failed = true;
     it->rows_before += nrows;
-    it->left -= nrows;
+    if (it->left != SIZE_MAX)
+        it->left -= nrows;
     goto done;
 
 oom:
@@ -451,6 +465,19 @@ done:
     return df;
 }
 
+static bool df__pq_col_ruled_out(const df__pq_file *f, const df__pq_group *g, const df_cond *c)
+{
+    for (size_t i = 0; i < f->nfields; i++) {
+        const df__pq_col *pc = &f->cols[i];
+        if (!pc->use || strcmp(pc->name, c->col) != 0)
+            continue;
+        double lo, hi;
+        return df__pq_bounds(pc, &g->chunks[pc->leaf], &lo, &hi)
+            && df__block_ruled_out(c, lo, hi);
+    }
+    return false;
+}
+
 /* Can any row of this block pass? Uses the smallest and largest value that the
  * file records for each column. */
 static bool df__pq_block_may_pass(df_chunks *it, const df__pq_group *g)
@@ -464,16 +491,8 @@ static bool df__pq_block_may_pass(df_chunks *it, const df__pq_group *g)
         /* A double is exact up to 2^53: no skipping for a time beyond that. */
         if (c->kind && (c->value >= 9007199254740992.0 || c->value <= -9007199254740992.0))
             continue;
-        for (size_t i = 0; i < it->pq.nfields; i++) {
-            const df__pq_col *pc = &it->pq.cols[i];
-            double lo, hi;
-            if (pc->use && strcmp(pc->name, c->col) == 0) {
-                if (df__pq_bounds(pc, &g->chunks[pc->leaf], &lo, &hi)
-                    && df__block_ruled_out(c, lo, hi))
-                    return false;
-                break;
-            }
-        }
+        if (df__pq_col_ruled_out(&it->pq, g, c))
+            return false;
     }
     return true;
 }
@@ -678,7 +697,7 @@ static df_t *df__csv_read_where(df__src *s, df_csv_opts o)
 
     it->src = *s;
     memset(s, 0, sizeof(*s));
-    return df__chunks_collect(df__chunks_csv_start(it, o, 65536));
+    return df__chunks_collect(df__chunks_csv_start(it, o, DF__CHUNK_DEFAULT_ROWS));
 }
 
 static df_t *df__pq_read_where(df__src *s, df_parquet_opts o)

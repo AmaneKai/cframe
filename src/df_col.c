@@ -9,6 +9,13 @@
 #include <string.h>
 #include <stdio.h>
 
+enum {
+    DF__COL_INIT_CAP    = 16,
+    DF__COLS_INIT_CAP   = 8,
+    DF__POOL_INIT_CAP   = 64,
+    DF__POOL_MAX_UNIQUE = 4096,
+};
+
 #if defined(_MSC_VER)
 static __declspec(thread) char df__errbuf[256];
 static __declspec(thread) void *df__set_col;
@@ -101,9 +108,7 @@ DF_API void *df__col_grow(void *col, size_t needed, size_t elem_size)
     size_t cap = hdr ? hdr->cap : 0;
 
     if (!hdr || cap < needed) {
-        size_t new_cap = cap ? cap * 2 : 16;
-        if (new_cap < needed)
-            new_cap = needed;
+        size_t new_cap = df__grow_cap(cap, needed, DF__COL_INIT_CAP);
 
         size_t total = df__col_bytes(new_cap, elem_size);
         if (!total) {
@@ -193,7 +198,13 @@ static size_t df__str_hash(const char *s)
 
 static bool df__pool_grow(df__pool *pool)
 {
-    size_t cap = pool->cap ? pool->cap * 2 : 64;
+    if (pool->cap > SIZE_MAX / 2)
+        return false;
+
+    size_t cap = pool->cap ? pool->cap * 2 : DF__POOL_INIT_CAP;
+    if (cap > SIZE_MAX / sizeof(char *))
+        return false;
+
     char **slots = (char **)DF_CALLOC(cap, sizeof(char *));
     if (!slots)
         return false;
@@ -227,7 +238,7 @@ DF__PRIV void df__pool_free(df__pool *pool)
 DF__PRIV char *df__pool_get(df__pool *pool, const char *s)
 {
     pool->seen++;
-    if (!pool->off && pool->count > 4096 && pool->count > pool->seen / 2) {
+    if (!pool->off && pool->count > DF__POOL_MAX_UNIQUE && pool->count > pool->seen / 2) {
         df__pool_free(pool);
         pool->off = true;
     }
@@ -309,6 +320,9 @@ static bool df__can_push(void *col, size_t elem_size, df_type type)
 
 DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool is_flt, bool is_uns)
 {
+    if (!col_ptr)
+        return false;
+
     void *col = NULL;
     memcpy(&col, col_ptr, sizeof(void *));
     if (!df__can_push(col, elem_size, type))
@@ -330,6 +344,9 @@ DF_API bool df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool 
 DF_API bool df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
                                   bool is_flt, bool is_uns)
 {
+    if (!col_ptr)
+        return false;
+
     void *col = NULL;
     memcpy(&col, col_ptr, sizeof(void *));
     if (!df__can_push(col, elem_size, type))
@@ -419,6 +436,11 @@ static size_t df__text_count(const char *text)
     return n;
 }
 
+static inline bool df__is_ident_char(char c)
+{
+    return isalnum((unsigned char)c) || c == '_' || c == '.';
+}
+
 /* True if DF_NULL is only a part of the value, as in `x ? DF_NULL : 7`.
  * The text check cannot see which branch ran, so such a value is refused. */
 static bool df__text_hides_null(const char *start, const char *end)
@@ -443,8 +465,8 @@ static bool df__text_hides_null(const char *start, const char *end)
         if (end - p < 8 || memcmp(p, "00000000", 8) != 0)
             continue;
 
-        bool joined_before = p > start && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.');
-        bool joined_after  = p + 8 < end && (isalnum((unsigned char)p[8]) || p[8] == '_' || p[8] == '.');
+        bool joined_before = p > start && df__is_ident_char(p[-1]);
+        bool joined_after  = p + 8 < end && df__is_ident_char(p[8]);
         if (!joined_before && !joined_after)
             return true;
     }
@@ -544,7 +566,8 @@ static bool df__set_commit(void *col, bool is_str, const char *val_text)
             *(char **)slot = copy;
         }
         if (was_null) {
-            hdr->null_count--;
+            if (hdr->null_count > 0)
+                hdr->null_count--;
             hdr->valid[row] = 1;
         }
     }
@@ -656,6 +679,9 @@ DF_API void df__col_free(void *col)
 /* Free a column that no dataframe owns, and set the caller's pointer to NULL. */
 DF_API void df__col_release(void *col_ptr)
 {
+    if (!col_ptr)
+        return;
+
     void *col = NULL;
     memcpy(&col, col_ptr, sizeof(void *));
     if (!col)
@@ -746,8 +772,10 @@ static bool df__attach_col(df_t *df, const char *name, void *col, size_t elem_si
     }
 
     if (df->ncols >= df->cols_cap) {
-        size_t new_cap = df->cols_cap ? df->cols_cap * 2 : 8;
-        void **p = (void **)DF_REALLOC(df->cols, new_cap * sizeof(void *));
+        size_t new_cap = df__grow_cap(df->cols_cap, df->ncols + 1, DF__COLS_INIT_CAP);
+        void **p = new_cap <= SIZE_MAX / sizeof(void *)
+            ? (void **)DF_REALLOC(df->cols, new_cap * sizeof(void *))
+            : NULL;
 
         if (!p) {
             if (name_copy != hdr->name)
@@ -950,7 +978,8 @@ DF_API bool df__replace_col(df_t *df, const char *name, void *col, size_t elem_s
     char *copy = NULL;
     if (!h || h->in_frame || h->type != type || h->elem_size != elem_size
         || h->len != df_nrows(df)) {
-        df__set_error("df_replace: column '%s' needs a free column of %zu rows", name, df_nrows(df));
+        df__set_error("df_replace: column '%s' needs a free column of %zu rows",
+                      name, df_nrows(df));
     } else {
         copy = df__strdup(name);
         if (!copy)
@@ -1094,8 +1123,10 @@ DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
     }
 
     for (size_t i = 0; i < ncols; i++) {
-        if (!cols[i] || !df__hdr(cols[i])->name)
-            df__set_error(cols[i] ? "df_from: column %zu has no name" : "df_from: column %zu is NULL", i);
+        if (!cols[i] || !df__hdr(cols[i])->name) {
+            df__set_error(cols[i] ? "df_from: column %zu has no name"
+                                  : "df_from: column %zu is NULL", i);
+        }
 
         if (!cols[i] || !df__add_col(df, df__hdr(cols[i])->name, cols[i],
                                      df__hdr(cols[i])->elem_size, df__hdr(cols[i])->type)) {
@@ -1108,37 +1139,40 @@ DF_API df_t *df__from_cols(void *const *cols, size_t ncols)
     return df;
 }
 
-DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
+static void df__col_keep_rows(void *col_raw, const size_t *keep, size_t n_keep)
 {
-    if (!df) 
-        return;
+    char *col = (char *)col_raw;
+    df_col_hdr *hdr = df__hdr(col);
+    size_t esz = hdr->elem_size;
+    size_t k = 0;
 
-    for (size_t c = 0; c < df->ncols; c++) {
-        char *col = (char *)df->cols[c];
-        df_col_hdr *hdr = df__hdr(col);
-        size_t esz = hdr->elem_size;
-        size_t k = 0;
-
-        for (size_t row = 0; row < hdr->len; row++) {
-            if (k < n_keep && keep[k] == row) {
-                if (k != row) 
-                    memcpy(col + k * esz, col + row * esz, esz);
-                if (hdr->valid) 
-                    hdr->valid[k] = hdr->valid[row];
-
-                k++;
-                continue;
-            }
-
-            bool is_valid = !hdr->valid || hdr->valid[row];
-            if (hdr->own_ptrs && is_valid) 
-                df__str_release(((char **)col)[row]);
-            if (!is_valid) 
-                hdr->null_count--;
+    for (size_t row = 0; row < hdr->len; row++) {
+        if (k < n_keep && keep[k] == row) {
+            if (k != row)
+                memcpy(col + k * esz, col + row * esz, esz);
+            if (hdr->valid)
+                hdr->valid[k] = hdr->valid[row];
+            k++;
+            continue;
         }
 
-        hdr->len = n_keep;
+        bool is_valid = !hdr->valid || hdr->valid[row];
+        if (hdr->own_ptrs && is_valid)
+            df__str_release(((char **)col)[row]);
+        if (!is_valid && hdr->null_count > 0)
+            hdr->null_count--;
     }
+
+    hdr->len = k;
+}
+
+DF_API void df__keep_rows(df_t *df, const size_t *keep, size_t n_keep)
+{
+    if (!df || (n_keep > 0 && !keep))
+        return;
+
+    for (size_t c = 0; c < df->ncols; c++)
+        df__col_keep_rows(df->cols[c], keep, n_keep);
 }
 
 DF_API bool df_shrink(df_t *df)

@@ -5,6 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    DF__SELECT_SMALL_RANGE = 16,
+    DF__SELECT_MAX_ROUNDS  = 128,
+    DF__HASH_MIN_CAP       = 16,
+    DF__PAIRS_INIT_CAP     = 64,
+    DF__GROUP_INIT_CAP     = 1024,
+    DF__BATCH              = 2048,
+};
+
 static bool df__col_is_num(const void *col)
 {
     if (!col) 
@@ -181,14 +190,17 @@ static bool df__col_val_i64(const void *col, size_t r, int64_t *out)
 {
     const df_col_hdr *h = df__hdr(col);
     const char *p = (const char *)col + r * h->elem_size;
+
     if (h->is_uns) {
         uint64_t u = df__load_u64(p, h->elem_size);
         if (u > INT64_MAX)
             return false;
+
         *out = (int64_t)u;
     } else {
         *out = df__load_i64(p, h->elem_size);
     }
+
     return true;
 }
 
@@ -196,7 +208,9 @@ static bool df__add_i64(int64_t *sum, int64_t v)
 {
     if (v > 0 ? *sum > INT64_MAX - v : *sum < INT64_MIN - v)
         return false;
+
     *sum += v;
+
     return true;
 }
 
@@ -219,6 +233,7 @@ static bool df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
         }
         if (op != DF_AGG_SUM_INT && (n == 0 || (op == DF_AGG_MIN_INT ? v < acc : v > acc)))
             acc = v;
+
         n++;
     }
 
@@ -231,14 +246,50 @@ static bool df__col_int_stat(const void *col, df_agg_op op, int64_t *out)
     return true;
 }
 
-DF_API bool df_col_sum_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_SUM_INT, out); }
-DF_API bool df_col_min_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MIN_INT, out); }
-DF_API bool df_col_max_int(const void *col, int64_t *out) { return df__col_int_stat(col, DF_AGG_MAX_INT, out); }
+DF_API bool df_col_sum_int(const void *col, int64_t *out) 
+{ 
+    return df__col_int_stat(col, DF_AGG_SUM_INT, out); 
+}
+
+
+DF_API bool df_col_min_int(const void *col, int64_t *out) 
+{ 
+    return df__col_int_stat(col, DF_AGG_MIN_INT, out); 
+}
+
+DF_API bool df_col_max_int(const void *col, int64_t *out) 
+{ 
+    return df__col_int_stat(col, DF_AGG_MAX_INT, out); 
+}
 
 typedef struct {
     size_t n;                 /* values that are not null or NaN */
     double mean, std, min, max;
 } df__stats;
+
+typedef struct {
+    size_t n;
+    double sum;
+    double welford;
+    double m2;
+    double lo;
+    double hi;
+} df__stats_acc;
+
+static inline void df__stats_push(df__stats_acc *acc, double v)
+{
+    if (v != v)
+        return;
+    acc->n++;
+    acc->sum += v;
+    double delta = v - acc->welford;
+    acc->welford += delta / (double)acc->n;
+    acc->m2 += delta * (v - acc->welford);
+    if (acc->n == 1 || v < acc->lo)
+        acc->lo = v;
+    if (acc->n == 1 || v > acc->hi)
+        acc->hi = v;
+}
 
 /* The same arithmetic as df_col_mean, df_col_std, df_col_min and df_col_max,
  * in one pass. */
@@ -246,44 +297,37 @@ static df__stats df__col_stats(const void *col)
 {
     const df_col_hdr *h = df__hdr(col);
     size_t len = h->len;
-    double sum = 0.0, welford = 0.0, m2 = 0.0, lo = 0.0, hi = 0.0;
-    size_t n = 0;
+    df__stats_acc acc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0 };
     bool plain_f64 = h->is_flt && h->elem_size == 8;
     bool plain_i64 = !h->is_flt && !h->is_uns && h->elem_size == 8;
 
-#define DF__STATS_LOOP(LOAD)                                    \
-    for (size_t r = 0; r < len; r++) {                          \
-        if (h->valid && !h->valid[r])                           \
-            continue;                                           \
-        double v = (LOAD);                                      \
-        if (v != v)                                             \
-            continue;                                           \
-        n++;                                                    \
-        sum += v;                                               \
-        double delta = v - welford;                             \
-        welford += delta / (double)n;                           \
-        m2 += delta * (v - welford);                            \
-        if (n == 1 || v < lo) lo = v;                           \
-        if (n == 1 || v > hi) hi = v;                           \
-    }
-
     if (plain_f64) {
-        DF__STATS_LOOP(((const double *)col)[r])
+        const double *vals = (const double *)col;
+        for (size_t r = 0; r < len; r++) {
+            if (!h->valid || h->valid[r])
+                df__stats_push(&acc, vals[r]);
+        }
     } else if (plain_i64) {
-        DF__STATS_LOOP((double)((const int64_t *)col)[r])
+        const int64_t *vals = (const int64_t *)col;
+        for (size_t r = 0; r < len; r++) {
+            if (!h->valid || h->valid[r])
+                df__stats_push(&acc, (double)vals[r]);
+        }
     } else {
-        DF__STATS_LOOP(df__col_val_f64(col, r))
+        for (size_t r = 0; r < len; r++) {
+            if (!h->valid || h->valid[r])
+                df__stats_push(&acc, df__col_val_f64(col, r));
+        }
     }
-#undef DF__STATS_LOOP
 
-    df__stats s = { n, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
-    if (n) {
-        s.mean = sum / (double)n;
-        s.min = lo;
-        s.max = hi;
+    df__stats s = { acc.n, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+    if (acc.n) {
+        s.mean = acc.sum / (double)acc.n;
+        s.min = acc.lo;
+        s.max = acc.hi;
     }
-    if (n > 1)
-        s.std = df__sqrt(m2 / (double)(n - 1));
+    if (acc.n > 1)
+        s.std = df__sqrt(acc.m2 / (double)(acc.n - 1));
     return s;
 }
 
@@ -312,44 +356,97 @@ static int df__cmp_f64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* Reorder v so that v[k] is the value that a sort would put there, with no larger
- * value before it. v holds no NaN. After too many bad pivots, sort the rest. */
-static void df__select_k(double *v, size_t n, size_t k)
+typedef struct {
+    size_t eq_lo;
+    size_t eq_hi;
+} df__eq_range;
+
+static inline void df__swap_f64(double *a, double *b)
 {
-    size_t lo = 0, hi = n - 1;
-    int rounds = 128;
+    double tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
 
-    while (hi - lo > 16) {
-        if (--rounds == 0)
-            break;
-
-        double a = v[lo], b = v[lo + (hi - lo) / 2], c = v[hi];
-        double pivot = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
-
-        /* Three parts: less, equal, greater. Many equal values cost one round. */
-        size_t lt = lo, i = lo, gt = hi + 1;
-        while (i < gt) {
-            double x = v[i];
-            if (x < pivot) {
-                v[i++] = v[lt];
-                v[lt++] = x;
-            } else if (x > pivot) {
-                v[i] = v[--gt];
-                v[gt] = x;
-            } else {
-                i++;
-            }
+static double df__median3(double a, double b, double c)
+{
+    if (a > b) {
+        df__swap_f64(&a, &b);
+    }
+    if (b > c) {
+        b = c;
+        if (a > b) {
+            b = a;
         }
+    }
+    return b;
+}
 
-        if (k < lt)
-            hi = lt - 1;
-        else if (k >= gt)
-            lo = gt;
-        else
-            return;
+/* Partition v[lo..hi) around pivot into three half-open ranges:
+ *   [lo,    eq_lo) : values <  pivot
+ *   [eq_lo, eq_hi) : values == pivot
+ *   [eq_hi, hi)    : values >  pivot
+ */
+static df__eq_range df__partition_3way(double *v, size_t lo, size_t hi, double pivot)
+{
+    size_t eq_lo = lo;
+    size_t eq_hi = hi;
+    size_t i = lo;
+
+    while (i < eq_hi) {
+        if (v[i] < pivot) {
+            df__swap_f64(&v[i], &v[eq_lo]);
+            eq_lo++;
+            i++;
+        } else if (v[i] > pivot) {
+            eq_hi--;
+            df__swap_f64(&v[i], &v[eq_hi]);
+        } else {
+            i++;
+        }
     }
 
-    qsort(v + lo, hi - lo + 1, sizeof(double), df__cmp_f64);
+    return (df__eq_range){ .eq_lo = eq_lo, .eq_hi = eq_hi };
+}
+
+/* Reorder v[0..n) so v[k] holds its sorted value, with all values in v[0..k) <= v[k].
+ * Precondition: v != NULL, n > 0, k < n, and v contains no NaN.
+ * Falls back to qsort for small partitions or after too many poor pivots.
+ */
+static void df__select_k(double *v, size_t n, size_t k)
+{
+    if (v == NULL || n == 0 || k >= n) {
+        DF_ASSERT(v != NULL && n > 0 && k < n);
+        return;
+    }
+    if (n == 1) {
+        return;
+    }
+
+    size_t lo = 0;
+    size_t hi = n;
+    int rounds_left = DF__SELECT_MAX_ROUNDS;
+
+    while (hi - lo > DF__SELECT_SMALL_RANGE && rounds_left > 0) {
+        rounds_left--;
+
+        size_t mid = lo + (hi - lo) / 2;
+        double pivot = df__median3(v[lo], v[mid], v[hi - 1]);
+        df__eq_range eq = df__partition_3way(v, lo, hi, pivot);
+
+        if (k >= eq.eq_lo && k < eq.eq_hi) {
+            return;
+        }
+        if (k < eq.eq_lo) {
+            hi = eq.eq_lo;
+        } else {
+            lo = eq.eq_hi;
+        }
+    }
+
+    if (hi - lo > 1) {
+        qsort(v + lo, hi - lo, sizeof(*v), df__cmp_f64);
+    }
 }
 
 /* The quantile of v, which is reordered. n is at least 1. */
@@ -409,6 +506,25 @@ DF_API double df_col_median(const void *col)
     return df_col_quantile(col, 0.5);
 }
 
+static bool df__describe_push_minmax(const void *col, bool has, bool is_date, bool dates,
+                                     const df__stats *st, double **lo, double **hi,
+                                     char ***lo_text, char ***hi_text)
+{
+    if (!dates) {
+        return has ? df_push(*lo, st->min) && df_push(*hi, st->max)
+                   : df_push_null(*lo) && df_push_null(*hi);
+    }
+    if (!has)
+        return df_push_null(*lo_text) && df_push_null(*hi_text);
+    if (is_date) {
+        int64_t dlo = 0, dhi = 0;
+        return df_col_min_int(col, &dlo) && df_col_max_int(col, &dhi)
+            && df__describe_time(lo_text, df__hdr(col)->time_kind, dlo)
+            && df__describe_time(hi_text, df__hdr(col)->time_kind, dhi);
+    }
+    return df__describe_text(lo_text, st->min) && df__describe_text(hi_text, st->max);
+}
+
 DF_API void df_describe(const df_t *df)
 {
     if (!df || df->ncols == 0) {
@@ -450,21 +566,9 @@ DF_API void df_describe(const df_t *df)
             ok = df_push_null(mean) && df_push_null(std);
         }
 
-        if (ok && dates) {
-            if (!has) {
-                ok = df_push_null(lo_text) && df_push_null(hi_text);
-            } else if (is_date) {
-                int64_t dlo = 0, dhi = 0;
-                ok = df_col_min_int(col, &dlo) && df_col_max_int(col, &dhi)
-                  && df__describe_time(&lo_text, df__hdr(col)->time_kind, dlo)
-                  && df__describe_time(&hi_text, df__hdr(col)->time_kind, dhi);
-            } else {
-                ok = df__describe_text(&lo_text, st.min)
-                  && df__describe_text(&hi_text, st.max);
-            }
-        } else if (ok) {
-            ok = has ? df_push(lo, st.min) && df_push(hi, st.max)
-                     : df_push_null(lo) && df_push_null(hi);
+        if (ok) {
+            ok = df__describe_push_minmax(col, has, is_date, dates, &st,
+                                          &lo, &hi, &lo_text, &hi_text);
         }
     }
 
@@ -520,7 +624,6 @@ static bool df__key_is_int(const df_col_hdr *h)
 
 /* Keys are hashed in batches, as a database does: the type of a column is
  * decided once for each batch, and then one tight loop runs. */
-#define DF__BATCH 2048
 #define DF__NULL_HASH 0x9E3779B97F4A7C15ULL
 
 /* Spread the bits of a 64-bit value (the splitmix64 finaliser). */
@@ -542,6 +645,32 @@ static inline uint64_t df__float_hash(double v)
     return df__mix(bits);
 }
 
+static void df__hash_ints(const df_col_hdr *h, const char *base, size_t n, uint64_t *out)
+{
+    if (h->elem_size == 1 && h->is_uns) {
+        const uint8_t *v = (const uint8_t *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix(v[i]);
+    } else if (h->elem_size == 1) {
+        const int8_t *v = (const int8_t *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix((uint64_t)(int64_t)v[i]);
+    } else if (h->elem_size == 2 && h->is_uns) {
+        const uint16_t *v = (const uint16_t *)(const void *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix(v[i]);
+    } else if (h->elem_size == 2) {
+        const int16_t *v = (const int16_t *)(const void *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix((uint64_t)(int64_t)v[i]);
+    } else if (h->elem_size == 4 && h->is_uns) {
+        const uint32_t *v = (const uint32_t *)(const void *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix(v[i]);
+    } else if (h->elem_size == 4) {
+        const int32_t *v = (const int32_t *)(const void *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix((uint64_t)(int64_t)v[i]);
+    } else {
+        const uint64_t *v = (const uint64_t *)(const void *)base;
+        for (size_t i = 0; i < n; i++) out[i] = df__mix(v[i]);
+    }
+}
+
 /* The hashes of rows from..from+n-1 of one column. Integers of every width and
  * signedness hash by value, so int and int64_t keys can match. */
 static void df__hash_batch(const void *col, size_t from, size_t n, uint64_t *out)
@@ -549,47 +678,33 @@ static void df__hash_batch(const void *col, size_t from, size_t n, uint64_t *out
     const df_col_hdr *h = df__hdr(col);
     const char *base = (const char *)col + from * h->elem_size;
 
-#define DF__LOOP(expr) for (size_t i = 0; i < n; i++) out[i] = (expr); break
-
     if (h->own_ptrs) {
         const char *const *s = (const char *const *)(const void *)base;
         for (size_t i = 0; i < n; i++) {
             bool valid = (!h->valid || h->valid[from + i]) && s[i];
             out[i] = valid ? df__fnv1a(s[i], strlen(s[i])) : DF__NULL_HASH;
         }
+    } else if (h->is_flt && h->elem_size == 8) {
+        const double *v = (const double *)(const void *)base;
+        for (size_t i = 0; i < n; i++)
+            out[i] = df__float_hash(v[i]);
     } else if (h->is_flt) {
-        if (h->elem_size == 8) {
-            for (size_t i = 0; i < n; i++)
-                out[i] = df__float_hash(((const double *)(const void *)base)[i]);
-        } else {
-            for (size_t i = 0; i < n; i++)
-                out[i] = df__float_hash((double)((const float *)(const void *)base)[i]);
-        }
+        const float *v = (const float *)(const void *)base;
+        for (size_t i = 0; i < n; i++)
+            out[i] = df__float_hash((double)v[i]);
     } else if (df__key_is_int(h)) {
-        switch (h->elem_size) {
-        case 1:
-            if (h->is_uns) { DF__LOOP(df__mix(((const uint8_t *)base)[i])); }
-            else           { DF__LOOP(df__mix((uint64_t)(int64_t)((const int8_t *)base)[i])); }
-        case 2:
-            if (h->is_uns) { DF__LOOP(df__mix(((const uint16_t *)(const void *)base)[i])); }
-            else           { DF__LOOP(df__mix((uint64_t)(int64_t)((const int16_t *)(const void *)base)[i])); }
-        case 4:
-            if (h->is_uns) { DF__LOOP(df__mix(((const uint32_t *)(const void *)base)[i])); }
-            else           { DF__LOOP(df__mix((uint64_t)(int64_t)((const int32_t *)(const void *)base)[i])); }
-        default:
-            DF__LOOP(df__mix(((const uint64_t *)(const void *)base)[i]));
-        }
+        df__hash_ints(h, base, n, out);
     } else {
         for (size_t i = 0; i < n; i++)
             out[i] = df__fnv1a(base + i * h->elem_size, h->elem_size);
     }
-#undef DF__LOOP
 
-    if (h->valid) {
-        for (size_t i = 0; i < n; i++) {
-            if (!h->valid[from + i])
-                out[i] = DF__NULL_HASH;
-        }
+    if (!h->valid)
+        return;
+
+    for (size_t i = 0; i < n; i++) {
+        if (!h->valid[from + i])
+            out[i] = DF__NULL_HASH;
     }
 }
 
@@ -626,11 +741,56 @@ static bool df__key_eq(const void *ca, size_t ra, const void *cb, size_t rb)
     return memcmp(pa, pb, ha->elem_size) == 0;
 }
 
+/* Smallest power of two >= n (at least DF__HASH_MIN_CAP), or 0 on overflow. */
 static size_t df__next_pow2(size_t n)
 {
-    size_t cap = 16;
-    while (cap < n) cap *= 2;
+    if (n > (SIZE_MAX >> 1) + 1)
+        return 0;
+
+    size_t cap = DF__HASH_MIN_CAP;
+    while (cap < n)
+        cap *= 2;
     return cap;
+}
+
+static void df__gather_fixed(void *dst, const void *src, size_t esz,
+                             const size_t *indices, size_t count)
+{
+    if (esz == 8) {
+        const uint64_t *in = (const uint64_t *)src;
+        uint64_t *out = (uint64_t *)dst;
+        for (size_t i = 0; i < count; i++)
+            out[i] = indices[i] == SIZE_MAX ? 0 : in[indices[i]];
+        return;
+    }
+    if (esz == 4) {
+        const uint32_t *in = (const uint32_t *)src;
+        uint32_t *out = (uint32_t *)dst;
+        for (size_t i = 0; i < count; i++)
+            out[i] = indices[i] == SIZE_MAX ? 0 : in[indices[i]];
+        return;
+    }
+    if (esz == 2) {
+        const uint16_t *in = (const uint16_t *)src;
+        uint16_t *out = (uint16_t *)dst;
+        for (size_t i = 0; i < count; i++)
+            out[i] = indices[i] == SIZE_MAX ? 0 : in[indices[i]];
+        return;
+    }
+    if (esz == 1) {
+        const uint8_t *in = (const uint8_t *)src;
+        uint8_t *out = (uint8_t *)dst;
+        for (size_t i = 0; i < count; i++)
+            out[i] = indices[i] == SIZE_MAX ? 0 : in[indices[i]];
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        char *out = (char *)dst + i * esz;
+        if (indices[i] == SIZE_MAX)
+            memset(out, 0, esz);
+        else
+            memcpy(out, (const char *)src + indices[i] * esz, esz);
+    }
 }
 
 /* A new column with the rows of src listed in indices; SIZE_MAX gives a null. */
@@ -660,14 +820,6 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
         dh->valid_cap = dh->cap;
     }
 
-#define DF__COPY(T)                                              \
-    do {                                                         \
-        const T *in = (const T *)src;                            \
-        T *out = (T *)dst;                                       \
-        for (size_t i = 0; i < count; i++)                       \
-            out[i] = indices[i] == SIZE_MAX ? (T)0 : in[indices[i]]; \
-    } while (0)
-
     if (sh->own_ptrs) {
         char *const *in = (char *const *)src;
         char **out = (char **)dst;
@@ -676,24 +828,9 @@ static void *df__gather_col(const void *src, const size_t *indices, size_t count
             bool null = r == SIZE_MAX || (sh->valid && !sh->valid[r]);
             out[i] = null ? NULL : df__str_retain(in[r]);
         }
-    } else if (esz == 8) {
-        DF__COPY(uint64_t);
-    } else if (esz == 4) {
-        DF__COPY(uint32_t);
-    } else if (esz == 2) {
-        DF__COPY(uint16_t);
-    } else if (esz == 1) {
-        DF__COPY(uint8_t);
     } else {
-        for (size_t i = 0; i < count; i++) {
-            char *out = (char *)dst + i * esz;
-            if (indices[i] == SIZE_MAX)
-                memset(out, 0, esz);
-            else
-                memcpy(out, (const char *)src + indices[i] * esz, esz);
-        }
+        df__gather_fixed(dst, src, esz, indices, count);
     }
-#undef DF__COPY
 
     if (nulls) {
         for (size_t i = 0; i < count; i++) {
@@ -776,6 +913,9 @@ typedef struct {
 
 static df__slot *df__slots_new(size_t cap)
 {
+    if (cap == 0 || cap > SIZE_MAX / sizeof(df__slot))
+        return NULL;
+
     df__slot *s = (df__slot *)DF_MALLOC(cap * sizeof(df__slot));
     if (s) {
         for (size_t i = 0; i < cap; i++)
@@ -786,6 +926,9 @@ static df__slot *df__slots_new(size_t cap)
 
 static bool df__slots_grow(df__slot **slots, size_t *cap)
 {
+    if (*cap > SIZE_MAX / 2)
+        return false;
+
     size_t bigger = *cap * 2;
     df__slot *next = df__slots_new(bigger);
     if (!next)
@@ -806,14 +949,47 @@ static bool df__slots_grow(df__slot **slots, size_t *cap)
     return true;
 }
 
+typedef struct {
+    df__slot *slots;
+    size_t    cap;
+    size_t    ngroups;
+} df__group_ht;
+
+static bool df__group_insert(df__group_ht *ht, void *const *keys, size_t nkeys,
+                             const uint64_t *plain, size_t row, uint64_t hash,
+                             size_t *row_gid, size_t *rep_row)
+{
+    size_t pos = (size_t)hash & (ht->cap - 1);
+    for (;;) {
+        size_t gid = ht->slots[pos].gid;
+        if (gid == SIZE_MAX) {
+            gid = ht->ngroups++;
+            ht->slots[pos].gid = gid;
+            ht->slots[pos].hash = hash;
+            rep_row[gid] = row;
+            row_gid[row] = gid;
+            if (ht->ngroups > ht->cap / 2)
+                return df__slots_grow(&ht->slots, &ht->cap);
+            return true;
+        }
+        bool match = ht->slots[pos].hash == hash
+                  && (plain ? plain[rep_row[gid]] == plain[row]
+                            : df__keys_eq(keys, rep_row[gid], keys, row, nkeys));
+        if (match) {
+            row_gid[row] = gid;
+            return true;
+        }
+        pos = (pos + 1) & (ht->cap - 1);
+    }
+}
+
 /* Give every row its group number. Groups are numbered in order of first
  * appearance, and rep_row[g] is the first row of group g. */
 static bool df__group_rows(void *const *keys, size_t nkeys, size_t nrows,
                            size_t *row_gid, size_t *rep_row, size_t *out_ngroups)
 {
-    size_t cap = 1024, ngroups = 0;
-    df__slot *slots = df__slots_new(cap);
-    if (!slots)
+    df__group_ht ht = { df__slots_new(DF__GROUP_INIT_CAP), DF__GROUP_INIT_CAP, 0 };
+    if (!ht.slots)
         return false;
 
     const uint64_t *plain = df__plain_key(keys, nkeys);
@@ -824,37 +1000,16 @@ static bool df__group_rows(void *const *keys, size_t nkeys, size_t nrows,
         df__keys_hash_batch(keys, nkeys, from, n, hashes);
 
         for (size_t i = 0; i < n; i++) {
-            size_t row = from + i;
-            uint64_t hash = hashes[i];
-            size_t pos = (size_t)hash & (cap - 1);
-
-            for (;;) {
-                size_t gid = slots[pos].gid;
-                if (gid == SIZE_MAX) {
-                    gid = ngroups++;
-                    slots[pos].gid = gid;
-                    slots[pos].hash = hash;
-                    rep_row[gid] = row;
-                    row_gid[row] = gid;
-                    if (ngroups * 2 > cap && !df__slots_grow(&slots, &cap)) {
-                        DF_FREE(slots);
-                        return false;
-                    }
-                    break;
-                }
-                if (slots[pos].hash == hash
-                    && (plain ? plain[rep_row[gid]] == plain[row]
-                              : df__keys_eq(keys, rep_row[gid], keys, row, nkeys))) {
-                    row_gid[row] = gid;
-                    break;
-                }
-                pos = (pos + 1) & (cap - 1);
+            if (!df__group_insert(&ht, keys, nkeys, plain, from + i, hashes[i],
+                                  row_gid, rep_row)) {
+                DF_FREE(ht.slots);
+                return false;
             }
         }
     }
 
-    DF_FREE(slots);
-    *out_ngroups = ngroups;
+    DF_FREE(ht.slots);
+    *out_ngroups = ht.ngroups;
     return true;
 }
 
@@ -1116,7 +1271,8 @@ static bool df__group_validate(const df_t *df, const char *const *keys, size_t n
         bool adds = aggs[a].op == DF_AGG_SUM || aggs[a].op == DF_AGG_SUM_INT
                  || aggs[a].op == DF_AGG_MEAN || aggs[a].op == DF_AGG_MEDIAN;
         if (adds && df__hdr(df->cols[ci])->time_kind) {
-            df__set_error("group by: cannot take a sum, mean or median of date column '%s'", aggs[a].col);
+            df__set_error("group by: cannot take a sum, mean or median of date column '%s'",
+                          aggs[a].col);
             return false;
         }
         if (df__agg_is_int(aggs[a].op) && !df__col_is_int(df->cols[ci])) {
@@ -1155,8 +1311,10 @@ DF_API df_t *df__summarize(const df_t *df, const char *const *keys,
     }
 
     if (ngroups > 0) {
+        if (ngroups > SIZE_MAX / naggs)
+            goto done;
         accs = (df__acc *)DF_CALLOC(ngroups * naggs, sizeof(df__acc));
-        if (!accs) 
+        if (!accs)
             goto done;
     }
 
@@ -1243,9 +1401,9 @@ typedef struct {
 
 static bool df__pairs_grow(df__pairs *p, size_t need)
 {
-    size_t cap = p->cap ? p->cap : 64;
-    while (cap < need)
-        cap *= 2;
+    size_t cap = df__grow_cap(p->cap, need, DF__PAIRS_INIT_CAP);
+    if (cap > SIZE_MAX / sizeof(size_t))
+        return false;
 
     size_t *l = (size_t *)DF_REALLOC(p->l, cap * sizeof(size_t));
     if (!l)
@@ -1278,6 +1436,45 @@ typedef struct {
     size_t  mask;
 } df__table;
 
+typedef struct {
+    void *const    *lkeys;
+    void *const    *rkeys;
+    size_t          nkeys;
+    const uint64_t *lplain;
+    const uint64_t *rplain;
+    bool            plain;
+    df_join_how     how;
+} df__probe_ctx;
+
+static bool df__join_probe_row(const df__probe_ctx *ctx, const df__table *t,
+                               size_t l, uint64_t hash, df__pairs *out)
+{
+    bool matched = false;
+    bool only_ask = ctx->how == DF_JOIN_SEMI || ctx->how == DF_JOIN_ANTI;
+
+    if (!df__keys_have_null(ctx->lkeys, ctx->nkeys, l)) {
+        size_t bucket = (size_t)hash & t->mask;
+        for (size_t r = t->head[bucket]; r != SIZE_MAX; r = t->next_row[r]) {
+            bool eq = ctx->plain
+                ? ctx->lplain[l] == ctx->rplain[r]
+                : df__keys_eq(ctx->lkeys, l, ctx->rkeys, r, ctx->nkeys);
+            if (!eq)
+                continue;
+            matched = true;
+            if (only_ask)
+                break;                       /* one match is enough */
+            if (!df__pairs_add(out, l, r))
+                return false;
+        }
+    }
+
+    bool keep = ctx->how == DF_JOIN_SEMI ? matched
+              : (ctx->how == DF_JOIN_LEFT || ctx->how == DF_JOIN_ANTI) && !matched;
+    if (keep && !df__pairs_add(out, l, SIZE_MAX))
+        return false;
+    return true;
+}
+
 static bool df__join_probe(void *const *lkeys, void *const *rkeys, size_t nkeys, size_t lnrows,
                            const df__table *t, df_join_how how, df__pairs *out)
 {
@@ -1285,6 +1482,7 @@ static bool df__join_probe(void *const *lkeys, void *const *rkeys, size_t nkeys,
     const uint64_t *rplain = df__plain_key(rkeys, nkeys);
     /* Equal bits mean equal values only if both sides are signed, or both unsigned. */
     bool plain = lplain && rplain && df__hdr(lkeys[0])->is_uns == df__hdr(rkeys[0])->is_uns;
+    df__probe_ctx ctx = { lkeys, rkeys, nkeys, lplain, rplain, plain, how };
     uint64_t hashes[DF__BATCH];
 
     for (size_t from = 0; from < lnrows; from += DF__BATCH) {
@@ -1292,25 +1490,7 @@ static bool df__join_probe(void *const *lkeys, void *const *rkeys, size_t nkeys,
         df__keys_hash_batch(lkeys, nkeys, from, n, hashes);
 
         for (size_t i = 0; i < n; i++) {
-            size_t l = from + i;
-            bool matched = false;
-            bool only_ask = how == DF_JOIN_SEMI || how == DF_JOIN_ANTI;
-            if (!df__keys_have_null(lkeys, nkeys, l)) {
-                size_t b = (size_t)hashes[i] & t->mask;
-                for (size_t r = t->head[b]; r != SIZE_MAX; r = t->next_row[r]) {
-                    if (plain ? lplain[l] != rplain[r]
-                              : !df__keys_eq(lkeys, l, rkeys, r, nkeys))
-                        continue;
-                    matched = true;
-                    if (only_ask)
-                        break;                       /* one match is enough */
-                    if (!df__pairs_add(out, l, r))
-                        return false;
-                }
-            }
-            bool keep = how == DF_JOIN_SEMI ? matched
-                      : (how == DF_JOIN_LEFT || how == DF_JOIN_ANTI) && !matched;
-            if (keep && !df__pairs_add(out, l, SIZE_MAX))
+            if (!df__join_probe_row(&ctx, t, from + i, hashes[i], out))
                 return false;
         }
     }
@@ -1363,6 +1543,24 @@ static bool df__pairs_add_unmatched(df__pairs *p, size_t rnrows)
     return ok;
 }
 
+static bool df__join_copy_int_key(char *to, const df_col_hdr *h,
+                                  const char *from, const df_col_hdr *rh)
+{
+    bool neg = !rh->is_uns && df__load_i64(from, rh->elem_size) < 0;
+    uint64_t v = rh->is_uns ? df__load_u64(from, rh->elem_size)
+                            : (uint64_t)df__load_i64(from, rh->elem_size);
+    unsigned bits = (unsigned)h->elem_size * 8 - (h->is_uns ? 0 : 1);
+    uint64_t max = h->type == DF_T_BOOL ? 1 : bits >= 64 ? UINT64_MAX : (1ULL << bits) - 1;
+    bool fits = neg ? !h->is_uns && (int64_t)v >= -(int64_t)max - 1 : v <= max;
+    if (!fits) {
+        df__set_error("df_join: a right key does not fit the type of column '%s'",
+                      h->name ? h->name : "");
+        return false;
+    }
+    memcpy(to, &v, h->elem_size);   /* the low bytes (little-endian) */
+    return true;
+}
+
 /* In a right or outer join, a row with no left side takes its key from the
  * right. The two key columns can be integers of different widths. */
 static bool df__join_fill_key(void *key, const void *rkey, const df__pairs *p)
@@ -1384,23 +1582,13 @@ static bool df__join_fill_key(void *key, const void *rkey, const df__pairs *p)
             *(char **)to = df__str_retain(*(char *const *)from);
         } else if (same) {
             memcpy(to, from, h->elem_size);
-        } else {
-            bool neg = !rh->is_uns && df__load_i64(from, rh->elem_size) < 0;
-            uint64_t v = rh->is_uns ? df__load_u64(from, rh->elem_size)
-                                    : (uint64_t)df__load_i64(from, rh->elem_size);
-            unsigned bits = (unsigned)h->elem_size * 8 - (h->is_uns ? 0 : 1);
-            uint64_t max = h->type == DF_T_BOOL ? 1 : bits >= 64 ? UINT64_MAX : (1ULL << bits) - 1;
-            bool fits = neg ? !h->is_uns && (int64_t)v >= -(int64_t)max - 1 : v <= max;
-            if (!fits) {
-                df__set_error("df_join: a right key does not fit the type of column '%s'",
-                              h->name ? h->name : "");
-                return false;
-            }
-            memcpy(to, &v, h->elem_size);   /* the low bytes (little-endian) */
+        } else if (!df__join_copy_int_key(to, h, from, rh)) {
+            return false;
         }
 
         h->valid[i] = 1;
-        h->null_count--;
+        if (h->null_count > 0)
+            h->null_count--;
     }
     return true;
 }
@@ -1434,6 +1622,56 @@ static char *df__join_right_name(void *const *done, size_t ndone, const char *rn
     return s;
 }
 
+static bool df__join_resolve_keys(const df_t *left, const df_t *right,
+                                  const char *const *keys, size_t nkeys,
+                                  void **lkeys, void **rkeys, bool *is_key)
+{
+    for (size_t i = 0; i < nkeys; i++) {
+        size_t li = df__agg_find_col(left, keys[i]);
+        size_t ri = df__agg_find_col(right, keys[i]);
+        if (li == SIZE_MAX || ri == SIZE_MAX) {
+            df__set_error("df_join: both dataframes need a column '%s'", keys[i]);
+            return false;
+        }
+        if (is_key[ri]) {
+            df__set_error("df_join: duplicate key '%s'", keys[i]);
+            return false;
+        }
+
+        const df_col_hdr *lh = df__hdr(left->cols[li]);
+        const df_col_hdr *rh = df__hdr(right->cols[ri]);
+        if (!lh->time_kind != !rh->time_kind) {
+            df__set_error("df_join: key '%s' is a date on one side only", keys[i]);
+            return false;
+        }
+
+        bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
+        if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
+            df__set_error("df_join: key '%s' has a different type on each side", keys[i]);
+            return false;
+        }
+
+        lkeys[i] = left->cols[li];
+        rkeys[i] = right->cols[ri];
+        is_key[ri] = true;
+    }
+    return true;
+}
+
+static bool df__join_fill_left_key(void *out_col, const void *left_col,
+                                   void *const *lkeys, void *const *rkeys, size_t nkeys,
+                                   const df__pairs *pairs)
+{
+    if (!df__hdr(out_col)->valid)
+        return true;
+
+    for (size_t i = 0; i < nkeys; i++) {
+        if (lkeys[i] == left_col)
+            return df__join_fill_key(out_col, rkeys[i], pairs);
+    }
+    return true;
+}
+
 DF_API df_t *df__join_on(const df_t *left, const df_t *right,
                          const char *const *keys, df_join_how how)
 {
@@ -1452,7 +1690,15 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
     bool swapped = how == DF_JOIN_RIGHT;
     bool left_only = how == DF_JOIN_SEMI || how == DF_JOIN_ANTI;
     size_t rnrows = df_nrows(swapped ? left : right);        /* the rows in the table */
+    if (rnrows > SIZE_MAX / 2 || left->ncols > SIZE_MAX - right->ncols) {
+        df__set_error("out of memory");
+        return NULL;
+    }
     size_t ht_cap = df__next_pow2(rnrows * 2);
+    if (ht_cap == 0 || ht_cap > SIZE_MAX / sizeof(size_t)) {
+        df__set_error("out of memory");
+        return NULL;
+    }
     size_t out_cols = left->ncols + right->ncols;
 
     void  **lkeys    = (void **)DF_MALLOC(nkeys * sizeof(void *));
@@ -1468,35 +1714,8 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
     if (!lkeys || !rkeys || !is_key || !head || (rnrows && !next_row) || !out)
         goto done;
 
-    for (size_t i = 0; i < nkeys; i++) {
-        size_t li = df__agg_find_col(left, keys[i]);
-        size_t ri = df__agg_find_col(right, keys[i]);
-        if (li == SIZE_MAX || ri == SIZE_MAX) {
-            df__set_error("df_join: both dataframes need a column '%s'", keys[i]);
-            goto done;
-        }
-        if (is_key[ri]) {
-            df__set_error("df_join: duplicate key '%s'", keys[i]);
-            goto done;
-        }
-
-        const df_col_hdr *lh = df__hdr(left->cols[li]);
-        const df_col_hdr *rh = df__hdr(right->cols[ri]);
-        if (!lh->time_kind != !rh->time_kind) {
-            df__set_error("df_join: key '%s' is a date on one side only", keys[i]);
-            goto done;
-        }
-
-        bool same = lh->type == rh->type && lh->elem_size == rh->elem_size;
-        if (!same && !(df__key_is_int(lh) && df__key_is_int(rh))) {
-            df__set_error("df_join: key '%s' has a different type on each side", keys[i]);
-            goto done;
-        }
-
-        lkeys[i] = left->cols[li];
-        rkeys[i] = right->cols[ri];
-        is_key[ri] = true;
-    }
+    if (!df__join_resolve_keys(left, right, keys, nkeys, lkeys, rkeys, is_key))
+        goto done;
 
     df__table table = { head, next_row, ht_cap - 1 };
     void **built = swapped ? lkeys : rkeys, **probed = swapped ? rkeys : lkeys;
@@ -1513,30 +1732,27 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
     }
 
     size_t nout = pairs.len;
+    bool fill_keys = how == DF_JOIN_RIGHT || how == DF_JOIN_OUTER;
 
     for (size_t c = 0; c < left->ncols; c++) {
         out[k] = df__gather_col(left->cols[c], pairs.l, nout, NULL);
-        if (!out[k++]) goto done;
-
-        if (how != DF_JOIN_RIGHT && how != DF_JOIN_OUTER)
-            continue;
-        for (size_t i = 0; i < nkeys; i++) {
-            if (lkeys[i] == left->cols[c]) {
-                if (df__hdr(out[k - 1])->valid
-                    && !df__join_fill_key(out[k - 1], rkeys[i], &pairs))
-                    goto done;
-                break;
-            }
-        }
+        if (!out[k++])
+            goto done;
+        if (fill_keys
+            && !df__join_fill_left_key(out[k - 1], left->cols[c], lkeys, rkeys, nkeys, &pairs))
+            goto done;
     }
 
     for (size_t c = 0; !left_only && c < right->ncols; c++) {
-        if (is_key[c]) continue;
+        if (is_key[c])
+            continue;
         char *rname = df__join_right_name(out, k, df_col_name(right->cols[c]));
-        if (!rname) goto done;
+        if (!rname)
+            goto done;
         out[k] = df__gather_col(right->cols[c], pairs.r, nout, rname);
         DF_FREE(rname);
-        if (!out[k++]) goto done;
+        if (!out[k++])
+            goto done;
     }
 
     res = df__from_cols(out, k);   /* frees the columns on failure */
@@ -1544,7 +1760,8 @@ DF_API df_t *df__join_on(const df_t *left, const df_t *right,
     out = NULL;
 
 done:
-    for (size_t i = 0; out && i < out_cols; i++) df__col_free(out[i]);
+    for (size_t i = 0; out && i < out_cols; i++)
+        df__col_free(out[i]);
     DF_FREE(out);
     DF_FREE(pairs.l); DF_FREE(pairs.r);
     DF_FREE(next_row); DF_FREE(head);

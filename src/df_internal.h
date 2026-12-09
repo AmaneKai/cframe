@@ -92,6 +92,17 @@ typedef struct {
     bool   off;     /* too many different strings: not worth the memory */
 } df__pool;
 
+static inline size_t df__grow_cap(size_t cap, size_t needed, size_t initial_cap)
+{
+    size_t next = cap ? cap : initial_cap;
+    while (next < needed) {
+        if (next > SIZE_MAX / 2)
+            return needed;
+        next *= 2;
+    }
+    return next;
+}
+
 static inline bool df__is_int_size(size_t esz)
 {
     return esz == 1 || esz == 2 || esz == 4 || esz == 8;

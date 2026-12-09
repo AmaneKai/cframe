@@ -123,6 +123,9 @@ static void *df__thread_main(void *arg)
 
 DF__PRIV void df__parallel(size_t ntasks, size_t workers, df__task_fn fn, void *ctx)
 {
+    if (!fn || ntasks == 0)
+        return;
+
     if (workers > ntasks) workers = ntasks;
     if (workers > DF__MAX_WORKERS) workers = DF__MAX_WORKERS;
 

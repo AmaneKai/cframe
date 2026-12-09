@@ -92,7 +92,7 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
     }
 
     if (h->is_flt) {
-        double v = (h->elem_size == 8) ? *(const double *)p : (double)*(const float *)p;
+        double v = df__load_f64(p, h->elem_size);
         double mag = v < 0 ? -v : v;
         if (o->float_decimals) {
             df__format_fixed(num_buf, cap, v, o->float_decimals, o->thousands_sep);
@@ -106,24 +106,16 @@ static const char *df__cell_str(const void *col, size_t r, char *num_buf, size_t
         return num_buf;
     }
 
-    if (h->type != DF_T_OTHER && h->is_uns &&
-        (h->elem_size == 8 || h->elem_size == 4 || h->elem_size == 2 || h->elem_size == 1)) {
-        uint64_t v = (h->elem_size == 8) ? *(const uint64_t *)p :
-                     (h->elem_size == 4) ? *(const uint32_t *)p :
-                     (h->elem_size == 2) ? *(const uint16_t *)p :
-                                           *(const uint8_t  *)p;
+    if (h->type != DF_T_OTHER && h->is_uns && df__is_int_size(h->elem_size)) {
+        uint64_t v = df__load_u64(p, h->elem_size);
         snprintf(num_buf, cap, "%llu", (unsigned long long)v);
         if (h->type != DF_T_BOOL)
             df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
     }
 
-    if (h->type != DF_T_OTHER &&
-        (h->elem_size == 8 || h->elem_size == 4 || h->elem_size == 2 || h->elem_size == 1)) {
-        int64_t v = (h->elem_size == 8) ? *(const int64_t *)p :
-                    (h->elem_size == 4) ? *(const int32_t *)p :
-                    (h->elem_size == 2) ? *(const int16_t *)p :
-                                          *(const int8_t  *)p;
+    if (h->type != DF_T_OTHER && df__is_int_size(h->elem_size)) {
+        int64_t v = df__load_i64(p, h->elem_size);
         snprintf(num_buf, cap, "%lld", (long long)v);
         df__group_digits(num_buf, cap, o->thousands_sep);
         return num_buf;
@@ -196,8 +188,10 @@ DF_API void df_print_with(const df_t *df, df_print_opts opts)
 
     df__sep(m, df->ncols);
     putchar('|');
-    for (size_t c = 0; c < df->ncols; c++)
-        df__print_cell(df_col_name(df->cols[c]) ? df_col_name(df->cols[c]) : "", m[c].width, m[c].right);
+    for (size_t c = 0; c < df->ncols; c++) {
+        const char *name = df_col_name(df->cols[c]);
+        df__print_cell(name ? name : "", m[c].width, m[c].right);
+    }
     putchar('\n');
     df__sep(m, df->ncols);
 

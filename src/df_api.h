@@ -292,7 +292,7 @@ typedef struct {
     const char *const     *na_values;    /* DF_COLS(...): replaces the default words */
     bool                   skip_space;   /* ignore spaces before a field */
     bool                   infer_quoted; /* find number types in quoted fields too */
-    bool                   drop_fraction;/* accept more than 6 decimals of a second, and drop them */
+    bool                   drop_fraction;/* drop fractional digits beyond 6 decimals */
     const df_cond         *where;        /* DF_WHERE(...): keep only rows that pass */
     bool                   bad_as_null;  /* a value that does not fit its given type is null */
 } df_csv_opts;
@@ -543,7 +543,8 @@ DF_API bool   df_shrink(df_t *df);
         df__text _df_text = { NULL, 0 }; \
         bool _df_ok = df_ok(_df_d); \
         size_t _df_n = df_nrows(_df_d); \
-        char **_df_new = _df_ok ? (char **)df__col_reserve(_df_n, sizeof(char *), DF_T_STR) : NULL; \
+        char **_df_new = _df_ok \
+            ? (char **)df__col_reserve(_df_n, sizeof(char *), DF_T_STR) : NULL; \
         _df_ok = _df_ok && (_df_n == 0 || _df_new != NULL); \
         for (size_t i = 0; _df_ok && i < _df_n; i++) { \
             if (cond) \
@@ -824,14 +825,16 @@ DF_API void  *df__col_grow(void *col, size_t needed, size_t elem_size);
 DF_API void  *df__col_reserve(size_t n, size_t elem_size, df_type type);
 DF_API void  *df__col_push_null(void *col, size_t elem_size);
 DF_API char **df__col_push_str(char **col, const char *s);
-DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, df_type type, bool is_flt, bool is_uns);
+DF_API bool   df__col_prepare(void *col_ptr, size_t elem_size, df_type type,
+                              bool is_flt, bool is_uns);
 DF_API bool   df__col_push_null_ptr(void *col_ptr, size_t elem_size, df_type type,
                                     bool is_flt, bool is_uns);
 DF_API bool   df__col_commit(void *col, bool is_str, const char *val_text);
 DF_API void   df__col_free(void *col);
 DF_API void   df__col_release(void *col_ptr);
 DF_API void  *df__make_series(const char *name, const char *vals_text, const void *vals,
-                              size_t n, size_t esz, df_type type, bool is_str, bool is_flt, bool is_uns);
+                              size_t n, size_t esz, df_type type,
+                              bool is_str, bool is_flt, bool is_uns);
 
 /* Dataframes */
 DF_API bool   df__add_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
@@ -883,7 +886,8 @@ DF_API int    df__time_second(df_datetime t);
 DF_API int    df__time_micro(df_datetime t);
 
 /* Replace a column */
-DF_API bool   df__replace_col(df_t *df, const char *name, void *col, size_t elem_size, df_type type);
+DF_API bool   df__replace_col(df_t *df, const char *name, void *col,
+                              size_t elem_size, df_type type);
 
 /* Group and join */
 DF_API bool   df__groupby(df_t *df, const char *key_col, const df_agg *aggs, size_t naggs);

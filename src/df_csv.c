@@ -8,6 +8,13 @@
 
 /* Column kinds. They are the df_csv_type values; AUTO also means "no value yet". */
 
+enum {
+    DF__CSV_BUF_INIT   = 64,
+    DF__CSV_SMALL_COPY = 16,
+    DF__CSV_LINE_BLOCK = 255,
+    DF__CSV_OUT_BUF    = 65536,
+};
+
 typedef struct {
     char  *data;
     size_t len;
@@ -16,8 +23,11 @@ typedef struct {
 
 static bool df__csv_putc(df__csv_buf *b, char ch)
 {
-    if (b->len + 2 > b->cap) {
-        size_t next = b->cap ? b->cap * 2 : 64;
+    if (b->len > SIZE_MAX - 2)
+        return false;
+    size_t need = b->len + 2;
+    if (need > b->cap) {
+        size_t next = df__grow_cap(b->cap, need, DF__CSV_BUF_INIT);
         char *p = (char *)DF_REALLOC(b->data, next);
         if (!p) return false;
         b->data = p;
@@ -30,16 +40,17 @@ static bool df__csv_putc(df__csv_buf *b, char ch)
 
 static bool df__csv_append(df__csv_buf *b, const char *s, size_t n)
 {
-    if (b->len + n + 1 > b->cap) {
-        size_t next = b->cap ? b->cap : 64;
-        while (next < b->len + n + 1)
-            next *= 2;
+    if (n > SIZE_MAX - 1 || b->len > SIZE_MAX - 1 - n)
+        return false;
+    size_t need = b->len + n + 1;
+    if (need > b->cap) {
+        size_t next = df__grow_cap(b->cap, need, DF__CSV_BUF_INIT);
         char *p = (char *)DF_REALLOC(b->data, next);
         if (!p) return false;
         b->data = p;
         b->cap  = next;
     }
-    if (n <= 16) {
+    if (n <= DF__CSV_SMALL_COPY) {
         for (size_t i = 0; i < n; i++)
             b->data[b->len + i] = s[i];
     } else {
@@ -54,9 +65,9 @@ static bool df__csv_reset(df__csv_buf *b)
 {
     b->len = 0;
     if (!b->data) {
-        b->data = (char *)DF_MALLOC(64);
+        b->data = (char *)DF_MALLOC(DF__CSV_BUF_INIT);
         if (!b->data) return false;
-        b->cap = 64;
+        b->cap = DF__CSV_BUF_INIT;
     }
     b->data[0] = '\0';
     return true;
@@ -71,6 +82,70 @@ static void df__eat_eol(df__src *s)
 {
     if (df__peek(s) == '\r') s->p++;
     if (df__peek(s) == '\n') s->p++;
+}
+
+static bool df__csv_read_quoted(df__src *s, df__csv_buf *out, char delim, bool keep,
+                                const char **why)
+{
+    s->p++;
+    for (;;) {
+        if (!df__src_fill(s)) {
+            *why = "a quote is never closed";
+            return false;
+        }
+
+        /* Copy the whole run up to the next quote at once. */
+        const char *a = s->p, *e = s->end, *q = a;
+        while (q < e && *q != '"' && *q != '\0')
+            q++;
+        if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
+            return false;
+        s->p = q;
+        if (q == e)
+            continue;
+        if (*q == '\0') {
+            *why = "the input holds a NUL byte";
+            return false;
+        }
+
+        s->p++;
+        if (df__peek(s) != '"')
+            break;
+        s->p++;
+        if (keep && !df__csv_putc(out, '"'))
+            return false;
+    }
+
+    int c = df__peek(s);
+    while (c != (unsigned char)delim && (c == ' ' || c == '\t')) {
+        s->p++;
+        c = df__peek(s);
+    }
+    if (c != (unsigned char)delim && !df__is_eol(c)) {
+        *why = "text follows a closing quote";
+        return false;
+    }
+    return true;
+}
+
+static bool df__csv_read_unquoted(df__src *s, df__csv_buf *out, char delim, bool keep,
+                                  const char **why)
+{
+    while (df__src_fill(s)) {
+        const char *a = s->p, *e = s->end, *q = a;
+        while (q < e && *q != delim && *q != '\n' && *q != '\r' && *q != '\0')
+            q++;
+        if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
+            return false;
+        s->p = q;
+        if (q < e)
+            break;
+    }
+    if (df__peek(s) == 0) {
+        *why = "the input holds a NUL byte";
+        return false;
+    }
+    return true;
 }
 
 /* Read one field. *why is set when the text is wrong; it stays NULL when memory runs out.
@@ -92,60 +167,10 @@ static bool df__csv_next(df__src *s, df__csv_buf *out, const df_csv_opts *o, boo
 
     if (c == '"') {
         *quoted = true;
-        s->p++;
-        for (;;) {
-            if (!df__src_fill(s)) {
-                *why = "a quote is never closed";
-                return false;
-            }
-
-            /* Copy the whole run up to the next quote at once. */
-            const char *a = s->p, *e = s->end, *q = a;
-            while (q < e && *q != '"' && *q != '\0')
-                q++;
-            if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
-                return false;
-            s->p = q;
-            if (q == e)
-                continue;
-            if (*q == '\0') {
-                *why = "the input holds a NUL byte";
-                return false;
-            }
-
-            s->p++;
-            if (df__peek(s) != '"')
-                break;
-            s->p++;
-            if (keep && !df__csv_putc(out, '"'))
-                return false;
-        }
-
-        for (c = df__peek(s); c != (unsigned char)delim && (c == ' ' || c == '\t'); c = df__peek(s))
-            s->p++;
-        if (c != (unsigned char)delim && !df__is_eol(c)) {
-            *why = "text follows a closing quote";
+        if (!df__csv_read_quoted(s, out, delim, keep, why))
             return false;
-        }
-    } else {
-        while (df__src_fill(s)) {
-            const char *a = s->p, *e = s->end, *q = a;
-            while (q < e) {
-                char ch = *q;
-                if (ch == delim || ch == '\n' || ch == '\r' || ch == '\0')
-                    break;
-                q++;
-            }
-            if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
-                return false;
-            s->p = q;
-            if (q < e)
-                break;
-        }
-        if (df__peek(s) == 0) {
-            *why = "the input holds a NUL byte";
-            return false;
-        }
+    } else if (!df__csv_read_unquoted(s, out, delim, keep, why)) {
+        return false;
     }
 
     if (df__peek(s) == (unsigned char)delim) {
@@ -243,6 +268,32 @@ static const double df__pow10[] = {
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
+static bool df__fast_f64_exp(const char *t, size_t n, size_t *pos, int *exp_out)
+{
+    size_t i = *pos;
+    if (i >= n || (t[i] != 'e' && t[i] != 'E'))
+        return true;
+
+    bool eneg = false;
+    if (++i < n && (t[i] == '+' || t[i] == '-'))
+        eneg = t[i++] == '-';
+    if (i >= n)
+        return false;
+
+    int exp = 0;
+    for (; i < n; i++) {
+        unsigned d = (unsigned)(unsigned char)t[i] - '0';
+        if (d > 9)
+            return false;
+        exp = exp * 10 + (int)d;
+        if (exp >= 100000)
+            return false;
+    }
+    *pos = i;
+    *exp_out = eneg ? -exp : exp;
+    return true;
+}
+
 /* The common case without strtod: at most 19 digits that fit in 2^53, and a
  * small power of ten. One rounded multiply or divide of two exact values is
  * the correctly rounded result. False means "use the slow path". */
@@ -259,51 +310,35 @@ static bool df__fast_f64(const char *t, size_t n, double *out)
     int sig = 0, frac = 0;
     bool any = false, dot = false;
     for (; i < n; i++) {
-        unsigned d = (unsigned)(unsigned char)t[i] - '0';
-        if (d <= 9) {
-            any = true;
-            if (m || d) {
-                if (++sig > 19)
-                    return false;
-                m = m * 10 + d;
-            }
-            if (dot && ++frac >= 100000)
-                return false;
-        } else if (t[i] == '.' && !dot) {
+        if (t[i] == '.' && !dot) {
             dot = true;
-        } else {
-            break;
+            continue;
         }
+        unsigned d = (unsigned)(unsigned char)t[i] - '0';
+        if (d > 9)
+            break;
+        any = true;
+        if (m || d) {
+            if (++sig > 19)
+                return false;
+            m = m * 10 + d;
+        }
+        if (dot && ++frac >= 100000)
+            return false;
     }
     if (!any)
         return false;
 
     int exp = 0;
-    if (i < n && (t[i] == 'e' || t[i] == 'E')) {
-        bool eneg = false;
-        if (++i < n && (t[i] == '+' || t[i] == '-'))
-            eneg = t[i++] == '-';
-        if (i >= n)
-            return false;
-        for (; i < n; i++) {
-            unsigned d = (unsigned)(unsigned char)t[i] - '0';
-            if (d > 9)
-                return false;
-            exp = exp * 10 + (int)d;
-            if (exp >= 100000)
-                return false;
-        }
-        exp = eneg ? -exp : exp;
-    }
-    if (i != n || m > (1ULL << 53))
+    if (!df__fast_f64_exp(t, n, &i, &exp) || i != n || m > (1ULL << 53))
         return false;
 
     int e10 = exp - frac;
-    double v = (double)m;
     if (e10 > 22 || e10 < -22)
         return false;
-    v = e10 >= 0 ? v * df__pow10[e10] : v / df__pow10[-e10];
 
+    double v = (double)m;
+    v = e10 >= 0 ? v * df__pow10[e10] : v / df__pow10[-e10];
     *out = neg ? -v : v;
     return true;
 }
@@ -322,7 +357,10 @@ static bool df__csv_parse_f64(const char *s, size_t len, double *out)
     }
 
     size_t off = (t[0] == '+' || t[0] == '-') ? 1 : 0;
-    if (off < n && (df__ci_eq(t + off, n - off, "inf") || df__ci_eq(t + off, n - off, "infinity"))) {
+    bool is_inf = off < n
+               && (df__ci_eq(t + off, n - off, "inf")
+                   || df__ci_eq(t + off, n - off, "infinity"));
+    if (is_inf) {
         if (out) *out = strtod(t, NULL);
         return true;
     }
@@ -400,6 +438,49 @@ static bool df__parse_zone(const char *z, size_t n, int64_t *offset)
     return true;
 }
 
+static bool df__parse_frac_micro(const char *t, size_t n, size_t *pos,
+                                 bool drop_fraction, unsigned *micro_out)
+{
+    size_t at = *pos;
+    if (at >= n || t[at] != '.')
+        return true;
+
+    unsigned micro = 0;
+    size_t digits = 0;
+    for (at++; at < n && isdigit((unsigned char)t[at]); at++, digits++) {
+        if (digits < 6)
+            micro = micro * 10 + (unsigned)(t[at] - '0');
+    }
+    if (digits == 0 || (digits > 6 && !drop_fraction))
+        return false;
+    for (size_t k = digits; k < 6; k++)
+        micro *= 10;
+
+    *pos = at;
+    *micro_out = micro;
+    return true;
+}
+
+static bool df__parse_time_of_day(const char *t, size_t n, bool drop_fraction,
+                                  unsigned *h, unsigned *mi, unsigned *sec,
+                                  unsigned *micro, int64_t *offset)
+{
+    if (n < 16 || (t[10] != ' ' && t[10] != 'T') || t[13] != ':'
+        || !df__digits(t + 11, 2, h) || !df__digits(t + 14, 2, mi))
+        return false;
+
+    size_t at = 16;
+    if (n >= 19 && t[16] == ':') {
+        if (!df__digits(t + 17, 2, sec))
+            return false;
+        at = 19;
+        if (!df__parse_frac_micro(t, n, &at, drop_fraction, micro))
+            return false;
+    }
+
+    return df__parse_zone(t + at, n - at, offset);
+}
+
 /* "YYYY-MM-DD", then optionally " HH:MM" or " HH:MM:SS[.ffffff]" (or "T" for the
  * space). A time can end in a zone. The result is microseconds since 1970, in
  * UTC. More than 6 decimals are an error, unless drop_fraction is set. */
@@ -414,35 +495,9 @@ static bool df__parse_time_span(const char *s, size_t len, bool drop_fraction, i
         || !df__digits(t, 4, &y) || !df__digits(t + 5, 2, &mo) || !df__digits(t + 8, 2, &d))
         return false;
 
-    size_t at = 10;
     int64_t offset = 0;
-    if (n > 10) {
-        if (n < 16 || (t[10] != ' ' && t[10] != 'T') || t[13] != ':'
-            || !df__digits(t + 11, 2, &h) || !df__digits(t + 14, 2, &mi))
-            return false;
-        at = 16;
-
-        if (n >= 19 && t[16] == ':') {
-            if (!df__digits(t + 17, 2, &sec))
-                return false;
-            at = 19;
-
-            if (at < n && t[at] == '.') {
-                size_t digits = 0;
-                for (at++; at < n && isdigit((unsigned char)t[at]); at++, digits++) {
-                    if (digits < 6)
-                        micro = micro * 10 + (unsigned)(t[at] - '0');
-                }
-                if (digits == 0 || (digits > 6 && !drop_fraction))
-                    return false;
-                for (size_t k = digits; k < 6; k++)
-                    micro *= 10;
-            }
-        }
-
-        if (!df__parse_zone(t + at, n - at, &offset))
-            return false;
-    }
+    if (n > 10 && !df__parse_time_of_day(t, n, drop_fraction, &h, &mi, &sec, &micro, &offset))
+        return false;
 
     static const unsigned char month_days[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     bool leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
@@ -565,7 +620,10 @@ DF_API int df__time_month(df_datetime t) { return (int)df__split_time(t).month; 
 DF_API int df__time_day(df_datetime t)   { return (int)df__split_time(t).day; }
 DF_API int df__time_weekday(df_datetime t) { return df__weekday_of(df__split_time(t).days); }
 DF_API int df__time_hour(df_datetime t)   { return (int)(df__split_time(t).rest / 3600000000LL); }
-DF_API int df__time_minute(df_datetime t) { return (int)(df__split_time(t).rest / 60000000LL % 60); }
+DF_API int df__time_minute(df_datetime t)
+{
+    return (int)(df__split_time(t).rest / 60000000LL % 60);
+}
 DF_API int df__time_second(df_datetime t) { return (int)(df__split_time(t).rest / 1000000 % 60); }
 DF_API int df__time_micro(df_datetime t)  { return (int)(df__split_time(t).rest % 1000000); }
 
@@ -590,7 +648,7 @@ typedef struct {
     df_write_opts o;
     char   sep;             /* the thousands separator of the current column */
     bool   quote_num;       /* delim can appear in a formatted number */
-    char   buf[65536];
+    char   buf[DF__CSV_OUT_BUF];
 } df__out;
 
 static void df__out_flush(df__out *w)
@@ -736,6 +794,33 @@ static void df__csv_put_f64(df__out *w, double v, bool is_f32)
     df__out_num(w, buf, len);
 }
 
+static void df__csv_put_grouped_num(df__out *w, const df_col_hdr *h, const char *p)
+{
+    char buf[96];
+    if (h->is_flt && !w->o.float_decimals) {
+        double v = df__load_f64(p, h->elem_size);
+        /* The exact digits, then grouped. */
+        for (int d = 15; d <= 17; d++) {
+            snprintf(buf, sizeof(buf), "%.*g", d, v);
+            if (strtod(buf, NULL) == v)
+                break;
+        }
+        df__group_digits(buf, sizeof(buf), w->sep);
+    } else if (h->is_flt) {
+        double v = df__load_f64(p, h->elem_size);
+        df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->sep);
+    } else if (h->is_uns) {
+        uint64_t u = df__load_u64(p, h->elem_size);
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+        df__group_digits(buf, sizeof(buf), w->sep);
+    } else {
+        int64_t v = df__load_i64(p, h->elem_size);
+        snprintf(buf, sizeof(buf), "%lld", (long long)v);
+        df__group_digits(buf, sizeof(buf), w->sep);
+    }
+    df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
+}
+
 static void df__csv_put_cell(df__out *w, const void *col, size_t r)
 {
     if (df_is_null(col, r))
@@ -756,26 +841,7 @@ static void df__csv_put_cell(df__out *w, const void *col, size_t r)
     } else if (h->is_flt && !w->o.float_decimals && !w->sep) {
         df__csv_put_f64(w, df__load_f64(p, h->elem_size), h->elem_size == 4);
     } else if (h->type != DF_T_BOOL && (h->is_flt || (w->sep && df__is_int_size(h->elem_size)))) {
-        char buf[96];
-        double v = h->is_flt ? df__load_f64(p, h->elem_size) : 0;
-        if (h->is_flt && !w->o.float_decimals) {
-            /* The exact digits, then grouped. */
-            for (int d = 15; d <= 17; d++) {
-                snprintf(buf, sizeof(buf), "%.*g", d, v);
-                if (strtod(buf, NULL) == v)
-                    break;
-            }
-            df__group_digits(buf, sizeof(buf), w->sep);
-        } else if (h->is_flt) {
-            df__format_fixed(buf, sizeof(buf), v, w->o.float_decimals, w->sep);
-        } else {
-            if (h->is_uns)
-                snprintf(buf, sizeof(buf), "%llu", (unsigned long long)df__load_u64(p, h->elem_size));
-            else
-                snprintf(buf, sizeof(buf), "%lld", (long long)df__load_i64(p, h->elem_size));
-            df__group_digits(buf, sizeof(buf), w->sep);
-        }
-        df__csv_put_str(w, buf, false);      /* quoted if it holds the delimiter */
+        df__csv_put_grouped_num(w, h, p);
     } else if (h->is_uns && df__is_int_size(h->elem_size)) {
         df__out_u64(w, df__load_u64(p, h->elem_size), false);
     } else if (df__is_int_size(h->elem_size)) {
@@ -1131,6 +1197,8 @@ static size_t df__csv_count_lines(df__src *s)
     while (df__src_fill(s)) {
         const char *p = s->p;
         size_t n = (size_t)(s->end - s->p);
+        if (n == 0)
+            continue;
 
         if (cr && p[0] == '\n')
             lines--;              /* the \r of this pair was counted */
@@ -1138,7 +1206,7 @@ static size_t df__csv_count_lines(df__src *s)
          * A block of 255 cannot overflow them. */
         size_t breaks = 0, pairs = 0, i = 0;
         while (i + 1 < n) {
-            size_t stop = n - 1 - i > 255 ? i + 255 : n - 1;
+            size_t stop = n - 1 - i > DF__CSV_LINE_BLOCK ? i + DF__CSV_LINE_BLOCK : n - 1;
             uint8_t b = 0, q = 0;
             for (; i < stop; i++) {
                 b = (uint8_t)(b + (uint8_t)((p[i] == '\n') | (p[i] == '\r')));
