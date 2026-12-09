@@ -1155,6 +1155,31 @@ static void df__col_keep_rows(void *col_raw, const size_t *keep, size_t n_keep)
     size_t esz = hdr->elem_size;
     size_t k = 0;
 
+    /* Plain values, with or without nulls, and nothing to release: move only the rows that stay.
+     * keep is in ascending order, so a row never moves onto one not yet moved. */
+    if (!hdr->own_ptrs) {
+        size_t nulls = 0;
+        for (; k < n_keep; k++) {
+            size_t from = keep[k];
+            if (from != k) {
+                if (esz == 8)
+                    memcpy(col + k * 8, col + from * 8, 8);
+                else if (esz == 4)
+                    memcpy(col + k * 4, col + from * 4, 4);
+                else
+                    memmove(col + k * esz, col + from * esz, esz);
+            }
+            if (hdr->valid) {
+                hdr->valid[k] = hdr->valid[from];
+                nulls += !hdr->valid[k];
+            }
+        }
+        if (hdr->valid)
+            hdr->null_count = nulls;
+        hdr->len = n_keep;
+        return;
+    }
+
     for (size_t row = 0; row < hdr->len; row++) {
         if (k < n_keep && keep[k] == row) {
             if (k != row)

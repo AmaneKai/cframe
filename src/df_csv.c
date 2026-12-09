@@ -129,13 +129,32 @@ static bool df__csv_read_quoted(df__src *s, df__csv_buf *out, char delim, bool k
     return true;
 }
 
+/* The first byte in [q, e) that is delim, a line break or a NUL byte, or e. It tests eight
+ * bytes at a time for delim or any byte below 14, which covers \n, \r and NUL. A word
+ * with such a byte is then searched byte by byte. */
+static const char *df__csv_scan(const char *q, const char *e, char delim)
+{
+    const uint64_t lo = 0x0101010101010101ULL, hi = 0x8080808080808080ULL;
+    uint64_t d = lo * (unsigned char)delim;
+
+    while (q + 8 <= e) {
+        uint64_t w;
+        memcpy(&w, q, 8);
+        uint64_t a = w ^ d;
+        if ((((a - lo) & ~a) | ((w - 14 * lo) & ~w)) & hi)
+            break;
+        q += 8;
+    }
+    while (q < e && *q != delim && *q != '\n' && *q != '\r' && *q != '\0')
+        q++;
+    return q;
+}
+
 static bool df__csv_read_unquoted(df__src *s, df__csv_buf *out, char delim, bool keep,
                                   const char **why)
 {
     while (df__src_fill(s)) {
-        const char *a = s->p, *e = s->end, *q = a;
-        while (q < e && *q != delim && *q != '\n' && *q != '\r' && *q != '\0')
-            q++;
+        const char *a = s->p, *e = s->end, *q = df__csv_scan(a, e, delim);
         if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
             return false;
         s->p = q;
@@ -216,7 +235,7 @@ static bool df__csv_is_null_with(const char *s, size_t len, bool quoted,
     if (n == 0)
         return true;
 
-    if (!na_values && t[0] != 'n' && t[0] != 'N')
+    if (!na_values && ((t[0] != 'n' && t[0] != 'N') || n > 4))
         return false;
 
     if (na_values) {
@@ -1484,6 +1503,29 @@ static bool df__csv_pad_row(df__csv_pass *p, size_t c)
     return true;
 }
 
+/* Skip a field of a column nobody reads, when it is plain: no quote, no NUL byte, and it
+ * ends inside the buffer. False leaves everything as it was, for the general code. */
+static bool df__csv_skip(df__src *s, char delim, bool *eol)
+{
+    const char *q = s->p, *e = s->end;
+    if (q >= e || *q == '"')
+        return false;
+
+    q = df__csv_scan(q, e, delim);
+    if (q >= e || *q == '\0')
+        return false;
+
+    s->p = q;
+    if (*q == delim) {
+        s->p++;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
+}
+
 static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
 {
     const df_csv_opts *o = p->o;
@@ -1510,7 +1552,10 @@ static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
             bool number = plain && pc && pc->use && !pc->redo && pc->col
                        && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT);
 
-            if (!(number && df__csv_number(p->s, pc, o->delim, &eol))
+            bool unused = plain && pc && !pc->use;
+
+            if (!(unused && df__csv_skip(p->s, o->delim, &eol))
+                && !(number && df__csv_number(p->s, pc, o->delim, &eol))
                 && !df__csv_field(p, c, &eol))
                 goto fail;
             c++;

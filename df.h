@@ -2398,6 +2398,31 @@ static void df__col_keep_rows(void *col_raw, const size_t *keep, size_t n_keep)
     size_t esz = hdr->elem_size;
     size_t k = 0;
 
+    /* Plain values, with or without nulls, and nothing to release: move only the rows that stay.
+     * keep is in ascending order, so a row never moves onto one not yet moved. */
+    if (!hdr->own_ptrs) {
+        size_t nulls = 0;
+        for (; k < n_keep; k++) {
+            size_t from = keep[k];
+            if (from != k) {
+                if (esz == 8)
+                    memcpy(col + k * 8, col + from * 8, 8);
+                else if (esz == 4)
+                    memcpy(col + k * 4, col + from * 4, 4);
+                else
+                    memmove(col + k * esz, col + from * esz, esz);
+            }
+            if (hdr->valid) {
+                hdr->valid[k] = hdr->valid[from];
+                nulls += !hdr->valid[k];
+            }
+        }
+        if (hdr->valid)
+            hdr->null_count = nulls;
+        hdr->len = n_keep;
+        return;
+    }
+
     for (size_t row = 0; row < hdr->len; row++) {
         if (k < n_keep && keep[k] == row) {
             if (k != row)
@@ -4373,13 +4398,32 @@ static bool df__csv_read_quoted(df__src *s, df__csv_buf *out, char delim, bool k
     return true;
 }
 
+/* The first byte in [q, e) that is delim, a line break or a NUL byte, or e. It tests eight
+ * bytes at a time for delim or any byte below 14, which covers \n, \r and NUL. A word
+ * with such a byte is then searched byte by byte. */
+static const char *df__csv_scan(const char *q, const char *e, char delim)
+{
+    const uint64_t lo = 0x0101010101010101ULL, hi = 0x8080808080808080ULL;
+    uint64_t d = lo * (unsigned char)delim;
+
+    while (q + 8 <= e) {
+        uint64_t w;
+        memcpy(&w, q, 8);
+        uint64_t a = w ^ d;
+        if ((((a - lo) & ~a) | ((w - 14 * lo) & ~w)) & hi)
+            break;
+        q += 8;
+    }
+    while (q < e && *q != delim && *q != '\n' && *q != '\r' && *q != '\0')
+        q++;
+    return q;
+}
+
 static bool df__csv_read_unquoted(df__src *s, df__csv_buf *out, char delim, bool keep,
                                   const char **why)
 {
     while (df__src_fill(s)) {
-        const char *a = s->p, *e = s->end, *q = a;
-        while (q < e && *q != delim && *q != '\n' && *q != '\r' && *q != '\0')
-            q++;
+        const char *a = s->p, *e = s->end, *q = df__csv_scan(a, e, delim);
         if (keep && q > a && !df__csv_append(out, a, (size_t)(q - a)))
             return false;
         s->p = q;
@@ -4460,7 +4504,7 @@ static bool df__csv_is_null_with(const char *s, size_t len, bool quoted,
     if (n == 0)
         return true;
 
-    if (!na_values && t[0] != 'n' && t[0] != 'N')
+    if (!na_values && ((t[0] != 'n' && t[0] != 'N') || n > 4))
         return false;
 
     if (na_values) {
@@ -5728,6 +5772,29 @@ static bool df__csv_pad_row(df__csv_pass *p, size_t c)
     return true;
 }
 
+/* Skip a field of a column nobody reads, when it is plain: no quote, no NUL byte, and it
+ * ends inside the buffer. False leaves everything as it was, for the general code. */
+static bool df__csv_skip(df__src *s, char delim, bool *eol)
+{
+    const char *q = s->p, *e = s->end;
+    if (q >= e || *q == '"')
+        return false;
+
+    q = df__csv_scan(q, e, delim);
+    if (q >= e || *q == '\0')
+        return false;
+
+    s->p = q;
+    if (*q == delim) {
+        s->p++;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
+}
+
 static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
 {
     const df_csv_opts *o = p->o;
@@ -5754,7 +5821,10 @@ static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
             bool number = plain && pc && pc->use && !pc->redo && pc->col
                        && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT);
 
-            if (!(number && df__csv_number(p->s, pc, o->delim, &eol))
+            bool unused = plain && pc && !pc->use;
+
+            if (!(unused && df__csv_skip(p->s, o->delim, &eol))
+                && !(number && df__csv_number(p->s, pc, o->delim, &eol))
                 && !df__csv_field(p, c, &eol))
                 goto fail;
             c++;
@@ -8060,6 +8130,50 @@ static double df__sqrt(double x)
     return sub ? g / 134217728.0 : g;
 }
 
+/* A double column or an int64_t column with no nulls: a plain array, so the loops below
+ * can skip the per-row null test and the width switch. NULL for any other column. */
+static const double *df__plain_f64(const void *col)
+{
+    const df_col_hdr *h = df__hdr(col);
+    return h->is_flt && h->elem_size == sizeof(double) && h->null_count == 0
+         ? (const double *)col : NULL;
+}
+
+static const int64_t *df__plain_i64(const void *col)
+{
+    const df_col_hdr *h = df__hdr(col);
+    return !h->is_flt && !h->is_uns && h->type != DF_T_OTHER
+        && h->elem_size == sizeof(int64_t) && h->null_count == 0
+         ? (const int64_t *)col : NULL;
+}
+
+/* The sum of the numbers in a plain array, and how many there are. It adds in four
+ * separate sums, so the additions do not wait on each other. */
+static double df__sum_plain(const double *v, size_t len, size_t *count)
+{
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    size_t n = 0, r = 0;
+
+    for (; r + 4 <= len; r += 4) {
+        bool k0 = v[r] == v[r], k1 = v[r + 1] == v[r + 1];
+        bool k2 = v[r + 2] == v[r + 2], k3 = v[r + 3] == v[r + 3];
+        s0 += k0 ? v[r] : 0.0;
+        s1 += k1 ? v[r + 1] : 0.0;
+        s2 += k2 ? v[r + 2] : 0.0;
+        s3 += k3 ? v[r + 3] : 0.0;
+        n += (size_t)k0 + (size_t)k1 + (size_t)k2 + (size_t)k3;
+    }
+    for (; r < len; r++) {
+        if (v[r] == v[r]) {
+            s0 += v[r];
+            n++;
+        }
+    }
+
+    *count = n;
+    return (s0 + s1) + (s2 + s3);
+}
+
 static double df__col_sum_f64(const void *col)
 {
     if (!df__col_is_num(col))
@@ -8067,6 +8181,12 @@ static double df__col_sum_f64(const void *col)
 
     double sum = 0.0;
     size_t len = df_len(col);
+    const double *plain = df__plain_f64(col);
+    if (plain) {
+        size_t n = 0;
+        return df__sum_plain(plain, len, &n);
+    }
+
     for (size_t r = 0; r < len; r++) {
         if (df_is_null(col, r))
             continue;
@@ -8086,7 +8206,10 @@ static double df__col_mean_f64(const void *col)
 
     double sum = 0.0;
     size_t n = 0, len = df_len(col);
-    for (size_t r = 0; r < len; r++) {
+    const double *plain = df__plain_f64(col);
+    if (plain)
+        sum = df__sum_plain(plain, len, &n);
+    for (size_t r = 0; !plain && r < len; r++) {
         if (df_is_null(col, r)) 
             continue;
 
@@ -8109,6 +8232,15 @@ static double df__col_min_f64(const void *col)
     double best = 0.0;
     bool found = false;
     size_t len = df_len(col);
+    const double *plain = df__plain_f64(col);
+    for (size_t r = 0; plain && r < len; r++) {
+        if (plain[r] == plain[r] && (!found || plain[r] < best)) {
+            best = plain[r];
+            found = true;
+        }
+    }
+    if (plain)
+        return found ? best : (double)NAN;
 
     for (size_t r = 0; r < len; r++) {
         if (df_is_null(col, r)) 
@@ -8135,6 +8267,15 @@ static double df__col_max_f64(const void *col)
     double best = 0.0;
     bool found = false;
     size_t len = df_len(col);
+    const double *plain = df__plain_f64(col);
+    for (size_t r = 0; plain && r < len; r++) {
+        if (plain[r] == plain[r] && (!found || plain[r] > best)) {
+            best = plain[r];
+            found = true;
+        }
+    }
+    if (plain)
+        return found ? best : (double)NAN;
 
     for (size_t r = 0; r < len; r++) {
         if (df_is_null(col, r)) 
@@ -8151,32 +8292,6 @@ static double df__col_max_f64(const void *col)
     }
 
     return found ? best : (double)NAN;
-}
-
-static double df__col_std_f64(const void *col)
-{
-    if (!df__col_is_num(col))
-        return (double)NAN;
-
-    double mean = 0.0, m2 = 0.0;
-    size_t n = 0, len = df_len(col);
-
-    for (size_t r = 0; r < len; r++) {
-        if (df_is_null(col, r)) 
-            continue;
-
-        double v = df__col_val_f64(col, r);
-        if (v != v)
-            continue;
-        n++;
-
-        double delta = v - mean;
-        mean += delta / (double)n;
-        m2   += delta * (v - mean);
-    }
-
-    /* Sample standard deviation (divide by n - 1), as pandas and polars do. */
-    return n > 1 ? df__sqrt(m2 / (double)(n - 1)) : (double)NAN;
 }
 
 static bool df__col_is_int(const void *col)
@@ -8304,11 +8419,31 @@ typedef double (*df__f64_fn)(const void *col);
 /* The sum of no values is 0. */
 static df__int_result df__int_sum(const void *col, int64_t *out)
 {
+    const int64_t *plain = df__plain_i64(col);
+    if (plain) {
+        int64_t acc = 0;
+        for (size_t r = 0; r < df_len(col); r++) {
+            if (!df__add_i64(&acc, plain[r]))
+                return DF__INT_OVERFLOW;
+        }
+        *out = acc;
+        return DF__INT_OK;
+    }
     return df__int_fold(col, df__step_sum, true, out);
 }
 
 static df__int_result df__int_min(const void *col, int64_t *out)
 {
+    const int64_t *plain = df__plain_i64(col);
+    if (plain && df_len(col) > 0) {
+        int64_t best = plain[0];
+        for (size_t r = 1; r < df_len(col); r++) {
+            if (plain[r] < best)
+                best = plain[r];
+        }
+        *out = best;
+        return DF__INT_OK;
+    }
     if (df__hdr(col)->is_uns)
         return df__col_uns_extreme(col, true, out);
     return df__int_fold(col, df__step_min, false, out);
@@ -8316,6 +8451,16 @@ static df__int_result df__int_min(const void *col, int64_t *out)
 
 static df__int_result df__int_max(const void *col, int64_t *out)
 {
+    const int64_t *plain = df__plain_i64(col);
+    if (plain && df_len(col) > 0) {
+        int64_t best = plain[0];
+        for (size_t r = 1; r < df_len(col); r++) {
+            if (plain[r] > best)
+                best = plain[r];
+        }
+        *out = best;
+        return DF__INT_OK;
+    }
     if (df__hdr(col)->is_uns)
         return df__col_uns_extreme(col, false, out);
     return df__int_fold(col, df__step_max, false, out);
@@ -8392,8 +8537,94 @@ static inline void df__stats_push(df__stats_acc *acc, double v)
         acc->hi = v;
 }
 
-/* The same arithmetic as df_col_mean, df_col_std, df_col_min and df_col_max,
- * in one pass. */
+typedef struct {
+    size_t n;
+    double sum, lo, hi;
+} df__lane;
+
+static inline void df__lane_push(df__lane *l, double e)
+{
+    bool ok = e == e;                 /* a NaN is skipped */
+    l->n += ok;
+    l->sum += ok ? e : 0.0;
+    l->lo = e < l->lo ? e : l->lo;
+    l->hi = e > l->hi ? e : l->hi;
+}
+
+static inline void df__lane_init(df__lane *l)
+{
+    l->n = 0;
+    l->sum = 0.0;
+    l->lo = (double)INFINITY;
+    l->hi = -(double)INFINITY;
+}
+
+/* The count, the mean, the least and the greatest from four lanes. */
+static df__stats df__lanes_join(const df__lane *l)
+{
+    size_t n = l[0].n + l[1].n + l[2].n + l[3].n;
+    df__stats st = { n, (double)NAN, (double)NAN, (double)NAN, (double)NAN };
+    if (n == 0)
+        return st;
+
+    st.mean = ((l[0].sum + l[1].sum) + (l[2].sum + l[3].sum)) / (double)n;
+    st.min = l[0].lo;
+    st.max = l[0].hi;
+    for (int k = 1; k < 4; k++) {
+        st.min = l[k].lo < st.min ? l[k].lo : st.min;
+        st.max = l[k].hi > st.max ? l[k].hi : st.max;
+    }
+    return st;
+}
+
+static inline void df__square_push(double *m, double e, double mean)
+{
+    double d = e - mean;
+    *m += e == e ? d * d : 0.0;
+}
+
+/* The statistics of an array with no nulls, in two passes. The first pass takes the count,
+ * the sum, the least and the greatest; the second takes the squares around the mean. Each
+ * pass keeps four separate running values and does not divide in its loop, so the CPU
+ * does not wait on one result before it starts the next. */
+#define DF__AT(r) (valid && !valid[r] ? (double)NAN : (double)v[r])
+#define DF__STATS_FN(NAME, T) \
+static df__stats NAME(const T *v, const uint8_t *valid, size_t len) \
+{ \
+    df__lane l[4]; \
+    for (int k = 0; k < 4; k++) \
+        df__lane_init(&l[k]); \
+    size_t r = 0; \
+    for (; r + 4 <= len; r += 4) { \
+        df__lane_push(&l[0], DF__AT(r)); \
+        df__lane_push(&l[1], DF__AT(r + 1)); \
+        df__lane_push(&l[2], DF__AT(r + 2)); \
+        df__lane_push(&l[3], DF__AT(r + 3)); \
+    } \
+    for (; r < len; r++) \
+        df__lane_push(&l[0], DF__AT(r)); \
+    df__stats st = df__lanes_join(l); \
+    if (st.n < 2) \
+        return st; \
+    double m0 = 0, m1 = 0, m2 = 0, m3 = 0; \
+    for (r = 0; r + 4 <= len; r += 4) { \
+        df__square_push(&m0, DF__AT(r), st.mean); \
+        df__square_push(&m1, DF__AT(r + 1), st.mean); \
+        df__square_push(&m2, DF__AT(r + 2), st.mean); \
+        df__square_push(&m3, DF__AT(r + 3), st.mean); \
+    } \
+    for (; r < len; r++) \
+        df__square_push(&m0, DF__AT(r), st.mean); \
+    st.std = df__sqrt(((m0 + m1) + (m2 + m3)) / (double)(st.n - 1)); \
+    return st; \
+}
+
+DF__STATS_FN(df__stats_f64, double)
+DF__STATS_FN(df__stats_i64, int64_t)
+#undef DF__STATS_FN
+#undef DF__AT
+
+/* The mean, std, least and greatest of a number column. */
 static df__stats df__col_stats(const void *col)
 {
     const df_col_hdr *h = df__hdr(col);
@@ -8401,6 +8632,11 @@ static df__stats df__col_stats(const void *col)
     df__stats_acc acc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0 };
     bool plain_f64 = h->is_flt && h->elem_size == 8;
     bool plain_i64 = !h->is_flt && !h->is_uns && h->elem_size == 8;
+
+    if (plain_f64)
+        return df__stats_f64((const double *)col, h->valid, len);
+    if (plain_i64)
+        return df__stats_i64((const int64_t *)col, h->valid, len);
 
     if (plain_f64) {
         const double *vals = (const double *)col;
@@ -8620,7 +8856,8 @@ DF_API df_val df_col_mean(const void *col)
 
 DF_API df_val df_col_std(const void *col)
 {
-    return df__val_f64(df__col_std_f64(col));
+    /* The same numbers as df_describe shows. */
+    return df__col_is_num(col) ? df__val_f64(df__col_stats(col).std) : df__val_f64((double)NAN);
 }
 
 DF_API df_val df_col_quantile(const void *col, double q)
