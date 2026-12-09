@@ -1054,6 +1054,18 @@ static inline char *df__str_new(const char *s)
     return p->text;
 }
 
+/* A copy of the first n bytes of s, with a terminating NUL. */
+static inline char *df__str_new_n(const char *s, size_t n)
+{
+    df__str *p = (df__str *)DF_MALLOC(offsetof(df__str, text) + n + 1);
+    if (!p) return NULL;
+    p->refs = 1;
+    memcpy(p->text, s, n);
+    p->text[n] = '\0';
+
+    return p->text;
+}
+
 static inline char *df__str_retain(char *s)
 {
     if (s) DF__REF_UP(&DF__STR_HDR(s)->refs);
@@ -1496,6 +1508,43 @@ DF__PRIV char *df__pool_get(df__pool *pool, const char *s)
     }
 
     char *copy = df__str_new(s);
+    if (copy) {
+        pool->slots[at] = copy;
+        pool->count++;
+    }
+    return copy;
+}
+
+static size_t df__str_hash_n(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return (size_t)h;
+}
+
+/* The same as df__pool_get for the first n bytes of s, which need no NUL. */
+DF__PRIV char *df__pool_get_n(df__pool *pool, const char *s, size_t n)
+{
+    pool->seen++;
+    if (!pool->off && pool->count > DF__POOL_MAX_UNIQUE && pool->count > pool->seen / 2) {
+        df__pool_free(pool);
+        pool->off = true;
+    }
+    if (pool->off || (pool->count * 2 >= pool->cap && !df__pool_grow(pool)))
+        return df__str_new_n(s, n);
+
+    size_t at = df__str_hash_n(s, n) & (pool->cap - 1);
+    while (pool->slots[at]) {
+        /* strncmp stops at a shorter string's NUL, so it never reads past that string. */
+        if (strncmp(pool->slots[at], s, n) == 0 && pool->slots[at][n] == '\0')
+            return df__str_retain(pool->slots[at]);
+        at = (at + 1) & (pool->cap - 1);
+    }
+
+    char *copy = df__str_new_n(s, n);
     if (copy) {
         pool->slots[at] = copy;
         pool->count++;
@@ -5491,12 +5540,13 @@ static bool df__csv_push_cell(df__csv_col *pc, const char *s, size_t len, bool q
 
 /* An upper bound on the number of data rows: one more than the line breaks.
  * It costs one quick scan and lets every column get its full size at once. */
-static size_t df__csv_count_lines(df__src *s)
+static size_t df__csv_count_lines(df__src *s, size_t enough)
 {
     size_t lines = 1;
     bool cr = false;               /* the last chunk ended in \r */
 
-    while (df__src_fill(s)) {
+    /* With enough set, stop once that many lines are seen: the caller reads no more. */
+    while ((!enough || lines <= enough) && df__src_fill(s)) {
         const char *p = s->p;
         size_t n = (size_t)(s->end - s->p);
         if (n == 0)
@@ -5795,6 +5845,68 @@ static bool df__csv_skip(df__src *s, char delim, bool *eol)
     return true;
 }
 
+/* An empty field in a column that already has its type is a null. Take it here, without
+ * copying it, when it is plain: the column is not forced to a type and no error can come
+ * from a null. False leaves everything as it was. */
+static bool df__csv_empty(df__src *s, df__csv_col *pc, char delim, bool *eol)
+{
+    const char *q = s->p;
+    if (q >= s->end || (*q != delim && *q != '\n' && *q != '\r'))
+        return false;
+
+    void *next = df__col_push_null(pc->col, df__hdr(pc->col)->elem_size);
+    if (!next)
+        return false;
+
+    pc->col = next;
+    if (*q == delim) {
+        s->p = q + 1;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
+}
+
+/* A plain, unquoted text field in a text column that has its type: copy it from the buffer
+ * once, without going through the cell. False leaves everything as it was. */
+static bool df__csv_text(df__src *s, df__csv_col *pc, char delim, bool *eol)
+{
+    const char *p = s->p, *end = s->end;
+    if (p >= end || *p == '"')
+        return false;
+
+    const char *q = df__csv_scan(p, end, delim);
+    if (q >= end || *q == '\0')
+        return false;
+
+    size_t len = (size_t)(q - p);
+    if (len <= 4 || *p == ' ' || *p == '\t') {
+        if (df__csv_is_null_with(p, len, false, NULL))
+            return false;               /* the general code pushes the null */
+    }
+
+    df_col_hdr *h = df__hdr(pc->col);
+    if (h->len >= h->cap)
+        return false;
+
+    char *text = df__pool_get_n(&pc->pool, p, len);
+    if (!text)
+        return false;
+
+    ((char **)pc->col)[h->len++] = text;
+    s->p = q;
+    if (*q == delim) {
+        s->p++;
+        *eol = false;
+    } else {
+        *eol = true;
+        df__eat_eol(s);
+    }
+    return true;
+}
+
 static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
 {
     const df_csv_opts *o = p->o;
@@ -5822,9 +5934,13 @@ static bool df__csv_rows(df__csv_pass *p, size_t limit, size_t *out_rows)
                        && (pc->kind == DF_CSV_INT || pc->kind == DF_CSV_FLOAT);
 
             bool unused = plain && pc && !pc->use;
+            bool typed = plain && pc && pc->use && !pc->redo && pc->col && !pc->forced;
+            bool text = typed && pc->kind == DF_CSV_STRING;
 
             if (!(unused && df__csv_skip(p->s, o->delim, &eol))
                 && !(number && df__csv_number(p->s, pc, o->delim, &eol))
+                && !(text && df__csv_text(p->s, pc, o->delim, &eol))
+                && !(typed && df__csv_empty(p->s, pc, o->delim, &eol))
                 && !df__csv_field(p, c, &eol))
                 goto fail;
             c++;
@@ -5885,7 +6001,7 @@ static bool df__csv_finish_types(df__csv_pass *p, size_t nrows, bool *redo, bool
  * type turned out to be text after they held numbers. */
 static bool df__csv_load(df__csv_pass *p, bool *redo, size_t *limit, size_t *nrows)
 {
-    *limit = df__csv_count_lines(p->s);
+    *limit = df__csv_count_lines(p->s, p->o->max_rows);
     if (p->o->max_rows && p->o->max_rows < *limit)
         *limit = p->o->max_rows;
     p->cap = *limit;

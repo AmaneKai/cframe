@@ -1179,6 +1179,37 @@ static void test_csv_bool_and_time(void)
     df_free(df); df_free(copy); df_free(back);
 }
 
+static void test_csv_text_fast_path(void)
+{
+    /* A text column that is typed by the first row: nulls, blanks, repeats and a long word
+     * go through the same path as the rest. */
+    df_t *df = csv_of("k,v\nab,1\nNA,2\n,3\n  ,4\nab,5\nnull,6\nlonger text,7\nab,8\n");
+    char **k = df_col(df, "k", char *);
+    assert(df_nrows(df) == 8 && k);
+    assert(strcmp(k[0], "ab") == 0 && df_is_null(k, 1) && df_is_null(k, 2) && df_is_null(k, 3));
+    assert(strcmp(k[4], "ab") == 0 && df_is_null(k, 5) && strcmp(k[6], "longer text") == 0);
+    assert(k[0] == k[4] && k[4] == k[7]);               /* repeats share one copy */
+    assert(df_null_count(k) == 4);
+    df_free(df);
+
+    /* An empty field in a number column is null, in the first row and later. */
+    df = csv_of("a,b\n1,2.5\n,\n3,\n4,5\n");
+    int64_t *a = df_col(df, "a", int64_t);
+    double *b = df_col(df, "b", double);
+    assert(df_nrows(df) == 4 && df_is_null(a, 1) && df_is_null(b, 1) && df_is_null(b, 2));
+    assert(a[2] == 3 && b[3] == 5.0 && df_null_count(a) == 1 && df_null_count(b) == 2);
+    df_free(df);
+
+    /* max_rows stops reading early, also when the rows are many. */
+    char big[4096];
+    size_t n = (size_t)snprintf(big, sizeof(big), "x\n");
+    for (int i = 0; i < 300; i++)
+        n += (size_t)snprintf(big + n, sizeof(big) - n, "%d\n", i);
+    df = df_read_csv_mem_opts(big, n, .max_rows = 5);
+    assert(df && df_nrows(df) == 5 && df_col(df, "x", int64_t)[4] == 4);
+    df_free(df);
+}
+
 static void test_csv_bool_words(void)
 {
     /* A column of true and false, in any case and with spaces, is bool. Nulls stay null. */
@@ -3502,6 +3533,7 @@ int main(void)
     test_csv_options();
     test_csv_bool_and_time();
     test_csv_bool_words();
+    test_csv_text_fast_path();
     test_chunks_bool_words();
     test_summarize_and_keys();
     test_exact_integers();

@@ -260,6 +260,43 @@ DF__PRIV char *df__pool_get(df__pool *pool, const char *s)
     return copy;
 }
 
+static size_t df__str_hash_n(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return (size_t)h;
+}
+
+/* The same as df__pool_get for the first n bytes of s, which need no NUL. */
+DF__PRIV char *df__pool_get_n(df__pool *pool, const char *s, size_t n)
+{
+    pool->seen++;
+    if (!pool->off && pool->count > DF__POOL_MAX_UNIQUE && pool->count > pool->seen / 2) {
+        df__pool_free(pool);
+        pool->off = true;
+    }
+    if (pool->off || (pool->count * 2 >= pool->cap && !df__pool_grow(pool)))
+        return df__str_new_n(s, n);
+
+    size_t at = df__str_hash_n(s, n) & (pool->cap - 1);
+    while (pool->slots[at]) {
+        /* strncmp stops at a shorter string's NUL, so it never reads past that string. */
+        if (strncmp(pool->slots[at], s, n) == 0 && pool->slots[at][n] == '\0')
+            return df__str_retain(pool->slots[at]);
+        at = (at + 1) & (pool->cap - 1);
+    }
+
+    char *copy = df__str_new_n(s, n);
+    if (copy) {
+        pool->slots[at] = copy;
+        pool->count++;
+    }
+    return copy;
+}
+
 /* Add a string that the caller already holds a reference to. The column takes
  * that reference. On failure the reference is released. */
 DF__PRIV char **df__col_push_owned(char **col, char *s)

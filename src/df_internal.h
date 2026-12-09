@@ -71,6 +71,18 @@ static inline char *df__str_new(const char *s)
     return p->text;
 }
 
+/* A copy of the first n bytes of s, with a terminating NUL. */
+static inline char *df__str_new_n(const char *s, size_t n)
+{
+    df__str *p = (df__str *)DF_MALLOC(offsetof(df__str, text) + n + 1);
+    if (!p) return NULL;
+    p->refs = 1;
+    memcpy(p->text, s, n);
+    p->text[n] = '\0';
+
+    return p->text;
+}
+
 static inline char *df__str_retain(char *s)
 {
     if (s) DF__REF_UP(&DF__STR_HDR(s)->refs);
