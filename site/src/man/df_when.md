@@ -46,4 +46,4 @@ Output:
 
 ## SEE ALSO
 
-[`df_keep_where`](df_keep_where.md), [`df_when_text`](df_when_text.md), [`DF_WHERE`](DF_WHERE.md), [Conditions](../conditions.md)
+[`df_when_text`](df_when_text.md), [`DF_WHERE`](DF_WHERE.md), [Conditions](../conditions.md)

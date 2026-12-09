@@ -22,7 +22,6 @@ The first release. The API can still change.
 - Replace a column in place, fill nulls from another column, round, and group-wide values.
 - Distinct counts, column types, and marking your own failures.
 - Check many columns once with `df_require_col`. Text columns from a `printf` format.
-- `df_keep_any` filters with "or", without column types.
 - `df_error_of(df)` keeps the first failure message with the dataframe. `df_set_failed(NULL, msg)` is allowed.
 - `DF_EXIT_ON_ERROR` stops a script on the first error, so it needs no checks.
 - One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.

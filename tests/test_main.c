@@ -51,6 +51,9 @@ static int refused = 0;
 #define DF_IMPLEMENTATION
 #include "df.h"
 
+/* The reader's condition check, run on a loaded table. */
+#define keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
+
 #define CAPTURE_FILE "build_test_capture.txt"
 static int capture_saved = -1;
 
@@ -2001,7 +2004,7 @@ static void test_where_and_chunks(void)
 
     df_t *w = df_read_csv_opts(path, (df_csv_opts){
         .where = DF_WHERE(df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")) });
-    assert(df_keep_where(whole, df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));
+    assert(keep_where(whole, df_when("id", DF_GE, 100), df_when_text("city", DF_EQ, "Tokyo")));
     assert(w && df_nrows(w) == df_nrows(whole) && df_nrows(w) == 50);
     assert(df_col(w, "id", int64_t)[0] == df_col(whole, "id", int64_t)[0]);
     df_free(w);
@@ -2014,8 +2017,8 @@ static void test_where_and_chunks(void)
     df_free(w);
 
     /* A null passes no condition; the wrong kind of condition is refused. */
-    assert(df_keep_where(whole, df_when("price", DF_NE, 99)) && df_null_count(df_col(whole, "price", double)) == 0);
-    assert(!df_keep_where(whole, df_when("city", DF_EQ, 1)) && strstr(df_error(), "city"));
+    assert(keep_where(whole, df_when("price", DF_NE, 99)) && df_null_count(df_col(whole, "price", double)) == 0);
+    assert(!keep_where(whole, df_when("city", DF_EQ, 1)) && strstr(df_error(), "city"));
     assert(!df_read_csv_opts(path, (df_csv_opts){ .where = DF_WHERE(df_when("zz", DF_EQ, 1)) })
            && strstr(df_error(), "zz"));
     df_free(whole);
@@ -2274,35 +2277,6 @@ static void test_require_format_nunique(void)
         df_free(d);
         assert(live_blocks == blocks);
     }
-    df_free(df);
-}
-
-static void test_keep_any(void)
-{
-    df_t *df = df_from(df_series("a", int, 1, 0, 0, DF_NULL, 0),
-                       df_series("b", int, 0, 0, 2, DF_NULL, 3),
-                       df_series("s", char *, "x", "y", "x", "y", DF_NULL));
-    df_t *d = df_clone(df);
-    assert(df_keep_any(d, df_when("a", DF_GT, 0), df_when("b", DF_GT, 0)));
-    assert(df_nrows(d) == 3 && df_col(d, "b", int)[1] == 2 && df_col(d, "b", int)[2] == 3);
-    df_free(d);
-
-    d = df_clone(df);                                       /* text and numbers */
-    assert(df_keep_any(d, df_when_text("s", DF_EQ, "y"), df_when("b", DF_EQ, 3)));
-    assert(df_nrows(d) == 3);
-    /* one after the other gives "(A or B) and C" */
-    assert(df_keep_where(d, df_when("b", DF_GE, 0)) && df_nrows(d) == 2);
-    df_free(d);
-
-    d = df_clone(df);
-    assert(df_keep_any(d, df_when("a", DF_GT, 100)) && df_nrows(d) == 0);
-    df_free(d);
-
-    d = df_clone(df);
-    assert(!df_keep_any(d, df_when("a", DF_GT, 0), df_when("zz", DF_GT, 0)));
-    assert(!df_ok(d) && df_nrows(d) == 5 && strstr(df_error(), "zz"));
-    df_free(d);
-    assert(!df_keep_any((df_t *)NULL, df_when("a", DF_GT, 0)));
     df_free(df);
 }
 
@@ -2664,12 +2638,12 @@ static void test_agg_window_regressions(void)
 /* Bug regressions: df_csv.c and df_stream.c. */
 static void test_csv_stream_regressions(void)
 {
-    /* NaN target in df_keep_where / df_keep_any matches 0 rows. */
+    /* NaN target in df__keep_where matches 0 rows. */
     double zero = 0.0, nan = zero / zero;
     df_cmp cmps[] = { DF_EQ, DF_NE, DF_LT, DF_LE, DF_GT, DF_GE };
     for (size_t c = 0; c < sizeof(cmps) / sizeof(*cmps); c++) {
         df_t *df = df_from(df_series("x", double, 1.0, 2.0, nan, DF_NULL));
-        assert(df_keep_where(df, df_when("x", cmps[c], nan)));
+        assert(keep_where(df, df_when("x", cmps[c], nan)));
         assert(df_nrows(df) == 0);
         df_free(df);
     }
@@ -3246,10 +3220,10 @@ static void test_time_types(void)
     df_chunks_close(it);
 
     /* The wrong kind of condition names the right one. */
-    assert(!df_keep_where(df, df_when("d", DF_GE, 1)) && strstr(df_error(), "df_when_date"));
-    assert(!df_keep_where(df, df_when_date("ms", DF_GE, df_date_ymd(1970, 1, 1)))
+    assert(!keep_where(df, df_when("d", DF_GE, 1)) && strstr(df_error(), "df_when_date"));
+    assert(!keep_where(df, df_when_date("ms", DF_GE, df_date_ymd(1970, 1, 1)))
            && strstr(df_error(), "df_when_datetime"));
-    assert(!df_keep_where(df, df_when_text("d", DF_EQ, "1970-01-01")));
+    assert(!keep_where(df, df_when_text("d", DF_EQ, "1970-01-01")));
     assert(!df_read_parquet_opts("tests/data/times.parquet", (df_parquet_opts){
         .where = DF_WHERE(df_when("d", DF_GE, 1)) }) && strstr(df_error(), "df_when_date"));
     df_free(df);
@@ -3305,12 +3279,8 @@ static void test_time_types(void)
 
     /* Conditions on dates, in memory. */
     df_t *k = df_clone(a);
-    assert(df_keep_where(k, df_when_date("d", DF_GE, df_date_ymd(2026, 1, 5)),
+    assert(keep_where(k, df_when_date("d", DF_GE, df_date_ymd(2026, 1, 5)),
                          df_when_date("d", DF_LT, df_date_ymd(2026, 3, 1))) && df_nrows(k) == 2);
-    df_free(k);
-    k = df_clone(a);
-    assert(df_keep_any(k, df_when_date("d", DF_LT, df_date_ymd(1970, 1, 1)),
-                       df_when_date("d", DF_GT, df_date_ymd(2026, 2, 1))) && df_nrows(k) == 2);
     df_free(k);
 
     /* df_fill_null_from and df_append keep the date type. */
@@ -3445,7 +3415,6 @@ int main(void)
     test_nunique_share_and_types();
     test_error_of();
     test_require_format_nunique();
-    test_keep_any();
     test_time_types();
     test_core_regressions();
     test_ops_print_regressions();

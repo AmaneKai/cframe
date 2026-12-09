@@ -103,7 +103,7 @@
  *                df_error_of
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
- *     Rows       df_filter df_keep_where df_keep_any df_head df_tail df_slice df_sort df_top
+ *     Rows       df_filter df_head df_tail df_slice df_sort df_top
  *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
@@ -294,12 +294,6 @@ static inline df_cond df__when_time(const char *col, df_cmp cmp, uint8_t kind, i
 }
 /* All conditions must hold. */
 #define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL, 0, 0 } })
-
-/* Keep the rows of df that pass. False on failure. */
-#define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
-
-/* The same, but a row stays if at least one condition holds ("or"). */
-#define df_keep_any(df, ...)   df__keep_any((df), DF_WHERE(__VA_ARGS__))
 
 /* ==================== Files ==================== */
 
@@ -902,7 +896,6 @@ DF_API bool   df__fill_done(void);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
-DF_API bool   df__keep_any(df_t *df, const df_cond *where);
 
 /* A growing buffer for df_derive_format */
 typedef struct { char *p; size_t cap; } df__text;
@@ -10369,7 +10362,7 @@ DF_API bool df_window(df_t *df, const char *name, df_window_spec spec, const cha
 /*
  * Reading a file in parts, and keeping only the rows that pass conditions.
  *
- * - df_keep_where filters a dataframe by a list of conditions.
+ * - A condition (df_when ...) is a filter written as data.
  * - df_chunks_* hand out a file part by part, so it need not fit in memory.
  * - The "where" option of the readers filters each part before it is kept, and
  *   skips a Parquet block whose smallest and largest values rule it out.
@@ -10406,11 +10399,11 @@ static const char *df__cond_need(bool text, uint8_t time_kind)
          : time_kind == 2 ? "datetime (df_when_datetime)" : "number (df_when)";
 }
 
-/* Keep the rows that pass all conditions, or at least one if any is true. */
-static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
+/* Keep the rows that pass all conditions. */
+DF_API bool df__keep_where(df_t *df, const df_cond *where)
 {
     if (!df) {
-        df__set_error("%s: no dataframe", any ? "df_keep_any" : "df_keep_where");
+        df__set_error("where: no dataframe");
         return false;
     }
 
@@ -10421,7 +10414,7 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
         df__fail(df);
         return false;
     }
-    memset(pass, !any, nrows);
+    memset(pass, 1, nrows);
 
     bool ok = true;
     for (size_t k = 0; ok && k < nconds; k++) {
@@ -10441,7 +10434,7 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
         }
 
         for (size_t r = 0; ok && r < nrows; r++) {
-            if (pass[r] == (uint8_t)any)
+            if (!pass[r])
                 continue;                       /* already decided */
             if (df_is_null(col, r)) {
                 pass[r] = 0;                    /* a null passes no condition */
@@ -10480,16 +10473,6 @@ static bool df__keep_matching(df_t *df, const df_cond *where, bool any)
     DF_FREE(keep);
     DF_FREE(pass);
     return ok;
-}
-
-DF_API bool df__keep_where(df_t *df, const df_cond *where)
-{
-    return df__keep_matching(df, where, false);
-}
-
-DF_API bool df__keep_any(df_t *df, const df_cond *where)
-{
-    return df__keep_matching(df, where, true);
 }
 
 /* True if no row of the block can pass: lo and hi bound its values. */

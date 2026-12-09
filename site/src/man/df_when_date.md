@@ -15,7 +15,7 @@ df_cond df_when_date(const char *col, df_cmp cmp, df_date value)
 ## DESCRIPTION
 
 `df_when_date` compares a date column with a date.
-Use it in `DF_WHERE`, `df_keep_where` and `df_keep_any`.
+Use it in `DF_WHERE`.
 A null passes no condition.
 Another column type needs another condition: `df_when` or `df_when_text`.
 

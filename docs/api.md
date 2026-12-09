@@ -594,7 +594,7 @@ df_parse_datetime("2026-09-01 13:45:07.25", &t);
 df_year(d); df_weekday(d);            /* parts of a date or a datetime */
 df_hour(t); df_microsecond(t);        /* parts of a datetime */
 
-df_keep_where(df, df_when_date("pickup", DF_GE, d));   /* a plain number is refused */
+.where = DF_WHERE(df_when_date("pickup", DF_GE, d))   /* a read option; a plain number is refused */
 ```
 
 A null date is made with `df_push_null`, because `DF_NULL` does not fit in a struct.
@@ -802,8 +802,8 @@ if (!df_chunks_ok(it)) puts(df_error());
 df_chunks_close(it);
 ```
 
-A null passes no condition. `df_keep_where` applies conditions to a dataframe.
-`df_keep_any` keeps a row if at least one condition holds.
+A null passes no condition. All conditions must hold.
+To filter a table that is already loaded, use `df_filter`.
 With `where` or `df_chunks_csv`, CFrames first reads a CSV file once to find the column types.
 Give every loaded column a type in `types` to skip that read.
 `df_chunks_parquet` returns one row group at a time, and skips groups that cannot match.

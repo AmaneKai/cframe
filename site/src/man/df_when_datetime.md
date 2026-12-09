@@ -15,7 +15,7 @@ df_cond df_when_datetime(const char *col, df_cmp cmp, df_datetime value)
 ## DESCRIPTION
 
 `df_when_datetime` compares a datetime column with a datetime.
-Use it in `DF_WHERE`, `df_keep_where` and `df_keep_any`.
+Use it in `DF_WHERE`.
 A null passes no condition.
 Another column type needs another condition: `df_when` or `df_when_text`.
 

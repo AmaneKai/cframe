@@ -69,7 +69,7 @@
  *                df_error_of
  *     Files      df_read df_read_csv[_opts] df_read_parquet[_opts]
  *                df_write_csv[_opts]; print with df_print[_with]
- *     Rows       df_filter df_keep_where df_keep_any df_head df_tail df_slice df_sort df_top
+ *     Rows       df_filter df_head df_tail df_slice df_sort df_top
  *     Big files  df_chunks_csv df_chunks_parquet, and the "where" read option
  *     Windows    df_window with df_cumsum df_rank df_lag df_rolling_mean ...
  *     Columns    df_col df_select df_drop df_rename df_set df_clone
@@ -260,12 +260,6 @@ static inline df_cond df__when_time(const char *col, df_cmp cmp, uint8_t kind, i
 }
 /* All conditions must hold. */
 #define DF_WHERE(...) ((const df_cond[]){ __VA_ARGS__, { NULL, DF_EQ, 0, NULL, 0, 0 } })
-
-/* Keep the rows of df that pass. False on failure. */
-#define df_keep_where(df, ...) df__keep_where((df), DF_WHERE(__VA_ARGS__))
-
-/* The same, but a row stays if at least one condition holds ("or"). */
-#define df_keep_any(df, ...)   df__keep_any((df), DF_WHERE(__VA_ARGS__))
 
 /* ==================== Files ==================== */
 
@@ -868,7 +862,6 @@ DF_API bool   df__fill_done(void);
 
 /* Conditions */
 DF_API bool   df__keep_where(df_t *df, const df_cond *where);
-DF_API bool   df__keep_any(df_t *df, const df_cond *where);
 
 /* A growing buffer for df_derive_format */
 typedef struct { char *p; size_t cap; } df__text;

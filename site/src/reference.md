@@ -73,8 +73,6 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_is_null`](man/df_is_null.md) | returns `true` if row `i` is null |
 | [`df_join`](man/df_join.md) | matches rows with the same key |
 | [`df_join_on`](man/df_join_on.md) | matches rows on several key columns |
-| [`df_keep_any`](man/df_keep_any.md) | keeps the rows that pass at least one condition |
-| [`df_keep_where`](man/df_keep_where.md) | keeps the rows that pass conditions |
 | [`df_lag`](man/df_lag.md) | gives the value from an earlier row |
 | [`df_lead`](man/df_lead.md) | gives the value from a later row |
 | [`df_len`](man/df_len.md) | returns the number of values in a column |
