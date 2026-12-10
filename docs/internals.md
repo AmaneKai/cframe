@@ -367,8 +367,7 @@ These are the limits of version 0.0.1.
 
 ### Speed and memory
 
-- CFrames uses one thread unless `DF_THREADS` is defined. Even then, only Parquet reading and sorting
-  by text use threads. CSV reading, grouping and joins use one thread.
+- CFrames uses one thread. It starts no threads of its own.
 - Reading a CSV file takes about twice as long as reading the same data from Parquet on one thread.
 - `df_chunks_csv`, and a CSV read with `where`, read the file twice unless every loaded column has a type.
 - A CSV integer column uses 8 bytes for each value, unless you ask for a narrower type.

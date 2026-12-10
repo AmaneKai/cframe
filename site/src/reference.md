@@ -114,7 +114,6 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_set`](man/df_set.md) | changes one row |
 | [`df_set_failed`](man/df_set_failed.md) | marks a dataframe as failed with your message |
 | [`df_set_null`](man/df_set_null.md) | makes one row null |
-| [`df_set_threads`](man/df_set_threads.md) | sets how many threads CFrames may use |
 | [`df_shrink`](man/df_shrink.md) | frees the memory that removed rows left behind |
 | [`df_slice`](man/df_slice.md) | keeps `count` rows, starting at row `offset` |
 | [`df_sort`](man/df_sort.md) | sorts rows by one column |
@@ -125,7 +124,6 @@ Every public name has its own manual page, in alphabetical order.
 | [`df_sum`](man/df_sum.md) | adds the values of each group |
 | [`df_summarize`](man/df_summarize.md) | groups by one or more columns |
 | [`df_tail`](man/df_tail.md) | keeps the last `n` rows |
-| [`df_threads`](man/df_threads.md) | returns how many threads CFrames will use |
 | [`df_top`](man/df_top.md) | keeps the rows with the smallest or largest values |
 | [`DF_TYPES`](man/DF_TYPES.md) | sets the type of some columns |
 | [`df_weekday`](man/df_weekday.md) | returns the day of the week |

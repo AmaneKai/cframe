@@ -22,7 +22,7 @@ These limits do not change without a discussion first.
 - One header for the user, `df.h`.
 - C11 and the standard library only. No other dependencies.
 - No C++ support.
-- One thread by default. Threads need `DF_THREADS`.
+- CFrames starts no threads.
 
 ## Set up
 
@@ -36,7 +36,6 @@ CI fails if `df.h` does not match `src/`.
 |---|---|
 | `make` | Makes `df.h`. |
 | `make test` | Runs the tests with address and undefined-behaviour sanitizers. |
-| `make test-threads` | Compares threaded results with single-threaded results. |
 | `make fuzz` | Gives damaged input to the file readers. |
 | `make docs-check` | Runs every website example and checks sentence length. |
 | `make site` | Shows the website on your computer. |
@@ -57,7 +56,7 @@ If you add a file to `src/`, add it to `IMPL_FILES` in `tools/amalgamate.py`.
 | Kind | Form | Example |
 |---|---|---|
 | Public function or macro | `df_` | `df_sort` |
-| Public constant or option macro | `DF_` | `DF_NULL`, `DF_THREADS` |
+| Public constant or option macro | `DF_` | `DF_NULL`, `DF_IMPLEMENTATION` |
 | Public type | `df_..._t` or `df_...` | `df_t`, `df_csv_opts` |
 | Private function or type | `df__` (two underscores) | `df__hash_batch` |
 | Variable inside a public macro | `_df_` | `_df_new` |
@@ -103,7 +102,6 @@ Use lower case with underscores. Do not add names without these prefixes.
 - Handle nulls in every operation. Say in the comment what a null does.
 - Think about `NaN`, `-0.0`, empty dataframes and integer limits.
 - Keep the row order stable unless the function sorts.
-- With `DF_THREADS`, the result must equal the single-threaded result.
 
 ### Macros
 
@@ -149,7 +147,7 @@ Write in plain English:
 
 - Keep one topic in each pull request.
 - Start from `master`.
-- Run `make test`, `make test-threads`, `make fuzz` and `make docs-check` first.
+- Run `make test`, `make fuzz` and `make docs-check` first.
 - Say what changed, why, and how you tested it.
 - Say clearly if existing programs behave differently.
 

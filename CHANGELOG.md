@@ -28,7 +28,7 @@ The first release. The API can still change.
 - Check many columns once with `df_require_col`. Text columns from a `printf` format.
 - `df_error_of(df)` keeps the first failure message with the dataframe. `df_set_failed(NULL, msg)` is allowed.
 - `DF_EXIT_ON_ERROR` stops a script on the first error, so it needs no checks.
-- One thread by default. Optional threads (`DF_THREADS`) for Parquet reading and sorting by text.
+- One thread. CFrames starts no threads of its own.
 - A usage guide at the top of `df.h`, and fuzz tests for the file readers.
 - Built and tested with GCC, Clang and MSVC.
 - Bug fixes: damaged Parquet files can no longer overflow memory, hang or use freed strings.

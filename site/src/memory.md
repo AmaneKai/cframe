@@ -51,12 +51,6 @@ Output:
 {{#include ../examples/memory-Look-at-the-first-rows-of-a-big-file.out}}
 ```
 
-## Threads and memory
-
-Define `DF_THREADS` to make Parquet reading and sorting by text faster.
-Each reading thread holds one column in progress, so the peak memory grows.
-Call `df_set_threads(1)` when memory matters more than time.
-
 ## Files that do not fit
 
 1. Add `where` to a reader, so that rows you do not need are not kept.

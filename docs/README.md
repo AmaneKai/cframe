@@ -154,7 +154,6 @@ Define these macros before you include `df.h`.
 |---|---|
 | `DF_IMPLEMENTATION` | Adds the function bodies to this file. |
 | `DF_STATIC` | Makes every public function `static`. Use it when only one file uses CFrames. |
-| `DF_THREADS` | Lets sorting and Parquet reading use several threads. Add `-pthread` on Linux. |
 | `DF_ASSERT` | Replaces `assert` for a refused push or `df_col_free`. See [`df_push`](api.md#df_pushcol-val). |
 | `DF_MALLOC`, `DF_REALLOC`, `DF_CALLOC`, `DF_FREE` | Replace the memory allocator. Define all four together. |
 
@@ -201,7 +200,6 @@ The test passes when the last line is `All tests passed!`.
 | `df.h` | The single-header library. The build makes this file. |
 | `src/df_api.h` | The public types, functions and macros. |
 | `src/df_internal.h` | Private helpers and the allocator macros. |
-| `src/df_threads.c` | The threads that `DF_THREADS` turns on. |
 | `src/df_col.c` | Columns, dataframes, series and row filters. |
 | `src/df_print.c` | The table printer. |
 | `src/df_ops.c` | Row and column operations, and sorting. |
@@ -215,7 +213,6 @@ The test passes when the last line is `All tests passed!`.
 | `src/df_stream.c` | Conditions, and reading a file in parts. |
 | `tools/amalgamate.py` | The script that joins the `src/` files into `df.h`. |
 | `tests/test_main.c` | The test program. |
-| `tests/test_threads.c` | Compares threaded and single-threaded results. |
 | `tests/fuzz.c` | Feeds damaged input to the file readers. |
 | `examples/basic.c` | An example program. It shows series, hand-built columns, nulls and filters. |
 | `examples/titanic/` | A program that reads a small CSV file. |
@@ -224,7 +221,7 @@ The test passes when the last line is `All tests passed!`.
 ## Status
 
 The version is 0.0.1. CFrames is at an early stage, and the API can change between versions.
-It is made for low memory use and plain C code. It uses one thread unless you define `DF_THREADS`.
+It is made for low memory use and plain C code. It uses one thread.
 [Internals: known issues](internals.md#known-issues) lists the limits,
 and the [changelog](../CHANGELOG.md) lists what each version holds.
 

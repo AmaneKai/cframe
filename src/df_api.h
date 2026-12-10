@@ -187,15 +187,6 @@ DF_API bool   df_ok(const df_t *df);
  * df_error changes. */
 DF_API void   df_set_failed(df_t *df, const char *message);
 
-/* ==================== Threads ==================== */
-
-/* Define DF_THREADS before the include to let Parquet reading and sorting use
- * several threads (add -pthread with GCC or Clang on Linux). Your DF_MALLOC
- * functions, if you replace them, must then be safe to call from any thread.
- * Without DF_THREADS these do nothing, and df_threads returns 1. */
-DF_API void   df_set_threads(int n);   /* 0, the default: one thread for each core */
-DF_API int    df_threads(void);        /* the number that will be used */
-
 /* ==================== Make and free ==================== */
 
 DF_API df_t  *df_new(void);

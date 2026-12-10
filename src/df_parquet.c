@@ -23,7 +23,6 @@ enum {
     DF__PQ_MAX_DEPTH     = 64,
     DF__PQ_BUF_INIT      = 4096,
     DF__PQ_MIN_FILE_SIZE = 12,
-    DF__PQ_MAX_WORKERS   = 4,
 };
 
 #define DF__PQ_MAX_ROWS (SIZE_MAX / 16)
@@ -1790,7 +1789,7 @@ static bool df__pq_bounds(const df__pq_col *pc, const df__pq_chunk *c, double *l
 }
 
 /* Check one column chunk's metadata, load its bytes and decode them. */
-/* The buffers that one worker uses to decode. */
+/* The buffers used to decode. */
 typedef struct {
     df__pq_buf chunk;
     df__pq_dec d;
@@ -1806,8 +1805,7 @@ static void df__pq_scratch_free(df__pq_scratch *w)
     DF_FREE(w->chunk.data);
 }
 
-/* lock, if not NULL, guards the file: workers share one read position. */
-static bool df__pq_load_chunk(df__pq_file *f, df__pq_scratch *w, df__mutex *lock,
+static bool df__pq_load_chunk(df__pq_file *f, df__pq_scratch *w,
                               df__pq_col *pc, const df__pq_group *g)
 {
     const df__pq_chunk *c = &g->chunks[pc->leaf];
@@ -1840,9 +1838,7 @@ static bool df__pq_load_chunk(df__pq_file *f, df__pq_scratch *w, df__mutex *lock
         df__set_error("out of memory");
         return false;
     }
-    if (lock) DF__MUTEX_LOCK(lock);
     bool got = df__src_read_at(f->s, (uint64_t)start, (size_t)c->comp_size, w->chunk.data);
-    if (lock) DF__MUTEX_UNLOCK(lock);
     if (!got) {
         df__set_error("Parquet: cannot read column '%s'", pc->name);
         return false;
@@ -1907,8 +1903,8 @@ static void df__pq_file_free(df__pq_file *f)
     df__pq_meta_free(&f->m);
 }
 
-/* All row groups of one column after another, on the caller's thread. */
-static bool df__pq_load_serial(df__pq_file *f)
+/* Each row group in turn, and in it each column that is read. */
+static bool df__pq_load(df__pq_file *f)
 {
     df__pq_scratch w;
     memset(&w, 0, sizeof(w));
@@ -1917,84 +1913,11 @@ static bool df__pq_load_serial(df__pq_file *f)
     for (size_t g = f->first_group; ok && g < f->ngroups; g++) {
         for (size_t i = 0; ok && i < f->nfields; i++) {
             if (f->cols[i].use)
-                ok = df__pq_load_chunk(f, &w, NULL, &f->cols[i], &f->m.groups[g]);
+                ok = df__pq_load_chunk(f, &w, &f->cols[i], &f->m.groups[g]);
         }
     }
 
     df__pq_scratch_free(&w);
-    return ok;
-}
-
-/* One task reads one column. Each worker has its own buffers. */
-typedef struct {
-    df__pq_file    *f;
-    size_t         *fields;      /* the columns to read */
-    df__pq_scratch *scratch;     /* one for each worker */
-    char          (*errors)[200];/* one for each task; empty if it worked */
-    df__mutex       lock;
-} df__pq_jobs;
-
-static void df__pq_column_task(void *ctx, size_t task, size_t worker)
-{
-    df__pq_jobs *j = (df__pq_jobs *)ctx;
-    df__pq_col *pc = &j->f->cols[j->fields[task]];
-
-    for (size_t g = j->f->first_group; g < j->f->ngroups; g++) {
-        if (!df__pq_load_chunk(j->f, &j->scratch[worker], &j->lock, pc, &j->f->m.groups[g])) {
-            snprintf(j->errors[task], sizeof(j->errors[task]), "%s", df_error());
-            return;
-        }
-    }
-}
-
-static bool df__pq_load(df__pq_file *f)
-{
-    size_t ncols = 0;
-    for (size_t i = 0; i < f->nfields; i++)
-        ncols += f->cols[i].use;
-
-    /* Each worker holds a column chunk and its decoded values. Past four, reading
-     * gets no faster, and the memory keeps growing. */
-    size_t workers = (size_t)df_threads();
-    if (workers > DF__PQ_MAX_WORKERS) workers = DF__PQ_MAX_WORKERS;
-    if (workers > ncols) workers = ncols;
-    if (workers < 2 || f->nrows < DF_PARALLEL_MIN_ROWS)
-        return df__pq_load_serial(f);
-
-    df__pq_jobs j;
-    memset(&j, 0, sizeof(j));
-    j.f = f;
-    j.fields = (size_t *)DF_MALLOC(ncols * sizeof(size_t));
-    j.scratch = (df__pq_scratch *)DF_CALLOC(workers, sizeof(df__pq_scratch));
-    j.errors = (char (*)[200])DF_CALLOC(ncols, sizeof(*j.errors));
-
-    bool ok = j.fields && j.scratch && j.errors;
-    if (!ok) {
-        df__set_error("out of memory");
-    } else {
-        size_t n = 0;
-        for (size_t i = 0; i < f->nfields; i++) {
-            if (f->cols[i].use)
-                j.fields[n++] = i;
-        }
-
-        DF__MUTEX_INIT(&j.lock);
-        df__parallel(ncols, workers, df__pq_column_task, &j);
-        DF__MUTEX_FREE(&j.lock);
-
-        for (size_t t = 0; ok && t < ncols; t++) {
-            if (j.errors[t][0]) {
-                df__set_error("%s", j.errors[t]);    /* the first column that failed */
-                ok = false;
-            }
-        }
-    }
-
-    for (size_t i = 0; j.scratch && i < workers; i++)
-        df__pq_scratch_free(&j.scratch[i]);
-    DF_FREE(j.scratch);
-    DF_FREE(j.fields);
-    DF_FREE(j.errors);
     return ok;
 }
 

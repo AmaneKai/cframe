@@ -724,52 +724,6 @@ static void df__apply_perm(void *col, const size_t *perm, size_t nrows,
     }
 }
 
-/* A parallel merge sort: sort equal slices of idx, then merge neighbours until
- * one run is left. Runs stay in row order and a merge takes the left one on a
- * tie, so the sort is stable, as the serial one is. */
-typedef struct {
-    const void *col;
-    df_order    order;
-    size_t     *src, *dst;
-    size_t      n;
-    size_t      width;      /* the length of a sorted run */
-} df__msort;
-
-static void df__msort_slice(void *ctx, size_t task, size_t worker)
-{
-    df__msort *m = (df__msort *)ctx;
-    (void)worker;
-    size_t lo = task * m->width;
-    size_t len = m->n - lo < m->width ? m->n - lo : m->width;
-    df__mergesort_idx(m->col, len, m->order, m->src + lo, m->dst + lo);
-}
-
-static void df__msort_merge(void *ctx, size_t task, size_t worker)
-{
-    df__msort *m = (df__msort *)ctx;
-    (void)worker;
-    size_t lo = task * 2 * m->width;
-    size_t mid = lo + m->width < m->n ? lo + m->width : m->n;
-    size_t hi  = lo + 2 * m->width < m->n ? lo + 2 * m->width : m->n;
-    df__merge_runs(m->src, m->dst, lo, mid, hi, m->col, m->order);
-}
-
-static void df__mergesort_parallel(const void *col, size_t nrows, df_order order,
-                                   size_t *idx, size_t *tmp, size_t workers)
-{
-    df__msort m = { col, order, idx, tmp, nrows, (nrows + workers - 1) / workers };
-
-    df__parallel((nrows + m.width - 1) / m.width, workers, df__msort_slice, &m);
-
-    for (; m.width < nrows; m.width *= 2) {
-        df__parallel((nrows + 2 * m.width - 1) / (2 * m.width), workers, df__msort_merge, &m);
-        size_t *swap = m.src; m.src = m.dst; m.dst = swap;
-    }
-
-    if (m.src != idx)
-        memcpy(idx, m.src, nrows * sizeof(size_t));
-}
-
 /* Sort by one or more columns. All memory is taken before any row moves, so a
  * failure leaves the rows as they were. */
 static bool df__sort_rows(df_t *df, const df_sort_key *keys, size_t nkeys)
@@ -801,8 +755,6 @@ static bool df__sort_rows(df_t *df, const df_sort_key *keys, size_t nkeys)
     for (size_t i = 0; i < nrows; i++)
         perm[i] = i;
 
-    size_t threads = nrows < DF_PARALLEL_MIN_ROWS ? 1 : (size_t)df_threads();
-
     /* Each sort is stable, so sort by the least important key first. */
     for (size_t k = nkeys; k-- > 0;) {
         const void *col = df->cols[df__find_col_idx(df, keys[k].col)];
@@ -811,8 +763,6 @@ static bool df__sort_rows(df_t *df, const df_sort_key *keys, size_t nkeys)
 
         if (number)
             df__radix_idx(col, nrows, keys[k].order, perm, tmp, (uint64_t *)(void *)buf);
-        else if (threads > 1)
-            df__mergesort_parallel(col, nrows, keys[k].order, perm, tmp, threads);
         else
             df__mergesort_idx(col, nrows, keys[k].order, perm, tmp);
     }
